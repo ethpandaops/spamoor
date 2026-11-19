@@ -395,7 +395,7 @@ func TestFrameValidatePayload(t *testing.T) {
 		}},
 		{"reserved flag bits", func(tx *FrameTx) { tx.Frames[2].Flags = 0x8 }},
 		{"value outside SENDER mode", func(tx *FrameTx) { tx.Frames[1].Value = uint256.NewInt(1) }},
-		{"unknown mode", func(tx *FrameTx) { tx.Frames[2].Mode = 5 }},
+		{"unknown mode", func(tx *FrameTx) { tx.Frames[2].Mode = FrameModeDepVerify + 1 }},
 		{"proof after non-proof", func(tx *FrameTx) { tx.Frames[0], tx.Frames[1] = tx.Frames[1], tx.Frames[0] }},
 		{"proof short claim", func(tx *FrameTx) { tx.Frames[0].Data = tx.Frames[0].Data[:63] }},
 		{"proof zero key", func(tx *FrameTx) { clear(tx.Frames[0].Data[:32]) }},
@@ -1038,12 +1038,12 @@ func TestFrameAssertMode(t *testing.T) {
 		t.Fatal("a frame following an ASSERT frame should be rejected")
 	}
 
-	// Mode 5 remains unknown.
+	// The mode after the last defined one remains unknown.
 	bad := build(SelfVerifyFrame(FrameLimits{Execution: 5_000}), userOp())
-	bad.Frames[2].Mode = 5
+	bad.Frames[2].Mode = FrameModeDepVerify + 1
 
 	if err := bad.ValidatePayload(); err == nil {
-		t.Fatal("mode 5 should be rejected")
+		t.Fatal("an undefined mode should be rejected")
 	}
 
 	// An ASSERT frame carrying value is rejected, as for any non-SENDER frame.
