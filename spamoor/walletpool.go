@@ -792,7 +792,14 @@ func (pool *WalletPool) PrepareWallets() error {
 		pool.childWallets = childWallets
 
 		if pool.runFundings && len(fundingReqs) > 0 {
-			err := pool.processFundingRequests(fundingReqs)
+			err := pool.txpool.waitForChainStart(pool.ctx, func(genesis time.Time) {
+				pool.logger.Infof("waiting for the chain's first block before funding (genesis at %v)", genesis.UTC().Format(time.RFC3339))
+			})
+			if err != nil {
+				return err
+			}
+
+			err = pool.processFundingRequests(fundingReqs)
 			if err != nil {
 				return err
 			}
