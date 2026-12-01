@@ -2313,6 +2313,46 @@ func (pool *TxPool) tryInitBlockStats(ctx context.Context) error {
 	return nil
 }
 
+// waitForChainStart waits for a block past genesis, so that funding sent at startup isn't
+// dropped by execution clients that don't accept transaction gossip yet. It goes ahead two
+// slot durations after the genesis timestamp, so that a chain building blocks on demand gets
+// the transaction that starts it. waitLogFn, if set, is called once when it starts waiting.
+func (pool *TxPool) waitForChainStart(ctx context.Context, waitLogFn func(genesis time.Time)) error {
+	const chainStartSlots = 2
+	const pollInterval = time.Second
+
+	var cutoff time.Time
+
+	for {
+		if client := pool.options.ClientPool.GetClient(WithClientSelectionMode(SelectClientRandom), WithoutBuilder()); client != nil {
+			head, err := client.GetHeaderByNumber(ctx, nil)
+			switch {
+			case err == nil && head.Number > 0:
+				return nil
+			case err == nil && cutoff.IsZero():
+				genesis := time.Unix(int64(head.Timestamp), 0)
+				cutoff = genesis.Add(chainStartSlots * pool.GetSlotDuration())
+
+				if time.Now().Before(cutoff) && waitLogFn != nil {
+					waitLogFn(genesis)
+				}
+			}
+		}
+
+		// Until a read returns genesis, the cutoff is zero: with no client or no head, funding
+		// then goes ahead with its usual RPC error handling.
+		if !time.Now().Before(cutoff) {
+			return ctx.Err()
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
 // GetSuggestedFees returns the suggested fees for a transaction.
 // If baseFeeWei and tipFeeWei are provided (non-nil), they are used directly.
 // If not provided (nil), the fees are fetched from the client.
