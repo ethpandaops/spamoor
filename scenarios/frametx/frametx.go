@@ -209,7 +209,7 @@ func (s *Scenario) Run(ctx context.Context) error {
 	}
 
 	if s.shapes.requiresAssert() {
-		s.logger.Warnf("EIP-7906 ASSERT shapes were selected; a chain without EIP-7906 rejects frame mode 3")
+		s.logger.Warnf("EIP-7906 ASSERT shapes were selected; a chain without EIP-7906 rejects frame mode 4")
 	}
 
 	// Frame mempools admit only one transaction per sender. Hold a wallet's

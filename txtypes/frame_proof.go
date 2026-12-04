@@ -14,13 +14,13 @@ import (
 	"github.com/holiman/uint256"
 )
 
-// EIP-8141 PROOF frames, as of EIPs#12714@c7dc1a4 (bogota-devnet-3).
+// EIP-8141 PROOF frames, as of EIPs#12714@75fa26cc (bogota-devnet-3).
 //
 // A proof frame asserts the claim (verifier, key, msg): its target is the verifier and
 // its data is key (32 bytes) || msg (32 bytes) || proof. A zero msg stands for the
 // canonical signature hash. Proof frames lead the frame list.
 const (
-	FrameModeProof FrameMode = 4
+	FrameModeProof FrameMode = 3
 
 	// ProofCommitFlag makes the signature hash commit to the proof's keccak256 digest.
 	ProofCommitFlag = 0x8

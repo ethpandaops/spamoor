@@ -298,7 +298,7 @@ func (tx *FrameTx) validateFrames() error {
 	totalGas := uint64(0)
 
 	for i, frame := range tx.Frames {
-		if frame.Mode > FrameModeAssert && !(tx.ProofFrames && frame.IsProof()) {
+		if frame.Mode > FrameModeAssert {
 			return fmt.Errorf("%w: frame %d has unknown mode %d", ErrInvalidFrameTx, i, frame.Mode)
 		}
 

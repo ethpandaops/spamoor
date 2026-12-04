@@ -43,7 +43,7 @@ var defaultShapes = []shapeName{
 //
 // EIP-7906 installs no predeploy, so unlike the envelope extensions there is no chain
 // state that says whether it is active. Rather than guess, these are selected by name:
-// a chain without EIP-7906 rejects mode 3, and quietly sending transactions that
+// a chain without EIP-7906 rejects mode 4, and quietly sending transactions that
 // cannot succeed is worse than requiring one word of configuration.
 var optInShapes = []shapeName{
 	shapeAssert,

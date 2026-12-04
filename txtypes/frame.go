@@ -84,7 +84,7 @@ const (
 	// FrameModeAssert is EIP-7906's ASSERT mode: STATICCALL semantics with no
 	// APPROVE exception, restricted to a trailing suffix of the frame list. Its
 	// failure reverts the whole execution body rather than one atomic batch.
-	FrameModeAssert FrameMode = 3
+	FrameModeAssert FrameMode = 4
 )
 
 // FrameExtensions records which envelope extensions a frame transaction uses.
@@ -1503,13 +1503,8 @@ func (tx *FrameTx) DecodeJSONTx(fields *JSONTxFields) error {
 		tx.Extensions |= FrameExtKeyedNonces
 	}
 
-	// The ProofFrames revision has no signature list; a PROOF frame implies it too.
+	// The ProofFrames revision has no signature list.
 	tx.ProofFrames = !hasJSONField(fields.Raw, "signatures")
-	for _, frame := range dec.Frames {
-		if FrameMode(flexValue(frame.Mode)) == FrameModeProof {
-			tx.ProofFrames = true
-		}
-	}
 
 	tx.ChainID = jsonU256(fields.ChainID)
 
