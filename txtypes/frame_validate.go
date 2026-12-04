@@ -24,6 +24,7 @@ const (
 	SpeciesUserOp       FrameSpecies = "user_op"       // SENDER
 	SpeciesPostOp       FrameSpecies = "post_op"       // DEFAULT with flags
 	SpeciesAssert       FrameSpecies = "assert"        // ASSERT (EIP-7906)
+	SpeciesProof        FrameSpecies = "proof"         // PROOF (EIP-8141, PROOF frame revision)
 	SpeciesOther        FrameSpecies = "other"
 
 	// SpeciesRecentRootVerify is EIP-8272's canonical frame: VERIFY, flags 0x0, target
@@ -66,6 +67,9 @@ func (f *Frame) Species(sender common.Address) FrameSpecies {
 
 	case FrameModeAssert:
 		return SpeciesAssert
+
+	case FrameModeProof:
+		return SpeciesProof
 	}
 
 	return SpeciesOther
@@ -97,6 +101,10 @@ func (tx *FrameTx) ValidatePayload() error {
 	}
 
 	if err := tx.validateExpiryFrames(); err != nil {
+		return err
+	}
+
+	if err := tx.validateProofFrames(); err != nil {
 		return err
 	}
 
@@ -290,11 +298,12 @@ func (tx *FrameTx) validateFrames() error {
 	totalGas := uint64(0)
 
 	for i, frame := range tx.Frames {
-		if frame.Mode > FrameModeAssert {
+		if frame.Mode > FrameModeAssert && !(tx.ProofFrames && frame.IsProof()) {
 			return fmt.Errorf("%w: frame %d has unknown mode %d", ErrInvalidFrameTx, i, frame.Mode)
 		}
 
-		if frame.Flags&^FrameFlagsMask != 0 {
+		// A proof frame's flags are checked by validateProofFrames.
+		if !frame.IsProof() && frame.Flags&^FrameFlagsMask != 0 {
 			return fmt.Errorf("%w: frame %d sets reserved flag bits 0x%02x", ErrInvalidFrameTx, i, frame.Flags)
 		}
 
@@ -425,7 +434,12 @@ func (tx *FrameTx) ValidateMempoolPrefix() error {
 		return err
 	}
 
+	// Leading proof frames are skipped too; their budgets still count toward the caps.
 	shape := species
+	for len(shape) > 0 && shape[0] == SpeciesProof {
+		shape = shape[1:]
+	}
+
 	if len(shape) > 0 && shape[0] == SpeciesExpiryVerify {
 		shape = shape[1:]
 	}
@@ -476,10 +490,11 @@ func (tx *FrameTx) ValidateMempoolPrefix() error {
 // root frame only directly after it or at index 0, and no more than one of each.
 func (tx *FrameTx) validateProtocolVerifierPlacement() error {
 	recentRootIndex := -1
+	first := tx.ProofCount()
 
 	for i, frame := range tx.Frames {
-		if frame.IsExpiryVerifier() && i != 0 {
-			return fmt.Errorf("%w: expiry verifier frame must be the first frame", ErrMempoolPolicy)
+		if frame.IsExpiryVerifier() && i != first {
+			return fmt.Errorf("%w: expiry verifier frame must be the first frame after the proof frames", ErrMempoolPolicy)
 		}
 
 		if !frame.IsRecentRootVerifier() {
@@ -492,9 +507,9 @@ func (tx *FrameTx) validateProtocolVerifierPlacement() error {
 
 		recentRootIndex = i
 
-		allowed := 0
-		if tx.Frames[0].IsExpiryVerifier() {
-			allowed = 1
+		allowed := first
+		if first < len(tx.Frames) && tx.Frames[first].IsExpiryVerifier() {
+			allowed++
 		}
 
 		if i != allowed {

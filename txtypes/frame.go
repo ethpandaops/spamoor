@@ -246,6 +246,12 @@ type FrameTx struct {
 	// the wire layout and is read off a decoded payload.
 	LegacyFees bool `rlp:"-"`
 
+	// ProofFrames selects the EIP-8141 revision of EIPs#12714, which bogota-devnet-3
+	// runs: the payload drops the signature list, and PROOF frames lead the frame list
+	// instead. It changes the signature hash and the transaction hash, and like
+	// Extensions it is read off a decoded payload.
+	ProofFrames bool `rlp:"-"`
+
 	// Sidecar is wire-only data, excluded from the canonical encoding and the hash.
 	Sidecar *BlobSidecar `rlp:"-"`
 }
@@ -257,6 +263,7 @@ var (
 	_ BlobTxData         = (*FrameTx)(nil)
 	_ StateGasTxData     = (*FrameTx)(nil)
 	_ IndependentNonceTx = (*FrameTx)(nil)
+	_ IdentifiedTx       = (*FrameTx)(nil)
 )
 
 // frameTxWithSidecar is the EIP-7594 wrapper used for blob-carrying frame
@@ -294,14 +301,35 @@ type frameEnvelopeKeyed struct {
 	BlobHashes []common.Hash
 }
 
-// envelope returns the transaction in the layout its extensions and fee revision select.
-func (tx *FrameTx) envelope() []any {
-	return tx.envelopeWith(tx.Signatures)
+// The ProofFrames shapes: the same envelopes without the signature list.
+
+type frameEnvelopeProof struct {
+	ChainID    *uint256.Int
+	Nonce      uint64
+	Sender     common.Address
+	Frames     []*Frame
+	Fees       rlp.RawValue
+	BlobHashes []common.Hash
 }
 
-// envelopeWith returns the envelope with the signature list replaced, which is how the
-// signature hash elides signature bytes.
-func (tx *FrameTx) envelopeWith(signatures any) []any {
+type frameEnvelopeProofKeyed struct {
+	ChainID    *uint256.Int
+	NonceKeys  []*uint256.Int
+	NonceSeq   uint64
+	Sender     common.Address
+	Frames     []*Frame
+	Fees       rlp.RawValue
+	BlobHashes []common.Hash
+}
+
+// envelope returns the transaction in the layout its extensions and fee revision select.
+func (tx *FrameTx) envelope() []any {
+	return tx.envelopeWith(tx.Signatures, tx.Frames)
+}
+
+// envelopeWith returns the envelope with the signature list and the frame list
+// replaced, which is how the signature hash elides signature and proof bytes.
+func (tx *FrameTx) envelopeWith(signatures any, frames any) []any {
 	fields := []any{tx.ChainID}
 
 	if tx.Extensions.Has(FrameExtKeyedNonces) {
@@ -315,21 +343,45 @@ func (tx *FrameTx) envelopeWith(signatures any) []any {
 		fees = &tx.Fees
 	}
 
-	return append(fields, tx.Sender, tx.Frames, signatures, fees, tx.BlobHashes)
+	if tx.ProofFrames {
+		return append(fields, tx.Sender, frames, fees, tx.BlobHashes)
+	}
+
+	return append(fields, tx.Sender, frames, signatures, fees, tx.BlobHashes)
 }
 
 // decodeEnvelope parses the payload in whichever shape it is encoded and records the
 // extensions it found.
 func (tx *FrameTx) decodeEnvelope(b []byte) error {
-	extensions, err := detectFrameExtensions(b)
+	extensions, proofFrames, err := detectFrameExtensions(b)
 	if err != nil {
 		return err
 	}
 
 	var fees rlp.RawValue
 
-	switch extensions {
-	case FrameExtKeyedNonces:
+	switch {
+	case proofFrames && extensions == FrameExtKeyedNonces:
+		var env frameEnvelopeProofKeyed
+		if err := rlp.DecodeBytes(b, &env); err != nil {
+			return err
+		}
+
+		tx.ChainID, tx.NonceKeys, tx.NonceSeq = env.ChainID, env.NonceKeys, env.NonceSeq
+		tx.Sender, tx.Frames, tx.Signatures = env.Sender, env.Frames, nil
+		fees, tx.BlobHashes = env.Fees, env.BlobHashes
+
+	case proofFrames:
+		var env frameEnvelopeProof
+		if err := rlp.DecodeBytes(b, &env); err != nil {
+			return err
+		}
+
+		tx.ChainID, tx.NonceKeys, tx.NonceSeq = env.ChainID, nil, env.Nonce
+		tx.Sender, tx.Frames, tx.Signatures = env.Sender, env.Frames, nil
+		fees, tx.BlobHashes = env.Fees, env.BlobHashes
+
+	case extensions == FrameExtKeyedNonces:
 		var env frameEnvelopeKeyed
 		if err := rlp.DecodeBytes(b, &env); err != nil {
 			return err
@@ -351,6 +403,7 @@ func (tx *FrameTx) decodeEnvelope(b []byte) error {
 	}
 
 	tx.Extensions = extensions
+	tx.ProofFrames = proofFrames
 
 	return tx.decodeFees(fees)
 }
@@ -392,14 +445,17 @@ func (tx *FrameTx) decodeFees(b []byte) error {
 	return nil
 }
 
-// detectFrameExtensions reads the envelope shape off the payload.
+// detectFrameExtensions reads the envelope shape off the payload, and whether it is the
+// ProofFrames revision.
 //
-// The field count tells the two shapes apart, and the second element confirms it:
-// EIP-8250's nonce_keys is an RLP list where EIP-8141's nonce is an integer.
-func detectFrameExtensions(b []byte) (FrameExtensions, error) {
+// The field count tells the shapes apart, and the second element confirms it: EIP-8250's
+// nonce_keys is an RLP list where EIP-8141's nonce is an integer. The ProofFrames
+// revision has one field fewer, so seven fields are either a keyed ProofFrames envelope
+// or an unkeyed one with a signature list, told apart by the second element.
+func detectFrameExtensions(b []byte) (FrameExtensions, bool, error) {
 	content, _, err := rlp.SplitList(b)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	count := 0
@@ -409,7 +465,7 @@ func detectFrameExtensions(b []byte) (FrameExtensions, error) {
 	for len(rest) > 0 {
 		kind, _, next, err := rlp.Split(rest)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 
 		if count == 1 {
@@ -421,16 +477,22 @@ func detectFrameExtensions(b []byte) (FrameExtensions, error) {
 	}
 
 	switch count {
+	case 6:
+		return 0, true, nil
 	case 7:
-		return 0, nil
-	case 8:
-		if secondKind != rlp.List {
-			return 0, fmt.Errorf("%w: eight-field envelope whose second element is not a nonce key list", ErrInvalidFrameTx)
+		if secondKind == rlp.List {
+			return FrameExtKeyedNonces, true, nil
 		}
 
-		return FrameExtKeyedNonces, nil
+		return 0, false, nil
+	case 8:
+		if secondKind != rlp.List {
+			return 0, false, fmt.Errorf("%w: eight-field envelope whose second element is not a nonce key list", ErrInvalidFrameTx)
+		}
+
+		return FrameExtKeyedNonces, false, nil
 	default:
-		return 0, fmt.Errorf("%w: envelope has %d fields, expected 7 or 8", ErrInvalidFrameTx, count)
+		return 0, false, fmt.Errorf("%w: envelope has %d fields, expected 6, 7 or 8", ErrInvalidFrameTx, count)
 	}
 }
 
@@ -564,16 +626,17 @@ func (tx *FrameTx) TxType() byte { return FrameTxType }
 // for blob transactions.
 func (tx *FrameTx) CopyTx() TxData {
 	cpy := &FrameTx{
-		NonceSeq:   tx.NonceSeq,
-		Sender:     tx.Sender,
-		NonceKeys:  make([]*uint256.Int, len(tx.NonceKeys)),
-		Frames:     make([]*Frame, len(tx.Frames)),
-		Signatures: make([]*FrameSignature, len(tx.Signatures)),
-		BlobHashes: make([]common.Hash, len(tx.BlobHashes)),
-		Extensions: tx.Extensions,
-		LegacyFees: tx.LegacyFees,
-		Sidecar:    tx.Sidecar,
-		ChainID:    new(uint256.Int),
+		NonceSeq:    tx.NonceSeq,
+		Sender:      tx.Sender,
+		NonceKeys:   make([]*uint256.Int, len(tx.NonceKeys)),
+		Frames:      make([]*Frame, len(tx.Frames)),
+		Signatures:  make([]*FrameSignature, len(tx.Signatures)),
+		BlobHashes:  make([]common.Hash, len(tx.BlobHashes)),
+		Extensions:  tx.Extensions,
+		LegacyFees:  tx.LegacyFees,
+		ProofFrames: tx.ProofFrames,
+		Sidecar:     tx.Sidecar,
+		ChainID:     new(uint256.Int),
 		Fees: FrameFees{
 			GasTipCap:  new(uint256.Int),
 			GasFeeCap:  new(uint256.Int),
@@ -859,6 +922,10 @@ func (tx *FrameTx) SigHash() (common.Hash, error) {
 		hashed = &derived
 	}
 
+	if tx.ProofFrames {
+		return prefixedRlpHash(FrameTxType, hashed.envelopeWith(nil, hashed.elidedFrames())), nil
+	}
+
 	signatures := make([]any, len(tx.Signatures))
 
 	for i, sig := range tx.Signatures {
@@ -872,7 +939,7 @@ func (tx *FrameTx) SigHash() (common.Hash, error) {
 		}
 	}
 
-	return prefixedRlpHash(FrameTxType, hashed.envelopeWith(signatures)), nil
+	return prefixedRlpHash(FrameTxType, hashed.envelopeWith(signatures, hashed.Frames)), nil
 }
 
 // SignatureLength returns the length of the entry's signature bytes, or the length a
@@ -915,6 +982,7 @@ func (tx *FrameTx) budgetFromCaps() (*uint256.Int, error) {
 	bound := &FrameTx{
 		NonceKeys: tx.NonceKeys, NonceSeq: tx.NonceSeq, Sender: tx.Sender, Frames: tx.Frames,
 		Signatures: make([]*FrameSignature, len(tx.Signatures)), Extensions: tx.Extensions,
+		ProofFrames: tx.ProofFrames,
 	}
 
 	for i, sig := range tx.Signatures {
@@ -951,6 +1019,10 @@ func (tx *FrameTx) SignPayload(chainID *big.Int, key *ecdsa.PrivateKey) error {
 		}
 
 		tx.ChainID = converted
+	}
+
+	if tx.ProofFrames {
+		return tx.signProofFrames(key)
 	}
 
 	address := crypto.PubkeyToAddress(key.PublicKey)
@@ -1127,7 +1199,7 @@ func (tx *FrameTx) IntrinsicGas() uint64 {
 	gas := saturatingAdd(uint64(FrameTxIntrinsicCost)+sigGas, saturatingMul(uint64(len(tx.Frames)), FrameTxPerFrameCost))
 
 	for _, frame := range tx.Frames {
-		gas = saturatingAdd(gas, calldataCost(frame.Data))
+		gas = saturatingAdd(gas, tx.frameDataCost(frame))
 		gas = saturatingAdd(gas, tx.valueCost(frame))
 	}
 
@@ -1431,6 +1503,14 @@ func (tx *FrameTx) DecodeJSONTx(fields *JSONTxFields) error {
 		tx.Extensions |= FrameExtKeyedNonces
 	}
 
+	// The ProofFrames revision has no signature list; a PROOF frame implies it too.
+	tx.ProofFrames = !hasJSONField(fields.Raw, "signatures")
+	for _, frame := range dec.Frames {
+		if FrameMode(flexValue(frame.Mode)) == FrameModeProof {
+			tx.ProofFrames = true
+		}
+	}
+
 	tx.ChainID = jsonU256(fields.ChainID)
 
 	// Clients report the EIP-8250 sequence as "nonce"; "nonceSeq" is what EncodeJSONTx
@@ -1505,6 +1585,12 @@ func (tx *FrameTx) DecodeJSONTx(fields *JSONTxFields) error {
 		})
 	}
 
+	if tx.ProofFrames {
+		tx.Signatures = nil
+
+		return nil
+	}
+
 	tx.Signatures = make([]*FrameSignature, 0, len(dec.Signatures))
 
 	for i, sig := range dec.Signatures {
@@ -1572,6 +1658,10 @@ func (tx *FrameTx) EncodeJSONTx(fields map[string]any) {
 	}
 
 	fields["frames"] = frames
+
+	if tx.ProofFrames {
+		return
+	}
 
 	signatures := make([]map[string]any, 0, len(tx.Signatures))
 
