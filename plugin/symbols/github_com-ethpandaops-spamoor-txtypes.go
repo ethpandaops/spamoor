@@ -306,6 +306,16 @@ func (W _github_com_ethpandaops_spamoor_txtypes_ExplicitSenderTx) SignPayload(ch
 	return W.WSignPayload(chainID, key)
 }
 
+// _github_com_ethpandaops_spamoor_txtypes_IdentifiedTx is an interface wrapper for IdentifiedTx type
+type _github_com_ethpandaops_spamoor_txtypes_IdentifiedTx struct {
+	IValue        interface{}
+	WIdentityHash func() (common.Hash, bool)
+}
+
+func (W _github_com_ethpandaops_spamoor_txtypes_IdentifiedTx) IdentityHash() (common.Hash, bool) {
+	return W.WIdentityHash()
+}
+
 // _github_com_ethpandaops_spamoor_txtypes_IndependentNonceTx is an interface wrapper for IndependentNonceTx type
 type _github_com_ethpandaops_spamoor_txtypes_IndependentNonceTx struct {
 	IValue            interface{}
@@ -417,13 +427,3 @@ func (W _github_com_ethpandaops_spamoor_txtypes_TxData) GetNonce() uint64       
 func (W _github_com_ethpandaops_spamoor_txtypes_TxData) GetTo() *common.Address { return W.WGetTo() }
 func (W _github_com_ethpandaops_spamoor_txtypes_TxData) GetValue() *big.Int     { return W.WGetValue() }
 func (W _github_com_ethpandaops_spamoor_txtypes_TxData) TxType() byte           { return W.WTxType() }
-
-// _github_com_ethpandaops_spamoor_txtypes_IdentifiedTx is an interface wrapper for IdentifiedTx type
-type _github_com_ethpandaops_spamoor_txtypes_IdentifiedTx struct {
-	IValue        interface{}
-	WIdentityHash func() (common.Hash, bool)
-}
-
-func (W _github_com_ethpandaops_spamoor_txtypes_IdentifiedTx) IdentityHash() (common.Hash, bool) {
-	return W.WIdentityHash()
-}
