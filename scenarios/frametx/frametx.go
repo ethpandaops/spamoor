@@ -465,17 +465,24 @@ func (s *Scenario) buildShapeFor(txIdx uint64, wallet *spamoor.Wallet) (*builtSh
 		}
 	}
 
+	// The sender's PROOF frame is prepended below, so the shape leaves room for it.
+	var proofFrames uint64
+	if s.options.ProofFrames {
+		proofFrames = 1
+	}
+
 	shape, err := buildShape(s.shapes.pick(txIdx), shapeParams{
-		sender:      wallet.GetAddress(),
-		target:      target,
-		amount:      amount,
-		data:        s.callData,
-		userOpGas:   s.options.UserOpGas,
-		verifyGas:   s.options.VerifyGas,
-		stateGas:    s.options.StateGas,
-		frameCount:  s.options.FramesPerTx,
-		expiryAt:    uint64(time.Now().Unix()) + s.options.ExpiryOffset,
-		targetEmpty: targetEmpty,
+		sender:         wallet.GetAddress(),
+		target:         target,
+		amount:         amount,
+		data:           s.callData,
+		userOpGas:      s.options.UserOpGas,
+		verifyGas:      s.options.VerifyGas,
+		stateGas:       s.options.StateGas,
+		frameCount:     s.options.FramesPerTx,
+		reservedFrames: proofFrames,
+		expiryAt:       uint64(time.Now().Unix()) + s.options.ExpiryOffset,
+		targetEmpty:    targetEmpty,
 	})
 	if err != nil || !s.options.ProofFrames {
 		return shape, err

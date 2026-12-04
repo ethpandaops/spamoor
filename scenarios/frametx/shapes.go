@@ -55,16 +55,19 @@ var allShapes = append(append([]shapeName{}, defaultShapes...), optInShapes...)
 
 // shapeParams carries everything a shape needs to build its frames.
 type shapeParams struct {
-	sender      common.Address
-	target      common.Address
-	amount      *uint256.Int
-	data        []byte
-	userOpGas   uint64
-	verifyGas   uint64
-	stateGas    uint64
-	frameCount  uint64
-	expiryAt    uint64
-	targetEmpty bool
+	sender     common.Address
+	target     common.Address
+	amount     *uint256.Int
+	data       []byte
+	userOpGas  uint64
+	verifyGas  uint64
+	stateGas   uint64
+	frameCount uint64
+	// reservedFrames is how many frames the caller adds to the shape, such as a
+	// leading PROOF frame, which the frame cap must leave room for.
+	reservedFrames uint64
+	expiryAt       uint64
+	targetEmpty    bool
 }
 
 // builtShape is a shape's frame list together with its expected frame statuses.
@@ -128,8 +131,8 @@ func buildShape(name shapeName, p shapeParams) (*builtShape, error) {
 			count = 1
 		}
 
-		if count > txtypes.MaxFrames-1 {
-			count = txtypes.MaxFrames - 1
+		if limit := txtypes.MaxFrames - 1 - p.reservedFrames; count > limit {
+			count = limit
 		}
 
 		frames := make([]*txtypes.Frame, 0, count+1)

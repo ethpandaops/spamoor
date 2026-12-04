@@ -316,3 +316,32 @@ func TestSignProofP256(t *testing.T) {
 		t.Fatalf("budget %d", got)
 	}
 }
+
+// Signing only an explicit-msg proof still fills in the max_fee the caps buy.
+func TestSignProofExplicitMsgDerivesMaxFee(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	frame, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(sender.Bytes()), common.Hash{2}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tx := &FrameTx{
+		ChainID: uint256.NewInt(1), Sender: sender, ProofFrames: true,
+		Fees:   FrameFees{GasFeeCap: uint256.NewInt(7), GasTipCap: uint256.NewInt(1)},
+		Frames: []*Frame{frame, SelfVerifyFrame(FrameLimits{Execution: 20_000})},
+	}
+
+	if err := tx.SignProof(0, key); err != nil {
+		t.Fatal(err)
+	}
+
+	want := new(uint256.Int).Mul(uint256.NewInt(tx.MaxGas()), uint256.NewInt(7))
+	if tx.Fees.MaxFee == nil || !tx.Fees.MaxFee.Eq(want) {
+		t.Fatalf("max_fee %v, want %v", tx.Fees.MaxFee, want)
+	}
+}

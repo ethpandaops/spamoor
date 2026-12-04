@@ -289,6 +289,11 @@ func (tx *FrameTx) proofDigest(index int) (common.Hash, error) {
 		return common.Hash{}, fmt.Errorf("frame %d is not a proof frame with a claim", index)
 	}
 
+	// Signing fills in the budget the caps buy, whichever message the proof signs.
+	if err := tx.DeriveMaxFee(); err != nil {
+		return common.Hash{}, err
+	}
+
 	if msg != (common.Hash{}) {
 		return msg, nil
 	}
@@ -299,10 +304,6 @@ func (tx *FrameTx) proofDigest(index int) (common.Hash, error) {
 		if frame.IsProofCommitted() && !proofSigned(frame) {
 			return common.Hash{}, fmt.Errorf("proof frame %d is committed and unsigned; sign it before any proof over the signature hash", i)
 		}
-	}
-
-	if err := tx.DeriveMaxFee(); err != nil {
-		return common.Hash{}, err
 	}
 
 	return tx.SigHash()
@@ -498,8 +499,13 @@ func verifyP256Proof(key, msg common.Hash, proof []byte) error {
 		return errors.New("public key does not match the key")
 	}
 
-	pub := &ecdsa.PublicKey{Curve: elliptic.P256(), X: qx, Y: qy}
-	if !pub.Curve.IsOnCurve(qx, qy) || !ecdsa.Verify(pub, msg[:], r, s) {
+	// Parsing the uncompressed point 0x04 || qx || qy performs the on-curve check.
+	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), append([]byte{0x04}, proof[64:128]...))
+	if err != nil {
+		return fmt.Errorf("invalid P256 public key: %w", err)
+	}
+
+	if !ecdsa.Verify(pub, msg[:], r, s) {
 		return errors.New("invalid P256 signature")
 	}
 
