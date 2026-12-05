@@ -153,18 +153,12 @@ func (s *Scenario) buildRecipe(ctx context.Context, client *spamoor.Client, env 
 		return nil, err
 	}
 
-	signatures, err := s.buildSignatures(recipe, result)
-	if err != nil {
-		return nil, err
-	}
-
 	result.tx = txtypes.NewFrameTxWithExtensions(env.extensions, nil, result.senderAddr, 0,
 		txtypes.FrameFees{
 			GasTipCap: uint256.MustFromBig(tipCap),
 			GasFeeCap: uint256.MustFromBig(feeCap),
 		},
 		result.frames,
-		signatures,
 	)
 
 	if err := s.applyNonceKeys(ctx, client, env, recipe, result); err != nil {
@@ -179,9 +173,13 @@ func (s *Scenario) buildRecipe(ctx context.Context, client *spamoor.Client, env 
 // The prefix is the part the public mempool simulates, so everything in it is sized to
 // stay inside the verification gas caps and to match one of the recognized shapes.
 func (s *Scenario) buildPrefix(env *environment, recipe *Recipe, result *build) error {
+	if err := s.appendProofFrames(recipe, result); err != nil {
+		return err
+	}
+
 	if recipe.Expiry {
-		// The expiry frame may lead the frame list and nothing else, and is skipped
-		// when the prefix is matched against the recognized shapes.
+		// The expiry frame leads the non-proof frames and is skipped when the prefix
+		// is matched against the recognized shapes.
 		result.append(txtypes.ExpiryFrame(s.deadline(), s.options.VerifyGas))
 	}
 
@@ -754,7 +752,7 @@ func (s *Scenario) buildScript(env *environment, recipe *Recipe, result *build, 
 		}
 
 		script := NewProbeScript()
-		appendAssertReads(script, recipe, result.senderAddr)
+		appendAssertReads(script, recipe)
 		result.cover("assert-reads")
 
 		return script, nil
@@ -767,7 +765,7 @@ func (s *Scenario) buildScript(env *environment, recipe *Recipe, result *build, 
 	script := NewProbeScript()
 
 	if recipe.Reads {
-		appendReads(script, recipe, index)
+		appendReads(script, recipe, result.senderAddr, result.prefixLen+index)
 	}
 
 	switch spec.Script {
@@ -782,32 +780,53 @@ func (s *Scenario) buildScript(env *environment, recipe *Recipe, result *build, 
 	return script, nil
 }
 
-// buildSignatures assembles the signature list.
-func (s *Scenario) buildSignatures(recipe *Recipe, result *build) ([]*txtypes.FrameSignature, error) {
-	// A contract sender approves in its own code and carries no signature at all.
+// appendProofFrames prepends the leading PROOF frames before the rest of the prefix.
+func (s *Scenario) appendProofFrames(recipe *Recipe, result *build) error {
+	// A contract sender approves in its own code and carries no proof frames.
 	if result.keyless {
-		return nil, nil
+		return nil
 	}
 
-	signatures := []*txtypes.FrameSignature{txtypes.SenderSignature()}
+	result.append(txtypes.Secp256k1ProofFrame(result.senderAddr))
 
 	if recipe.Witness {
-		signatures = append(signatures, txtypes.ArbitrarySignature([]byte("spamoor frame fuzz witness")))
-		result.cover("arbitrary-witness")
+		witnessMsg := crypto.Keccak256Hash([]byte("spamoor frame fuzz witness"))
+		committed, err := txtypes.ProtocolProofFrame(
+			txtypes.Secp256k1Verifier,
+			common.BytesToHash(result.senderAddr.Bytes()),
+			witnessMsg,
+			true,
+		)
+		if err != nil {
+			return err
+		}
+
+		result.append(committed)
+		result.cover("committed-proof")
 	}
 
 	if recipe.P256 {
 		p256Key, err := generateP256Key()
 		if err != nil {
-			return nil, err
+			return err
+		}
+
+		p256Frame, err := txtypes.ProtocolProofFrame(
+			txtypes.P256Verifier,
+			common.BytesToHash(txtypes.P256Signer(p256Key.X, p256Key.Y).Bytes()),
+			common.Hash{},
+			false,
+		)
+		if err != nil {
+			return err
 		}
 
 		result.p256 = p256Key
-		signatures = append(signatures, &txtypes.FrameSignature{Scheme: txtypes.SigSchemeP256})
-		result.cover("p256-signature")
+		result.append(p256Frame)
+		result.cover("p256-proof")
 	}
 
-	return signatures, nil
+	return nil
 }
 
 // applyNonceKeys selects an EIP-8250 key set for the transaction.

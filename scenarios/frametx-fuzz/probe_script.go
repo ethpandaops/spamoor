@@ -19,15 +19,13 @@ const (
 	opApprove        = 0x06
 	opReadTxParam    = 0x07
 	opReadFrameParam = 0x08
-	opReadSigParam   = 0x09
+	opReadHasClaim   = 0x09
 	opReadFrameData  = 0x0a
-	opReadSigData    = 0x0b
 	opReadTxTrace    = 0x0c
 	opCall           = 0x0d
 	opWriteRoot      = 0x0e
 	opStoreTxParam   = 0x0f
 	opReadSLoad      = 0x10
-	opReadTxDiff     = 0x11
 	opReadEventData  = 0x12
 )
 
@@ -233,19 +231,17 @@ func (s *ProbeScript) ReadFrameParam(param uint8, frameIndex int) *ProbeScript {
 	})
 }
 
-// ReadSigParam executes SIGPARAM for one signature entry.
-//
-// The scheme decides what is legal to ask: the resolved signer halts on an ARBITRARY
-// entry, and the raw length halts on every protocol-validated scheme, whose bytes are
-// deliberately not introspectable.
-func (s *ProbeScript) ReadSigParam(param uint8, sigIndex int) *ProbeScript {
+// ReadHasClaim executes EIP-8141's HASCLAIM for one (verifier, key, msg) claim and
+// discards the result.
+func (s *ProbeScript) ReadHasClaim(verifier common.Address, key, msg common.Hash) *ProbeScript {
 	return s.add(record{
-		op:         opReadSigParam,
-		a:          hashFromUint64(uint64(param)),
-		b:          hashFromUint64(uint64(sigIndex)),
-		name:       "read_sigparam",
+		op:         opReadHasClaim,
+		a:          common.BytesToHash(verifier.Bytes()),
+		b:          key,
+		c:          msg,
+		name:       "read_hasclaim",
 		prefixSafe: true,
-		execGas:    50,
+		execGas:    100,
 	})
 }
 
@@ -261,19 +257,6 @@ func (s *ProbeScript) ReadFrameData(frameIndex int, offset uint64) *ProbeScript 
 	})
 }
 
-// ReadSigData executes SIGDATACOPY against an ARBITRARY signature entry. Protocol-
-// validated schemes are not introspectable and halt.
-func (s *ProbeScript) ReadSigData(sigIndex int, offset uint64) *ProbeScript {
-	return s.add(record{
-		op:         opReadSigData,
-		a:          hashFromUint64(uint64(sigIndex)),
-		b:          hashFromUint64(offset),
-		name:       "read_sigdata",
-		prefixSafe: true,
-		execGas:    60,
-	})
-}
-
 // ReadTxTrace executes EIP-7906's TXTRACE and discards the result.
 //
 // Defined only inside an ASSERT frame, so never prefix-safe: anywhere else it is an
@@ -286,23 +269,6 @@ func (s *ProbeScript) ReadTxTrace(param uint8, index uint64) *ProbeScript {
 		b:       hashFromUint64(index),
 		name:    "read_txtrace",
 		execGas: 100,
-	})
-}
-
-// ReadTxDiff executes EIP-7906's TXDIFF for one address and discards the result. The
-// key is the storage slot for the slot parameters, a per-address index for the index
-// parameters, and must be zero otherwise. Only bogota-devnet-1's revision has TXDIFF.
-//
-// Defined only inside an ASSERT frame. The live-state parameters cost a cold access
-// when the address or slot has not been touched, so the budget assumes cold.
-func (s *ProbeScript) ReadTxDiff(param uint8, address common.Address, key common.Hash) *ProbeScript {
-	return s.add(record{
-		op:      opReadTxDiff,
-		a:       hashFromUint64(uint64(param)),
-		b:       common.BytesToHash(address.Bytes()),
-		c:       key,
-		name:    "read_txdiff",
-		execGas: 3_100,
 	})
 }
 

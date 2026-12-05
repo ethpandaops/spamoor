@@ -421,8 +421,7 @@ func (s *Scenario) recipeFor(txIdx uint64) *Recipe {
 		AllowKeyed:    s.env.nonces != nil,
 		AllowProbe:    s.env.probe != nil,
 
-		// The key-zero revision of EIP-8250 has no single-use form.
-		AllowSingleUseNonce: s.env.nonces != nil && !(txtypes.LegacyFrameFees && txtypes.LegacyNonceKeyZero),
+		AllowSingleUseNonce: s.env.nonces != nil,
 		AllowCode:           s.env.factory != (common.Address{}),
 		AllowFuzzedAccount:  s.env.accounts.available(),
 
@@ -491,16 +490,6 @@ func (s *Scenario) sendTx(ctx context.Context, txIdx uint64) (scenario.ReceiptCh
 		return nil, result, client, err
 	}
 
-	if result.p256 != nil {
-		// The P256 entry's signer is part of the signature hash, so it has to be
-		// signed before the secp256k1 entries.
-		if err := result.tx.SignEntryP256(p256Index(result.tx), result.p256); err != nil {
-			s.abandon(result)
-
-			return nil, result, client, err
-		}
-	}
-
 	tx, err := result.sender.SignFrameTx(result.tx)
 	if err != nil {
 		s.abandon(result)
@@ -513,6 +502,19 @@ func (s *Scenario) sendTx(ctx context.Context, txIdx uint64) (scenario.ReceiptCh
 		s.abandon(result)
 
 		return nil, result, client, fmt.Errorf("built transaction is not a frame transaction")
+	}
+
+	if result.p256 != nil {
+		// The P256 proof's key hash was placed in the claim when the frame was built
+		// and the proof is uncommitted, so signing it after secp256k1 (including any
+		// committed explicit-msg proof) leaves the signature hash intact.
+		if err := signed.SignProofP256(p256ProofIndex(signed), result.p256); err != nil {
+			s.abandon(result)
+
+			return nil, result, client, err
+		}
+
+		tx = txtypes.NewTx(signed)
 	}
 
 	receiptChan := make(scenario.ReceiptChan, 1)
@@ -659,10 +661,10 @@ func (s *Scenario) onConfirm(result *build, tx *txtypes.FrameTx, receipt *txtype
 		extra.TotalExecutionGas(), extra.TotalStateGas())
 }
 
-// p256Index returns the index of the transaction's P256 entry.
-func p256Index(tx *txtypes.FrameTx) int {
-	for i, sig := range tx.Signatures {
-		if sig.Scheme == txtypes.SigSchemeP256 {
+// p256ProofIndex returns the index of the transaction's P256 PROOF frame.
+func p256ProofIndex(tx *txtypes.FrameTx) int {
+	for i, frame := range tx.Frames {
+		if frame.IsProof() && frame.Target != nil && *frame.Target == txtypes.P256Verifier {
 			return i
 		}
 	}

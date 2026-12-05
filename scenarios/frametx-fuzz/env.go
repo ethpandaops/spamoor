@@ -432,13 +432,16 @@ const probeInclusionBlocks = 5
 
 // sendProbeTx submits one capability probe transaction and waits for its receipt.
 func (s *Scenario) sendProbeTx(ctx context.Context, client *spamoor.Client, wallet *spamoor.Wallet, env *environment, frames []*txtypes.Frame, feeCap, tipCap *big.Int) error {
+	allFrames := make([]*txtypes.Frame, 0, 1+len(frames))
+	allFrames = append(allFrames, txtypes.Secp256k1ProofFrame(wallet.GetAddress()))
+	allFrames = append(allFrames, frames...)
+
 	frameTx := txtypes.NewFrameTxWithExtensions(env.extensions, nil, wallet.GetAddress(), 0,
 		txtypes.FrameFees{
 			GasTipCap: uint256.MustFromBig(tipCap),
 			GasFeeCap: uint256.MustFromBig(feeCap),
 		},
-		frames,
-		[]*txtypes.FrameSignature{txtypes.SenderSignature()},
+		allFrames,
 	)
 
 	tx, err := wallet.BuildFrameTx(frameTx)

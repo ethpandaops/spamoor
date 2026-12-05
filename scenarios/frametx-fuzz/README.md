@@ -65,7 +65,7 @@ axis with equal weight. An axis whose EIP the chain does not run is disabled aut
 | `prefix` | The recognized validation prefixes, and the optional leading expiry frame |
 | `batches` | Atomic batch runs, holding and unrolling |
 | `failures` | Frames built to fail: a revert, or a budget too small for the frame-entry charge |
-| `signatures` | ARBITRARY witnesses and P256 entries alongside the sender's own |
+| `signatures` | Committed explicit-message proofs and P256 `PROOF` frames alongside the sender's own |
 | `nonces` | EIP-8250 keyed nonce domains, including how many see their first use, and the single-use form |
 | `roots` | EIP-8272 recent root verifier frames, including the window edges and the cases that must be refused |
 | `assert` | EIP-7906 `ASSERT` frames, and the `TXTRACE`/`EVENTDATACOPY` sweep that only exists inside them |
@@ -81,10 +81,10 @@ introduces would ever execute. Two contracts do that work.
 **A fixed probe contract**, deployed once through the CREATE2 factory, whose calldata is a
 script: revert, write storage, emit a log, burn gas, `APPROVE`, and execute each
 introspection instruction. The read operations discard their results — the point is to
-reach the instruction, not to decide what it should have returned. Opcode bytes are those the
-EIPs assign: EIP-7906's `TXTRACE` and `EVENTDATACOPY` sit at `0xb6`-`0xb7` (with
-`--legacy-frame-fees`, bogota-devnet-1's `TXTRACE`, `TXDIFF`, `EVENTDATACOPY` at `0xb6`-`0xb8`) and are
-only defined inside an `ASSERT` frame, which is where the probe runs them.
+reach the instruction, not to decide what it should have returned. Opcode bytes are those the EIPs assign: EIP-8141's `TXPARAM`, `FRAMEDATALOAD`,
+`FRAMEDATACOPY`, `FRAMEPARAM`, and `HASCLAIM` sit at `0xb0`-`0xb4`, and EIP-7906's
+`TXTRACE` and `EVENTDATACOPY` sit at `0xb6`-`0xb7` (only defined inside an `ASSERT`
+frame, which is where the probe runs them).
 
 The same code plays paymaster and contract sender through an EIP-7702 delegation, because
 EIP-8141's own answer (a deploy frame) costs ~224k gas against the 100k execution cap on

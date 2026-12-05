@@ -26,10 +26,10 @@ func validFrameTx() *txtypes.FrameTx {
 	return txtypes.NewFrameTxWithExtensions(txtypes.FrameExtAll, uint256.NewInt(1), sender, 0,
 		txtypes.FrameFees{GasFeeCap: uint256.NewInt(1e9)},
 		[]*txtypes.Frame{
+			txtypes.Secp256k1ProofFrame(sender),
 			txtypes.SelfVerifyFrame(txtypes.FrameLimits{Execution: 5_000}),
 			txtypes.UserOpFrame(nil, nil, nil, txtypes.FrameLimits{Execution: 21_000}),
 		},
-		[]*txtypes.FrameSignature{txtypes.SenderSignature()},
 	)
 }
 
@@ -55,7 +55,7 @@ func TestBaselineIsValid(t *testing.T) {
 		t.Fatalf("the unmutated transaction is invalid: %v", err)
 	}
 
-	if err := tx.VerifySignatures(); err != nil {
+	if err := tx.VerifyProofs(); err != nil {
 		t.Fatalf("the unmutated transaction does not verify: %v", err)
 	}
 
