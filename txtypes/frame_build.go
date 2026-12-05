@@ -170,24 +170,6 @@ func (f *Frame) WithAtomicBatch() *Frame {
 	return f
 }
 
-// SenderSignature builds an unsigned SECP256K1 entry authorizing the canonical
-// signature hash on the sender's behalf. The default account code requires this entry
-// at index 0 when the verify frame approves execution, and at index 1 otherwise.
-func SenderSignature() *FrameSignature {
-	return &FrameSignature{Scheme: SigSchemeSecp256k1}
-}
-
-// SignerSignature builds an unsigned SECP256K1 entry for an explicit signer.
-func SignerSignature(signer common.Address) *FrameSignature {
-	return &FrameSignature{Scheme: SigSchemeSecp256k1, Signer: signer.Bytes()}
-}
-
-// ArbitrarySignature builds an ARBITRARY witness entry. The protocol does not validate
-// it; contracts read it with SIGDATACOPY.
-func ArbitrarySignature(witness []byte) *FrameSignature {
-	return &FrameSignature{Scheme: SigSchemeArbitrary, Signature: witness}
-}
-
 // DefaultCodeVerifyLimits returns a validation frame budget sized for an account with
 // no deployed code.
 //
@@ -211,12 +193,12 @@ func DefaultCodeVerifyLimits(senderExists bool) FrameLimits {
 // It builds the envelope shape current devnets run, with every extension active and
 // the nonce selecting the sender's ordinary account nonce. Use NewFrameTxWithExtensions
 // for a chain running a different combination.
-func NewFrameTx(chainID *uint256.Int, sender common.Address, nonce uint64, fees FrameFees, frames []*Frame, signatures []*FrameSignature) *FrameTx {
-	return NewFrameTxWithExtensions(FrameExtAll, chainID, sender, nonce, fees, frames, signatures)
+func NewFrameTx(chainID *uint256.Int, sender common.Address, nonce uint64, fees FrameFees, frames []*Frame) *FrameTx {
+	return NewFrameTxWithExtensions(FrameExtAll, chainID, sender, nonce, fees, frames)
 }
 
 // NewFrameTxWithExtensions assembles a frame transaction in a chosen envelope shape.
-func NewFrameTxWithExtensions(extensions FrameExtensions, chainID *uint256.Int, sender common.Address, nonce uint64, fees FrameFees, frames []*Frame, signatures []*FrameSignature) *FrameTx {
+func NewFrameTxWithExtensions(extensions FrameExtensions, chainID *uint256.Int, sender common.Address, nonce uint64, fees FrameFees, frames []*Frame) *FrameTx {
 	if fees.GasTipCap == nil {
 		fees.GasTipCap = new(uint256.Int)
 	}
@@ -244,10 +226,8 @@ func NewFrameTxWithExtensions(extensions FrameExtensions, chainID *uint256.Int, 
 		NonceSeq:   nonce,
 		Sender:     sender,
 		Frames:     frames,
-		Signatures: signatures,
 		Fees:       fees,
 		Extensions: extensions,
-		LegacyFees: LegacyFrameFees,
 	}
 
 	return tx.WithLegacyNonce()

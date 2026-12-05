@@ -72,7 +72,7 @@ func NonceManagerSlot(sender common.Address, key *uint256.Int) common.Hash {
 	return crypto.Keccak256Hash(buf[:])
 }
 
-// NonceKeysHash returns EIP-8250's nonce_keys_hash, the value TXPARAM 0x0F reports.
+// NonceKeysHash returns EIP-8250's nonce_keys_hash, the value TXPARAM 0x0E reports.
 //
 // Valid key sets are strictly increasing, so the hash has one canonical form per
 // selected key set.
@@ -116,18 +116,14 @@ func (tx *FrameTx) WithSingleUseNonceKeys(keys []*uint256.Int) *FrameTx {
 	return tx.WithNonceKeys(keys, MaxNonceSeq)
 }
 
-// WithLegacyNonce selects the sender's account nonce: an empty key set, or [0] under
-// LegacyNonceKeyZero. NonceSeq is left for the caller to set.
+// WithLegacyNonce selects the sender's account nonce (an empty key set when EIP-8250
+// is active). NonceSeq is left for the caller to set.
 func (tx *FrameTx) WithLegacyNonce() *FrameTx {
 	if !tx.HasKeyedNonces() {
 		return tx
 	}
 
-	if tx.UsesLegacyNonceKeyZero() {
-		tx.NonceKeys = []*uint256.Int{new(uint256.Int)}
-	} else {
-		tx.NonceKeys = nil
-	}
+	tx.NonceKeys = nil
 
 	return tx
 }

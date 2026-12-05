@@ -75,8 +75,8 @@ func TestProofVectors(t *testing.T) {
 		t.Run(v.name, func(t *testing.T) {
 			tx, inner := decodeProofVector(t, v.rlp)
 
-			if !inner.ProofFrames || inner.Extensions != 0 {
-				t.Fatalf("revision: ProofFrames=%v Extensions=%v", inner.ProofFrames, inner.Extensions)
+			if inner.Extensions != 0 {
+				t.Fatalf("revision: Extensions=%v", inner.Extensions)
 			}
 
 			encoded, err := tx.MarshalBinary()
@@ -199,7 +199,7 @@ func TestProofFrameStaticRules(t *testing.T) {
 	sender := common.HexToAddress("0x1000")
 	base := func() *FrameTx {
 		return &FrameTx{
-			ChainID: uint256.NewInt(1), Sender: sender, ProofFrames: true,
+			ChainID: uint256.NewInt(1), Sender: sender,
 			Fees: FrameFees{MaxFee: uint256.NewInt(1e15), GasTipCap: uint256.NewInt(1)},
 			Frames: []*Frame{
 				Secp256k1ProofFrame(sender),
@@ -225,8 +225,6 @@ func TestProofFrameStaticRules(t *testing.T) {
 		"short claim":               func(tx *FrameTx) { tx.Frames[0].Data = tx.Frames[0].Data[:63] },
 		"zero key":                  func(tx *FrameTx) { copy(tx.Frames[0].Data[:32], make([]byte, 32)) },
 		"commit over sig hash":      func(tx *FrameTx) { tx.Frames[0].Flags = ProofCommitFlag },
-		"signature list":            func(tx *FrameTx) { tx.Signatures = []*FrameSignature{{Scheme: SigSchemeSecp256k1}} },
-		"older revision":            func(tx *FrameTx) { tx.ProofFrames = false },
 	}
 
 	for name, mutate := range cases {
@@ -241,15 +239,15 @@ func TestProofFrameStaticRules(t *testing.T) {
 	}
 }
 
-// TestProofFramesKeyedRoundTrip checks the keyed-nonce ProofFrames envelope, seven
-// fields with nonce_keys a list, is told apart from the unkeyed signature-list one.
+// TestProofFramesKeyedRoundTrip checks the keyed-nonce 7-field envelope round-trips
+// and preserves Extensions and transaction hash.
 func TestProofFramesKeyedRoundTrip(t *testing.T) {
 	key, _ := crypto.HexToECDSA(proofVectorSenderKey)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
 	tx := &FrameTx{
 		ChainID: uint256.NewInt(7), NonceKeys: []*uint256.Int{uint256.NewInt(5)}, NonceSeq: 3,
-		Sender: sender, Extensions: FrameExtKeyedNonces, ProofFrames: true,
+		Sender: sender, Extensions: FrameExtKeyedNonces,
 		Fees: FrameFees{MaxFee: uint256.NewInt(1e15), GasTipCap: uint256.NewInt(1)},
 		Frames: []*Frame{
 			Secp256k1ProofFrame(sender),
@@ -272,8 +270,8 @@ func TestProofFramesKeyedRoundTrip(t *testing.T) {
 	}
 
 	got := decoded.inner.(*FrameTx)
-	if !got.ProofFrames || got.Extensions != FrameExtKeyedNonces {
-		t.Fatalf("revision: ProofFrames=%v Extensions=%v", got.ProofFrames, got.Extensions)
+	if got.Extensions != FrameExtKeyedNonces {
+		t.Fatalf("revision: Extensions=%v", got.Extensions)
 	}
 
 	again, _ := decoded.MarshalBinary()
@@ -299,7 +297,7 @@ func TestSignProofP256(t *testing.T) {
 	}
 
 	tx := &FrameTx{
-		ChainID: uint256.NewInt(1), Sender: sender, ProofFrames: true,
+		ChainID: uint256.NewInt(1), Sender: sender,
 		Fees:   FrameFees{MaxFee: uint256.NewInt(1e15), GasTipCap: uint256.NewInt(1)},
 		Frames: []*Frame{frame, SelfVerifyFrame(FrameLimits{Execution: 20_000})},
 	}
@@ -331,7 +329,7 @@ func TestSignProofExplicitMsgDerivesMaxFee(t *testing.T) {
 	}
 
 	tx := &FrameTx{
-		ChainID: uint256.NewInt(1), Sender: sender, ProofFrames: true,
+		ChainID: uint256.NewInt(1), Sender: sender,
 		Fees:   FrameFees{GasFeeCap: uint256.NewInt(7), GasTipCap: uint256.NewInt(1)},
 		Frames: []*Frame{frame, SelfVerifyFrame(FrameLimits{Execution: 20_000})},
 	}
@@ -418,8 +416,8 @@ func TestOfficialHashVectors(t *testing.T) {
 		t.Run(v.name, func(t *testing.T) {
 			tx, inner := decodeProofVector(t, v.rlp)
 
-			if !inner.ProofFrames || inner.HasKeyedNonces() != v.keyed {
-				t.Fatalf("revision: ProofFrames=%v HasKeyedNonces=%v", inner.ProofFrames, inner.HasKeyedNonces())
+			if inner.HasKeyedNonces() != v.keyed {
+				t.Fatalf("revision: HasKeyedNonces=%v, want %v", inner.HasKeyedNonces(), v.keyed)
 			}
 
 			encoded, err := tx.MarshalBinary()
@@ -447,33 +445,29 @@ func TestOfficialHashVectors(t *testing.T) {
 	}
 }
 
-// TestJSONSignaturesFieldDecidesProofFrames checks that a signature-list JSON
-// transaction carrying a mode 3 frame is not misclassified as ProofFrames.
-func TestJSONSignaturesFieldDecidesProofFrames(t *testing.T) {
-	sender := common.HexToAddress("0x1111111111111111111111111111111111111111")
-	target := common.HexToAddress("0x2222222222222222222222222222222222222222")
-	orig := NewTx(&FrameTx{
-		ChainID: uint256.NewInt(1),
-		Sender:  sender,
-		Fees:    FrameFees{MaxFee: uint256.NewInt(1e15), GasTipCap: uint256.NewInt(1)},
-		Frames: []*Frame{
-			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
-			{Mode: FrameMode(3), Target: &target, Limits: FrameLimits{Execution: 5_000}, Value: new(uint256.Int)},
-		},
-	})
-
-	raw, err := orig.MarshalJSON()
-	if err != nil {
-		t.Fatalf("MarshalJSON: %v", err)
-	}
+// TestJSONLegacySignaturesFallsBackToUnknown checks that a legacy JSON frame
+// transaction carrying a signatures field is not decoded as a current FrameTx and
+// instead falls back to UnknownTx.
+func TestJSONLegacySignaturesFallsBackToUnknown(t *testing.T) {
+	raw := []byte(`{
+		"type": "0x6",
+		"hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+		"from": "0x1111111111111111111111111111111111111111",
+		"sender": "0x1111111111111111111111111111111111111111",
+		"chainId": "0x1",
+		"nonce": "0x0",
+		"maxFee": "0x1000",
+		"maxPriorityFeePerGas": "0x1",
+		"frames": [{"mode":"0x1","flags":"0x3","gasLimit":"0x1388","stateLimit":"0x0","value":"0x0","data":"0x"}],
+		"signatures": [{"scheme":"0x1","msg":"0x","signature":"0x01"}]
+	}`)
 
 	tx, err := UnmarshalJSONTx(raw)
 	if err != nil {
 		t.Fatalf("UnmarshalJSONTx: %v", err)
 	}
 
-	inner := tx.inner.(*FrameTx)
-	if inner.ProofFrames {
-		t.Fatal("transaction with signatures field should not decode as ProofFrames")
+	if _, ok := tx.inner.(*UnknownTx); !ok {
+		t.Fatalf("decoded as %T, want *UnknownTx", tx.inner)
 	}
 }

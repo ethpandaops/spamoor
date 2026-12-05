@@ -20,8 +20,8 @@ var (
 	testTarget  = common.HexToAddress("0x1234567890123456789012345678901234567890")
 )
 
-// buildTransferTx builds the canonical self-relayed transfer: a self_verify frame
-// followed by a value-bearing user operation.
+// buildTransferTx builds the canonical self-relayed transfer: a leading secp256k1
+// PROOF frame, a self_verify frame, and a value-bearing user operation.
 func buildTransferTx(t *testing.T, sender common.Address) *FrameTx {
 	t.Helper()
 
@@ -31,10 +31,10 @@ func buildTransferTx(t *testing.T, sender common.Address) *FrameTx {
 			GasFeeCap: uint256.NewInt(20e9),
 		},
 		[]*Frame{
+			Secp256k1ProofFrame(sender),
 			SelfVerifyFrame(DefaultCodeVerifyLimits(true)),
 			UserOpFrame(&testTarget, uint256.NewInt(1e15), nil, FrameLimits{Execution: 30_000}),
 		},
-		[]*FrameSignature{SenderSignature()},
 	)
 }
 
@@ -89,19 +89,19 @@ func TestFrameTxRoundTrip(t *testing.T) {
 		t.Fatalf("decoded to %T", decoded.Inner())
 	}
 
-	if len(inner.Frames) != 2 || len(inner.Signatures) != 1 {
-		t.Fatal("frame or signature list changed across encoding")
+	if len(inner.Frames) != 3 {
+		t.Fatalf("frame list length changed across encoding: got %d, want 3", len(inner.Frames))
 	}
 
-	if inner.Frames[0].Target != nil {
+	if inner.Frames[1].Target != nil {
 		t.Fatal("nil target did not survive encoding")
 	}
 
-	if inner.Frames[1].Target == nil || *inner.Frames[1].Target != testTarget {
+	if inner.Frames[2].Target == nil || *inner.Frames[2].Target != testTarget {
 		t.Fatal("user op target did not survive encoding")
 	}
 
-	if inner.Frames[1].Limits.Execution != 30_000 {
+	if inner.Frames[2].Limits.Execution != 30_000 {
 		t.Fatal("frame limits did not survive encoding")
 	}
 
@@ -114,9 +114,8 @@ func TestFrameTxRoundTrip(t *testing.T) {
 	}
 }
 
-// TestFrameSigHashElision checks that entries signing the canonical digest have their
-// own signature bytes elided from the preimage, and that entries with an explicit
-// digest do not.
+// TestFrameSigHashElision checks that uncommitted proof frames elide their proof bytes
+// from the preimage, while committed proof frames include their proof digest.
 func TestFrameSigHashElision(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -132,34 +131,36 @@ func TestFrameSigHashElision(t *testing.T) {
 		t.Fatalf("failed signing: %v", err)
 	}
 
-	if len(tx.Signatures[0].Signature) != 65 {
-		t.Fatalf("secp256k1 entry should be 65 bytes, got %d", len(tx.Signatures[0].Signature))
+	_, _, proof, ok := tx.Frames[0].ProofClaim()
+	if !ok || len(proof) != Secp256k1ProofLength {
+		t.Fatalf("secp256k1 proof should be %d bytes, got %d (ok=%v)", Secp256k1ProofLength, len(proof), ok)
 	}
 
 	if after := sigHash(t, tx); after != before {
-		t.Fatal("signing an empty-msg entry changed the signature hash")
+		t.Fatal("signing an uncommitted proof frame changed the signature hash")
 	}
 
-	// An entry with an explicit digest keeps its bytes in the preimage, so filling it
-	// must change the hash.
+	// A committed proof frame with an explicit digest covers keccak256(proof), so
+	// filling it must change the signature hash.
 	digest := common.HexToHash("0x1122334455667788112233445566778811223344556677881122334455667788")
-	tx.Signatures = append(tx.Signatures, &FrameSignature{
-		Scheme: SigSchemeSecp256k1,
-		Signer: testTarget.Bytes(),
-		Msg:    digest.Bytes(),
-	})
+	committed, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(testTarget.Bytes()), digest, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tx.Frames = append([]*Frame{tx.Frames[0], committed}, tx.Frames[1:]...)
 
 	withEmpty := sigHash(t, tx)
 
-	tx.Signatures[1].Signature = bytes.Repeat([]byte{0xaa}, 65)
+	copy(tx.Frames[1].Data[ProofClaimLength:], bytes.Repeat([]byte{0xaa}, Secp256k1ProofLength))
 
 	if withFilled := sigHash(t, tx); withFilled == withEmpty {
-		t.Fatal("an explicit-digest entry's signature bytes should be covered by the hash")
+		t.Fatal("a committed proof frame's proof bytes should be covered by the hash")
 	}
 }
 
-// TestFrameSignatureRecovery checks that the entry encoding is v || r || s, which
-// differs from go-ethereum's r || s || v.
+// TestFrameSignatureRecovery checks that the secp256k1 proof encoding is v || r || s,
+// which differs from go-ethereum's r || s || v.
 func TestFrameSignatureRecovery(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -174,7 +175,10 @@ func TestFrameSignatureRecovery(t *testing.T) {
 		t.Fatalf("failed signing: %v", err)
 	}
 
-	entry := tx.Signatures[0].Signature
+	_, _, entry, ok := tx.Frames[0].ProofClaim()
+	if !ok {
+		t.Fatal("missing secp256k1 proof claim")
+	}
 
 	// Rearrange into go-ethereum's layout to recover with its primitives.
 	gethSig := make([]byte, 65)
@@ -191,11 +195,11 @@ func TestFrameSignatureRecovery(t *testing.T) {
 	copy(recovered[:], crypto.Keccak256(pub[1:])[12:])
 
 	if recovered != sender {
-		t.Fatalf("entry recovered to %s, want %s", recovered, sender)
+		t.Fatalf("proof recovered to %s, want %s", recovered, sender)
 	}
 }
 
-// TestFrameP256Signature checks P256 entry signing and the derived signer address.
+// TestFrameP256Signature checks P256 proof signing and the derived key hash.
 func TestFrameP256Signature(t *testing.T) {
 	key, err := generateP256Key()
 	if err != nil {
@@ -203,39 +207,43 @@ func TestFrameP256Signature(t *testing.T) {
 	}
 
 	sender := common.HexToAddress("0xaaaa000000000000000000000000000000000001")
+	p256Frame, err := ProtocolProofFrame(P256Verifier, common.Hash{1}, common.Hash{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	tx := NewFrameTx(testChainID, sender, 0,
 		FrameFees{GasFeeCap: uint256.NewInt(1e9)},
-		[]*Frame{SelfVerifyFrame(FrameLimits{Execution: 5_000})},
-		[]*FrameSignature{SenderSignature(), {Scheme: SigSchemeP256}},
+		[]*Frame{
+			Secp256k1ProofFrame(sender),
+			p256Frame,
+			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
+		},
 	)
 
-	if err := tx.SignEntryP256(1, key); err != nil {
-		t.Fatalf("failed signing P256 entry: %v", err)
+	if err := tx.SignProofP256(1, key); err != nil {
+		t.Fatalf("failed signing P256 proof: %v", err)
 	}
 
-	if len(tx.Signatures[1].Signature) != 128 {
-		t.Fatalf("P256 signature should be 128 bytes, got %d", len(tx.Signatures[1].Signature))
+	keyHash, _, proof, ok := tx.Frames[1].ProofClaim()
+	if !ok || len(proof) != P256ProofLength {
+		t.Fatalf("P256 proof should be %d bytes, got %d (ok=%v)", P256ProofLength, len(proof), ok)
 	}
 
-	signer, ok := tx.Signatures[1].ResolvedSigner(sender)
-	if !ok {
-		t.Fatal("P256 entry should resolve a signer")
+	wantKey := common.BytesToHash(P256Signer(key.X, key.Y).Bytes())
+	if keyHash != wantKey {
+		t.Fatalf("P256 key hash %s, want %s", keyHash, wantKey)
 	}
 
-	if signer != P256Signer(key.X, key.Y) {
-		t.Fatal("P256 signer address does not match the public key")
-	}
-
-	// The signer is part of the canonical signature hash, so the entry has to verify
-	// against the hash the finished transaction has rather than the one it had while
-	// the signer field was still empty.
+	// The key is part of the canonical signature hash, so the proof has to verify
+	// against the hash the finished transaction has rather than the one it had before
+	// SignProofP256 populated the key.
 	digest := sigHash(t, tx)
-	r := new(big.Int).SetBytes(tx.Signatures[1].Signature[0:32])
-	s := new(big.Int).SetBytes(tx.Signatures[1].Signature[32:64])
+	r := new(big.Int).SetBytes(proof[0:32])
+	s := new(big.Int).SetBytes(proof[32:64])
 
 	if !ecdsa.Verify(&key.PublicKey, digest[:], r, s) {
-		t.Fatal("P256 signature does not verify against the transaction's signature hash")
+		t.Fatal("P256 proof does not verify against the transaction's signature hash")
 	}
 }
 
@@ -244,22 +252,24 @@ func TestFrameP256Signature(t *testing.T) {
 func TestFrameIntrinsicGas(t *testing.T) {
 	sender := common.HexToAddress("0xaaaa000000000000000000000000000000000001")
 	data := []byte{0x00, 0x01, 0x02, 0x00}
+	proofFrame := Secp256k1ProofFrame(sender)
+	copy(proofFrame.Data[ProofClaimLength:], bytes.Repeat([]byte{0x11}, Secp256k1ProofLength))
 
 	tx := NewFrameTx(testChainID, sender, 0,
 		FrameFees{GasFeeCap: uint256.NewInt(1e9)},
 		[]*Frame{
+			proofFrame,
 			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
 			UserOpFrame(&testTarget, uint256.NewInt(1), data, FrameLimits{Execution: 30_000, State: 1_000}),
 		},
-		[]*FrameSignature{{Scheme: SigSchemeSecp256k1, Signature: bytes.Repeat([]byte{0x11}, 65)}},
 	)
 
-	// 12000 base + 2*475 per frame + 2800 signature verification.
-	want := uint64(12_000 + 2*475 + 2800)
-	// Frame data: two zero bytes (1 token each) and two non-zero (4 tokens each).
+	// 12000 base + 3*475 per frame.
+	want := uint64(12_000 + 3*475)
+	// Proof frame data: weighted claim (64 bytes) + flat all-non-zero proof (65 bytes).
+	want += StandardTokenCost * (weightedTokens(proofFrame.Data[:ProofClaimLength]) + floorTokens(proofFrame.Data[ProofClaimLength:]))
+	// User op frame data: two zero bytes (1 token each) and two non-zero (4 tokens each).
 	want += StandardTokenCost * (1 + 4 + 4 + 1)
-	// Signature bytes: 65 non-zero bytes, empty signer and msg.
-	want += StandardTokenCost * (65 * 4)
 	// The user op carries value to a foreign target.
 	want += TxValueCost
 	// The envelope extension prices its own encoding as transaction data. The default
@@ -271,14 +281,14 @@ func TestFrameIntrinsicGas(t *testing.T) {
 		t.Fatalf("intrinsic gas = %d, want %d", got, want)
 	}
 
-	floorTokens := uint64(len(data)+65)*StandardTokenCost + extensionTokens
-	wantFloor := uint64(12_000+2*475+2800) + TxValueCost + TotalCostFloorPerToken*floorTokens
+	floorTokensTotal := uint64(len(proofFrame.Data)+len(data))*StandardTokenCost + extensionTokens
+	wantFloor := uint64(12_000+3*475) + TxValueCost + TotalCostFloorPerToken*floorTokensTotal
 
 	if got := tx.CalldataFloorGas(); got != wantFloor {
 		t.Fatalf("calldata floor gas = %d, want %d", got, wantFloor)
 	}
 
-	wantMax := want + 5_000 + 30_000 + 1_000
+	wantMax := want + proofFrame.Limits.Execution + 5_000 + 30_000 + 1_000
 	if got := tx.MaxGas(); got != wantMax {
 		t.Fatalf("max gas = %d, want %d", got, wantMax)
 	}
@@ -305,16 +315,18 @@ func TestFrameIntrinsicGas(t *testing.T) {
 	}
 }
 
-// TestFrameKeyedNonceAccessCost checks that each non-zero nonce key adds EIP-8250's
+// TestFrameKeyedNonceAccessCost checks that each nonce key adds EIP-8250's
 // KEYED_NONCE_ACCESS_COST to both the intrinsic cost and the calldata floor, and that
-// the legacy key set adds nothing.
+// the empty legacy key set adds nothing.
 func TestFrameKeyedNonceAccessCost(t *testing.T) {
 	sender := common.HexToAddress("0xaaaa000000000000000000000000000000000001")
 	newTx := func() *FrameTx {
 		return NewFrameTx(testChainID, sender, 0,
 			FrameFees{GasFeeCap: uint256.NewInt(1e9)},
-			[]*Frame{SelfVerifyFrame(FrameLimits{Execution: 5_000})},
-			[]*FrameSignature{{Scheme: SigSchemeSecp256k1, Signature: bytes.Repeat([]byte{0x11}, 65)}},
+			[]*Frame{
+				Secp256k1ProofFrame(sender),
+				SelfVerifyFrame(FrameLimits{Execution: 5_000}),
+			},
 		)
 	}
 
@@ -353,7 +365,6 @@ func TestFrameValidatePayload(t *testing.T) {
 
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
-	// ValidatePayload checks the encoded signature bytes, so build signed.
 	valid := func() *FrameTx {
 		tx := buildTransferTx(t, sender)
 		if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
@@ -367,8 +378,8 @@ func TestFrameValidatePayload(t *testing.T) {
 		t.Fatalf("canonical transfer should be valid: %v", err)
 	}
 
-	if err := valid().VerifySignatures(); err != nil {
-		t.Fatalf("canonical transfer signatures should verify: %v", err)
+	if err := valid().VerifyProofs(); err != nil {
+		t.Fatalf("canonical transfer proofs should verify: %v", err)
 	}
 
 	cases := []struct {
@@ -382,30 +393,21 @@ func TestFrameValidatePayload(t *testing.T) {
 				tx.Frames[i] = SelfVerifyFrame(FrameLimits{})
 			}
 		}},
-		{"reserved flag bits", func(tx *FrameTx) { tx.Frames[1].Flags = 0x8 }},
-		{"value outside SENDER mode", func(tx *FrameTx) { tx.Frames[0].Value = uint256.NewInt(1) }},
-		{"unknown mode", func(tx *FrameTx) { tx.Frames[1].Mode = 5 }},
-		{"unknown signature scheme", func(tx *FrameTx) { tx.Signatures[0].Scheme = 0x7 }},
-		{"arbitrary entry with signer", func(tx *FrameTx) {
-			tx.Signatures[0].Scheme = SigSchemeArbitrary
-			tx.Signatures[0].Signer = testTarget.Bytes()
-		}},
-		{"short signer", func(tx *FrameTx) { tx.Signatures[0].Signer = []byte{0x01} }},
-		{"bad msg length", func(tx *FrameTx) { tx.Signatures[0].Msg = []byte{0x01} }},
-		{"zero explicit digest", func(tx *FrameTx) { tx.Signatures[0].Msg = make([]byte, 32) }},
-		{"blob fee without blobs", func(tx *FrameTx) {
-			tx.LegacyFees = true
-			tx.Fees.BlobFeeCap = uint256.NewInt(1)
-		}},
+		{"reserved flag bits", func(tx *FrameTx) { tx.Frames[2].Flags = 0x8 }},
+		{"value outside SENDER mode", func(tx *FrameTx) { tx.Frames[1].Value = uint256.NewInt(1) }},
+		{"unknown mode", func(tx *FrameTx) { tx.Frames[2].Mode = 5 }},
+		{"proof after non-proof", func(tx *FrameTx) { tx.Frames[0], tx.Frames[1] = tx.Frames[1], tx.Frames[0] }},
+		{"proof short claim", func(tx *FrameTx) { tx.Frames[0].Data = tx.Frames[0].Data[:63] }},
+		{"proof zero key", func(tx *FrameTx) { clear(tx.Frames[0].Data[:32]) }},
+		{"committed proof with zero msg", func(tx *FrameTx) { tx.Frames[0].Flags = ProofCommitFlag }},
 		{"bad blob hash version", func(tx *FrameTx) {
 			tx.BlobHashes = []common.Hash{{0x02}}
-			tx.Fees.BlobFeeCap = uint256.NewInt(1)
 		}},
-		{"approve execution for foreign target", func(tx *FrameTx) { tx.Frames[0].Target = &testTarget }},
-		{"batch flag on last frame", func(tx *FrameTx) { tx.Frames[1].Flags |= AtomicBatchFlag }},
-		{"batch flag in VERIFY mode", func(tx *FrameTx) { tx.Frames[0].Flags |= AtomicBatchFlag }},
+		{"approve execution for foreign target", func(tx *FrameTx) { tx.Frames[1].Target = &testTarget }},
+		{"batch flag on last frame", func(tx *FrameTx) { tx.Frames[2].Flags |= AtomicBatchFlag }},
+		{"batch flag in VERIFY mode", func(tx *FrameTx) { tx.Frames[1].Flags |= AtomicBatchFlag }},
 		{"execution gas over the cap", func(tx *FrameTx) {
-			tx.Frames[1].Limits.Execution = TxMaxGasLimit
+			tx.Frames[2].Limits.Execution = TxMaxGasLimit
 		}},
 	}
 
@@ -435,9 +437,9 @@ func TestFrameMempoolPrefix(t *testing.T) {
 	verifyLimits := FrameLimits{Execution: 5_000}
 
 	newTx := func(frames ...*Frame) *FrameTx {
+		all := append([]*Frame{Secp256k1ProofFrame(sender)}, frames...)
 		tx := NewFrameTx(testChainID, sender, 0,
-			FrameFees{GasFeeCap: uint256.NewInt(1e9)}, frames,
-			[]*FrameSignature{SenderSignature()})
+			FrameFees{GasFeeCap: uint256.NewInt(1e9)}, all)
 
 		if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
 			t.Fatalf("failed signing: %v", err)
@@ -615,13 +617,12 @@ func TestFrameReceiptWithoutFrameFields(t *testing.T) {
 // transaction is read from "nonce", the field clients report it in. Reading it as zero
 // left every awaited frame transaction unconfirmed until stale recovery.
 func TestFrameTxJSONNonceField(t *testing.T) {
-	// reth bogota-devnet-1, block 1788 transaction 0 (nethermind and ethrex report it alike)
 	raw := `{"blockNumber":"0x6fc","from":"0xd23e74bc0622087c685981e9974a426d89701053","gas":"0xe051",
-		"maxFeePerGas":"0x4a817c800","maxPriorityFeePerGas":"0x77359400","maxFeePerBlobGas":"0x0",
+		"maxFee":"0xde0b6b3a7640000","maxPriorityFeePerGas":"0x77359400",
 		"hash":"0x9bc7aee18912f786f04fea5eaead7ffcb66b6582994c4a76ce4a3fb39cb9ede4","input":"0x",
-		"nonce":"0x29a","nonceKeys":["0x0"],"to":null,"transactionIndex":"0x0","value":"0x0","type":"0x6",
+		"nonce":"0x29a","nonceKeys":[],"to":null,"transactionIndex":"0x0","value":"0x0","type":"0x6",
 		"chainId":"0x1a38c5b87","frames":[{"mode":"0x1","flags":"0x3","executionGas":"0x1388","stateGas":"0x0",
-		"value":"0x0","data":"0x"}],"signatures":[{"scheme":"0x1","msg":"0x","signature":"0x01"}]}`
+		"value":"0x0","data":"0x"}]}`
 
 	tx, err := UnmarshalJSONTx([]byte(raw))
 	if err != nil {
@@ -637,7 +638,7 @@ func TestFrameTxJSONNonceField(t *testing.T) {
 	}
 
 	if !tx.UsesAccountNonce() {
-		t.Fatal("the legacy key set should use the account nonce")
+		t.Fatal("the empty key set should use the account nonce")
 	}
 }
 
@@ -676,9 +677,9 @@ func TestFrameExpiryValidity(t *testing.T) {
 			frames = mutate(expiry)
 		}
 
+		all := append([]*Frame{Secp256k1ProofFrame(sender)}, frames...)
 		tx := NewFrameTx(testChainID, sender, 0,
-			FrameFees{GasFeeCap: uint256.NewInt(1e9)}, frames,
-			[]*FrameSignature{SenderSignature()})
+			FrameFees{GasFeeCap: uint256.NewInt(1e9)}, all)
 
 		if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
 			t.Fatalf("failed signing: %v", err)
@@ -691,7 +692,7 @@ func TestFrameExpiryValidity(t *testing.T) {
 		t.Fatalf("a well-formed expiry frame should be valid: %v", err)
 	}
 
-	if deadline, ok := build(nil).Frames[0].ExpiryDeadline(); !ok || deadline != 1<<40 {
+	if deadline, ok := build(nil).Frames[1].ExpiryDeadline(); !ok || deadline != 1<<40 {
 		t.Fatalf("expiry deadline did not round-trip, got %d (ok=%v)", deadline, ok)
 	}
 
@@ -753,9 +754,9 @@ func TestFrameExpiryPlacement(t *testing.T) {
 	verifyLimits := FrameLimits{Execution: 5_000}
 
 	newTx := func(frames ...*Frame) *FrameTx {
+		all := append([]*Frame{Secp256k1ProofFrame(sender)}, frames...)
 		tx := NewFrameTx(testChainID, sender, 0,
-			FrameFees{GasFeeCap: uint256.NewInt(1e9)}, frames,
-			[]*FrameSignature{SenderSignature()})
+			FrameFees{GasFeeCap: uint256.NewInt(1e9)}, all)
 
 		if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
 			t.Fatalf("failed signing: %v", err)
@@ -784,9 +785,9 @@ func TestFrameExpiryPlacement(t *testing.T) {
 	}
 }
 
-// TestFrameSignatureBytesValidation checks the encoding rules that keep each signature
-// to a single valid form.
-func TestFrameSignatureBytesValidation(t *testing.T) {
+// TestFrameProofBytesValidation checks the encoding rules that keep each secp256k1
+// proof to a single canonical form.
+func TestFrameProofBytesValidation(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatalf("failed generating key: %v", err)
@@ -794,51 +795,52 @@ func TestFrameSignatureBytesValidation(t *testing.T) {
 
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
-	build := func(mutate func(sig *FrameSignature)) *FrameTx {
+	build := func(mutate func(frame *Frame)) *FrameTx {
 		tx := buildTransferTx(t, sender)
 		if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
 			t.Fatalf("failed signing: %v", err)
 		}
 
-		mutate(tx.Signatures[0])
+		mutate(tx.Frames[0])
 
 		return tx
 	}
 
 	cases := []struct {
 		name   string
-		mutate func(sig *FrameSignature)
+		mutate func(frame *Frame)
 	}{
-		{"short signature", func(s *FrameSignature) { s.Signature = s.Signature[:64] }},
-		{"recovery id out of range", func(s *FrameSignature) { s.Signature[0] = 27 }},
-		{"zero r", func(s *FrameSignature) { copy(s.Signature[1:33], make([]byte, 32)) }},
-		{"zero s", func(s *FrameSignature) { copy(s.Signature[33:65], make([]byte, 32)) }},
-		{"high s", func(s *FrameSignature) {
+		{"short signature", func(f *Frame) { f.Data = f.Data[:ProofClaimLength+64] }},
+		{"recovery id out of range", func(f *Frame) { f.Data[ProofClaimLength] = 27 }},
+		{"zero r", func(f *Frame) { clear(f.Data[ProofClaimLength+1 : ProofClaimLength+33]) }},
+		{"zero s", func(f *Frame) { clear(f.Data[ProofClaimLength+33 : ProofClaimLength+65]) }},
+		{"high s", func(f *Frame) {
 			// N - s is the malleable counterpart of a canonical low-s value.
 			order := crypto.S256().Params().N
-			s2 := new(big.Int).Sub(order, new(big.Int).SetBytes(s.Signature[33:65]))
-			s2.FillBytes(s.Signature[33:65])
+			sBytes := f.Data[ProofClaimLength+33 : ProofClaimLength+65]
+			s2 := new(big.Int).Sub(order, new(big.Int).SetBytes(sBytes))
+			s2.FillBytes(sBytes)
 		}},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := build(tc.mutate).ValidatePayload(); err == nil {
-				t.Fatal("expected a validation error")
+			if err := build(tc.mutate).VerifyProofs(); err == nil {
+				t.Fatal("expected a proof verification error")
 			}
 		})
 	}
 
-	// Tampering with a covered field leaves the encoding valid but the signature wrong.
-	tampered := build(func(*FrameSignature) {})
-	tampered.Frames[1].Value = uint256.NewInt(999)
+	// Tampering with a covered field leaves the encoding valid but the proof wrong.
+	tampered := build(func(*Frame) {})
+	tampered.Frames[2].Value = uint256.NewInt(999)
 
 	if err := tampered.ValidatePayload(); err != nil {
 		t.Fatalf("a tampered transaction should still be structurally valid: %v", err)
 	}
 
-	if err := tampered.VerifySignatures(); err == nil {
-		t.Fatal("VerifySignatures should reject a transaction signed over different content")
+	if err := tampered.VerifyProofs(); err == nil {
+		t.Fatal("VerifyProofs should reject a transaction signed over different content")
 	}
 }
 
@@ -860,8 +862,8 @@ func TestFrameEnvelopeShapes(t *testing.T) {
 		extensions FrameExtensions
 		fields     int
 	}{
-		{"8141", 0, 7},
-		{"8141+8250", FrameExtKeyedNonces, 8},
+		{"8141", 0, 6},
+		{"8141+8250", FrameExtKeyedNonces, 7},
 	}
 
 	for _, shape := range shapes {
@@ -869,10 +871,10 @@ func TestFrameEnvelopeShapes(t *testing.T) {
 			tx := NewFrameTxWithExtensions(shape.extensions, testChainID, sender, 7,
 				FrameFees{GasTipCap: uint256.NewInt(1e9), GasFeeCap: uint256.NewInt(20e9)},
 				[]*Frame{
+					Secp256k1ProofFrame(sender),
 					SelfVerifyFrame(FrameLimits{Execution: 5_000}),
 					UserOpFrame(&testTarget, nil, nil, FrameLimits{Execution: 30_000}),
-				},
-				[]*FrameSignature{SenderSignature()})
+				})
 
 			if tx.Extensions.String() != shape.name {
 				t.Fatalf("extension name = %s, want %s", tx.Extensions, shape.name)
@@ -967,8 +969,10 @@ func TestFrameExtensionMismatch(t *testing.T) {
 	base := func() *FrameTx {
 		return NewFrameTxWithExtensions(0, testChainID, sender, 1,
 			FrameFees{GasFeeCap: uint256.NewInt(1e9)},
-			[]*Frame{SelfVerifyFrame(FrameLimits{Execution: 5_000})},
-			[]*FrameSignature{{Scheme: SigSchemeSecp256k1, Signature: bytes.Repeat([]byte{0x11}, 65)}})
+			[]*Frame{
+				Secp256k1ProofFrame(sender),
+				SelfVerifyFrame(FrameLimits{Execution: 5_000}),
+			})
 	}
 
 	withKeys := base()
@@ -991,9 +995,9 @@ func TestFrameAssertMode(t *testing.T) {
 	assertions := common.HexToAddress("0xeeee000000000000000000000000000000000006")
 
 	build := func(frames ...*Frame) *FrameTx {
+		all := append([]*Frame{Secp256k1ProofFrame(sender)}, frames...)
 		tx := NewFrameTx(testChainID, sender, 0,
-			FrameFees{GasFeeCap: uint256.NewInt(1e9)}, frames,
-			[]*FrameSignature{SenderSignature()})
+			FrameFees{GasFeeCap: uint256.NewInt(1e9)}, all)
 
 		if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
 			t.Fatalf("failed signing: %v", err)
@@ -1020,12 +1024,12 @@ func TestFrameAssertMode(t *testing.T) {
 		t.Fatalf("ASSERT frames sit outside the validation prefix: %v", err)
 	}
 
-	if species := valid.Frames[2].Species(sender); species != SpeciesAssert {
+	if species := valid.Frames[3].Species(sender); species != SpeciesAssert {
 		t.Fatalf("ASSERT frame classified as %s", species)
 	}
 
-	if idx := valid.AssertIndex(); idx != 2 {
-		t.Fatalf("AssertIndex = %d, want 2", idx)
+	if idx := valid.AssertIndex(); idx != 3 {
+		t.Fatalf("AssertIndex = %d, want 3", idx)
 	}
 
 	// A non-ASSERT frame after an ASSERT frame is invalid.
@@ -1036,7 +1040,7 @@ func TestFrameAssertMode(t *testing.T) {
 
 	// Mode 5 remains unknown.
 	bad := build(SelfVerifyFrame(FrameLimits{Execution: 5_000}), userOp())
-	bad.Frames[1].Mode = 5
+	bad.Frames[2].Mode = 5
 
 	if err := bad.ValidatePayload(); err == nil {
 		t.Fatal("mode 5 should be rejected")
@@ -1044,7 +1048,7 @@ func TestFrameAssertMode(t *testing.T) {
 
 	// An ASSERT frame carrying value is rejected, as for any non-SENDER frame.
 	valued := build(SelfVerifyFrame(FrameLimits{Execution: 5_000}), assert())
-	valued.Frames[1].Value = uint256.NewInt(1)
+	valued.Frames[2].Value = uint256.NewInt(1)
 
 	if err := valued.ValidatePayload(); err == nil {
 		t.Fatal("an ASSERT frame carrying value should be rejected")
@@ -1064,8 +1068,7 @@ func TestDurableFrames(t *testing.T) {
 
 	build := func(frames ...*Frame) *FrameTx {
 		return NewFrameTx(testChainID, sender, 0,
-			FrameFees{GasFeeCap: uint256.NewInt(1e9)}, frames,
-			[]*FrameSignature{SenderSignature()})
+			FrameFees{GasFeeCap: uint256.NewInt(1e9)}, frames)
 	}
 
 	statuses := func(codes ...uint64) *FrameReceiptExtra {

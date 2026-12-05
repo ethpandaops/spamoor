@@ -12,19 +12,8 @@ import (
 	"github.com/holiman/uint256"
 )
 
-// Tests for the EIP-8141 revision bogota-devnet-2 runs: the max_fee budget
-// (EIPs#12414), signature lengths in the signature hash (EIPs#12502) and EIP-8250's
-// single-use pricing exemption (EIPs#12534).
-
-// setLegacyFrameFees selects the builders' fee revision for the test's duration.
-func setLegacyFrameFees(t *testing.T, value bool) {
-	t.Helper()
-
-	previous := LegacyFrameFees
-	LegacyFrameFees = value
-
-	t.Cleanup(func() { LegacyFrameFees = previous })
-}
+// Tests for the max_fee budget, proof elision/pricing in the signature hash, and
+// EIP-8250's single-use pricing exemption.
 
 // feeListLength returns the number of fields in an encoded payload's fee list.
 func feeListLength(t *testing.T, tx *FrameTx) int {
@@ -53,165 +42,107 @@ func feeListLength(t *testing.T, tx *FrameTx) int {
 	return count
 }
 
-// TestFrameFeeRevisionsRoundTrip checks that both fee layouts encode as their EIP text
-// says, and that decoding, by binary and by JSON, recovers the revision and the hash.
-func TestFrameFeeRevisionsRoundTrip(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatalf("failed generating key: %v", err)
-	}
-
+// TestFrameFeeBudgetRoundTrip checks that the 2-field fee budget encodes as specified
+// and round-trips through both binary and JSON preserving hash and sig hash.
+func TestFrameFeeBudgetRoundTrip(t *testing.T) {
+	key := mustKey(t)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
-	for _, legacy := range []bool{false, true} {
-		setLegacyFrameFees(t, legacy)
-
-		tx := buildTransferTx(t, sender)
-		if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
-			t.Fatalf("legacy=%v: failed signing: %v", legacy, err)
-		}
-
-		if want := map[bool]int{false: 2, true: 3}[legacy]; feeListLength(t, tx) != want {
-			t.Fatalf("legacy=%v: fee list has %d fields, want %d", legacy, feeListLength(t, tx), want)
-		}
-
-		if !legacy && (tx.Fees.MaxFee == nil || tx.Fees.MaxFee.IsZero()) {
-			t.Fatal("signing did not derive max_fee")
-		}
-
-		if err := tx.ValidatePayload(); err != nil {
-			t.Fatalf("legacy=%v: rejected: %v", legacy, err)
-		}
-
-		sent := NewTx(tx)
-
-		encoded, err := sent.MarshalBinary()
-		if err != nil {
-			t.Fatalf("legacy=%v: failed encoding: %v", legacy, err)
-		}
-
-		decoded, err := DecodeTx(encoded)
-		if err != nil {
-			t.Fatalf("legacy=%v: failed decoding: %v", legacy, err)
-		}
-
-		back, _ := decoded.Inner().(*FrameTx)
-		if back.LegacyFees != legacy || decoded.Hash() != sent.Hash() || sigHash(t, back) != sigHash(t, tx) {
-			t.Fatalf("legacy=%v: decoded LegacyFees=%v, hash or sig hash changed", legacy, back.LegacyFees)
-		}
-
-		asJSON, err := sent.MarshalJSON()
-		if err != nil {
-			t.Fatalf("legacy=%v: failed JSON encoding: %v", legacy, err)
-		}
-
-		if bytes.Contains(asJSON, []byte(`"maxFee"`)) == legacy {
-			t.Fatalf("legacy=%v: JSON is %s", legacy, asJSON)
-		}
-
-		fromJSON, err := UnmarshalJSONTx(asJSON)
-		if err != nil {
-			t.Fatalf("legacy=%v: failed JSON decoding: %v", legacy, err)
-		}
-
-		if fromJSON.Hash() != sent.Hash() {
-			t.Fatalf("legacy=%v: hash changed across JSON", legacy)
-		}
-	}
-}
-
-// TestFrameSigHashCommitsToLength checks that an elided signature is replaced by its
-// length: rewriting its bytes keeps the hash, changing its length does not. Under
-// LegacyFees neither changes it.
-func TestFrameSigHashCommitsToLength(t *testing.T) {
-	sender := crypto.PubkeyToAddress(mustKey(t).PublicKey)
-
-	for _, legacy := range []bool{false, true} {
-		setLegacyFrameFees(t, legacy)
-
-		tx := buildTransferTx(t, sender)
-		tx.Signatures = append(tx.Signatures, ArbitrarySignature(bytes.Repeat([]byte{0x01}, 32)))
-
-		base := sigHash(t, tx)
-
-		tx.Signatures[1].Signature = bytes.Repeat([]byte{0x02}, 32)
-		if sigHash(t, tx) != base {
-			t.Fatalf("legacy=%v: rewriting elided bytes changed the hash", legacy)
-		}
-
-		tx.Signatures[1].Signature = bytes.Repeat([]byte{0x02}, 33)
-		if changed := sigHash(t, tx) != base; changed == legacy {
-			t.Fatalf("legacy=%v: padding the elided bytes changed the hash: %v", legacy, changed)
-		}
-	}
-}
-
-// TestFrameSigHashMatchesSpec rebuilds compute_sig_hash from the EIP text: each
-// empty-msg entry's signature replaced by its length as an RLP integer.
-func TestFrameSigHashMatchesSpec(t *testing.T) {
-	key := mustKey(t)
-	tx := buildTransferTx(t, crypto.PubkeyToAddress(key.PublicKey))
-	tx.Signatures = append(tx.Signatures, ArbitrarySignature([]byte{0x00, 0x01, 0x02}))
-
+	tx := buildTransferTx(t, sender)
 	if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
 		t.Fatalf("failed signing: %v", err)
 	}
 
-	type specSignature struct {
-		Scheme    FrameSigScheme
-		Signer    []byte
-		Msg       []byte
-		Signature uint64
+	if got := feeListLength(t, tx); got != 2 {
+		t.Fatalf("fee list has %d fields, want 2", got)
 	}
 
-	type specFees struct{ MaxFee, MaxPriorityFeePerGas *uint256.Int }
-
-	preimage := []any{
-		tx.ChainID, tx.NonceKeys, tx.NonceSeq, tx.Sender, tx.Frames,
-		[]*specSignature{{SigSchemeSecp256k1, nil, nil, 65}, {SigSchemeArbitrary, nil, nil, 3}},
-		&specFees{tx.Fees.MaxFee, tx.Fees.GasTipCap}, tx.BlobHashes,
+	if tx.Fees.MaxFee == nil || tx.Fees.MaxFee.IsZero() {
+		t.Fatal("signing did not derive max_fee")
 	}
 
-	encoded, err := rlp.EncodeToBytes(preimage)
+	if err := tx.ValidatePayload(); err != nil {
+		t.Fatalf("rejected: %v", err)
+	}
+
+	sent := NewTx(tx)
+
+	encoded, err := sent.MarshalBinary()
 	if err != nil {
-		t.Fatalf("failed encoding preimage: %v", err)
+		t.Fatalf("failed encoding: %v", err)
 	}
 
-	if want := crypto.Keccak256Hash(append([]byte{FrameTxType}, encoded...)); sigHash(t, tx) != want {
-		t.Fatalf("sig hash = %s, want %s", sigHash(t, tx), want)
+	decoded, err := DecodeTx(encoded)
+	if err != nil {
+		t.Fatalf("failed decoding: %v", err)
+	}
+
+	back, _ := decoded.Inner().(*FrameTx)
+	if decoded.Hash() != sent.Hash() || sigHash(t, back) != sigHash(t, tx) {
+		t.Fatal("hash or sig hash changed across binary round-trip")
+	}
+
+	asJSON, err := sent.MarshalJSON()
+	if err != nil {
+		t.Fatalf("failed JSON encoding: %v", err)
+	}
+
+	if !bytes.Contains(asJSON, []byte(`"maxFee"`)) {
+		t.Fatalf("JSON missing maxFee: %s", asJSON)
+	}
+
+	fromJSON, err := UnmarshalJSONTx(asJSON)
+	if err != nil {
+		t.Fatalf("failed JSON decoding: %v", err)
+	}
+
+	if fromJSON.Hash() != sent.Hash() {
+		t.Fatal("hash changed across JSON")
 	}
 }
 
-// TestFrameElidedSignaturePricing checks that elided signature bytes are priced by
-// length, as if all non-zero, while explicit-msg entries keep the weighted price.
-func TestFrameElidedSignaturePricing(t *testing.T) {
+// TestFrameSigHashCommitsToProofLength checks that an uncommitted proof's bytes are
+// elided to their length: rewriting proof bytes keeps the hash, changing length does not.
+func TestFrameSigHashCommitsToProofLength(t *testing.T) {
+	sender := crypto.PubkeyToAddress(mustKey(t).PublicKey)
+	tx := buildTransferTx(t, sender)
+
+	base := sigHash(t, tx)
+
+	copy(tx.Frames[0].Data[ProofClaimLength:], bytes.Repeat([]byte{0x02}, Secp256k1ProofLength))
+	if sigHash(t, tx) != base {
+		t.Fatal("rewriting uncommitted proof bytes changed the signature hash")
+	}
+
+	tx.Frames[0].Data = append(tx.Frames[0].Data, 0x03)
+	if sigHash(t, tx) == base {
+		t.Fatal("changing proof length did not change the signature hash")
+	}
+}
+
+// TestFrameElidedProofPricing checks that proof bytes in a PROOF frame are priced at
+// the flat all-non-zero rate while the 64-byte claim uses weighted calldata pricing.
+func TestFrameElidedProofPricing(t *testing.T) {
 	sender := crypto.PubkeyToAddress(mustKey(t).PublicKey)
 	zeros := make([]byte, 10)
+	verifier := common.HexToAddress("0xc0de")
+	keyHash := common.HexToHash("0x01")
 
-	for _, legacy := range []bool{false, true} {
-		setLegacyFrameFees(t, legacy)
+	baseTx := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
+		[]*Frame{SelfVerifyFrame(FrameLimits{Execution: 5_000})})
+	without := baseTx.IntrinsicGas()
 
-		tx := buildTransferTx(t, sender)
-		without := tx.IntrinsicGas()
+	withProof := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
+		[]*Frame{
+			ProofFrame(verifier, keyHash, common.Hash{}, zeros, 5_000, false),
+			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
+		})
 
-		tx.Signatures = append(tx.Signatures, ArbitrarySignature(zeros))
+	claim := withProof.Frames[0].Data[:ProofClaimLength]
+	want := uint64(FrameTxPerFrameCost) + StandardTokenCost*(weightedTokens(claim)+floorTokens(zeros))
 
-		want := uint64(sigGasArbitrary) + StandardTokenCost*uint64(len(zeros))
-		if !legacy {
-			want = sigGasArbitrary + StandardTokenCost*4*uint64(len(zeros))
-		}
-
-		if got := tx.IntrinsicGas() - without; got != want {
-			t.Fatalf("legacy=%v: ten zero bytes cost %d, want %d", legacy, got, want)
-		}
-
-		// An explicit digest commits the bytes, so they keep the weighted price.
-		tx.Signatures[1].Msg = make([]byte, 32)
-		want = sigGasArbitrary + StandardTokenCost*uint64(32+len(zeros))
-
-		if got := tx.IntrinsicGas() - without; got != want {
-			t.Fatalf("legacy=%v: explicit-msg entry cost %d, want %d", legacy, got, want)
-		}
+	if got := withProof.IntrinsicGas() - without; got != want {
+		t.Fatalf("proof frame cost = %d, want %d", got, want)
 	}
 }
 
@@ -275,8 +206,6 @@ func TestFrameMaxCost(t *testing.T) {
 // TestFrameSingleUseNonceSeqUnpriced checks EIPs#12534: the single-use sequence is not
 // priced as transaction data, while the keys still are.
 func TestFrameSingleUseNonceSeqUnpriced(t *testing.T) {
-	setLegacyNonceKeyZero(t, false)
-
 	key := mustKey(t)
 	sequential := signedKeyedTx(t, key, keys(7), 0)
 	singleUse := signedKeyedTx(t, key, keys(7), MaxNonceSeq)
@@ -286,7 +215,6 @@ func TestFrameSingleUseNonceSeqUnpriced(t *testing.T) {
 	}
 
 	// rlp(0) = 0x80 is one non-zero byte.
-	singleUse.Signatures[0].Signature = sequential.Signatures[0].Signature
 	if got, want := singleUse.IntrinsicGas(), sequential.IntrinsicGas()-StandardTokenCost*4; got != want {
 		t.Fatalf("single-use intrinsic gas = %d, want %d", got, want)
 	}
@@ -334,75 +262,55 @@ func TestFrameMaxFeeBelowRequired(t *testing.T) {
 	}
 }
 
-// TestFramePaddedSignatureInvalidates is EIPs#12502's case: padding an empty-msg
-// ARBITRARY witness after the sender signed changes the signature hash, so the sender's
-// signature no longer verifies. Under LegacyFees the padding goes unnoticed.
-func TestFramePaddedSignatureInvalidates(t *testing.T) {
-	key := mustKey(t)
-
-	for _, legacy := range []bool{false, true} {
-		setLegacyFrameFees(t, legacy)
-
-		tx := buildTransferTx(t, crypto.PubkeyToAddress(key.PublicKey))
-		tx.Signatures = append(tx.Signatures, ArbitrarySignature(bytes.Repeat([]byte{0x01}, 32)))
-
-		if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
-			t.Fatalf("legacy=%v: failed signing: %v", legacy, err)
-		}
-
-		before := tx.IntrinsicGas()
-		tx.Signatures[1].Signature = append(tx.Signatures[1].Signature, make([]byte, 64)...)
-
-		if err := tx.VerifySignatures(); (err == nil) == !legacy {
-			t.Fatalf("legacy=%v: padded transaction verifies: %v", legacy, err == nil)
-		}
-
-		if tx.IntrinsicGas() <= before {
-			t.Fatalf("legacy=%v: padding did not raise the intrinsic gas", legacy)
-		}
-	}
-}
-
-// TestFrameMixedSignatureShapes checks that a key signing both an explicit-msg entry
-// and a canonical-hash entry signs the explicit one first, since the canonical hash
-// commits its bytes, and that signing out of that order is refused.
-func TestFrameMixedSignatureShapes(t *testing.T) {
+// TestFrameMixedProofShapes checks that a key signing both a committed explicit-msg
+// proof and a sig-hash proof signs the committed one first, and that signing out of
+// order while another party's committed proof is still unsigned is refused.
+func TestFrameMixedProofShapes(t *testing.T) {
 	key := mustKey(t)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
-	explicit := func() *FrameSignature {
-		entry := SignerSignature(sender)
-		entry.Msg = bytes.Repeat([]byte{0x42}, 32)
-
-		return entry
+	explicit, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(sender.Bytes()), common.HexToHash("0x42"), true)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	tx := buildTransferTx(t, sender)
-	tx.Signatures = append(tx.Signatures, explicit())
+	tx := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
+		[]*Frame{
+			Secp256k1ProofFrame(sender),
+			explicit,
+			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
+		})
 
 	if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
 		t.Fatalf("failed signing: %v", err)
 	}
 
-	if err := tx.VerifySignatures(); err != nil {
-		t.Fatalf("mixed entries do not verify: %v", err)
+	if err := tx.VerifyProofs(); err != nil {
+		t.Fatalf("mixed proofs do not verify: %v", err)
 	}
 
-	// Another party's explicit entry still unsigned: the canonical entry must wait.
-	other := buildTransferTx(t, sender)
-	pending := SignerSignature(testTarget)
-	pending.Msg = bytes.Repeat([]byte{0x42}, 32)
-	other.Signatures = append(other.Signatures, pending)
+	// Another party's committed proof still unsigned: the sig-hash proof must wait.
+	pending, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(testTarget.Bytes()), common.HexToHash("0x42"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	if err := other.SignEntry(0, key); err == nil {
-		t.Fatal("signed the canonical hash while an explicit-msg entry is unsigned")
+	other := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
+		[]*Frame{
+			Secp256k1ProofFrame(sender),
+			pending,
+			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
+		})
+
+	if err := other.SignProof(0, key); err == nil {
+		t.Fatal("signed the sig-hash proof while a committed proof is unsigned")
 	}
 }
 
-// TestFrameFeeListShapes checks that the decoder reads the two fee layouts as what they
-// are and refuses any other length rather than guessing.
+// TestFrameFeeListShapes checks that the decoder accepts only the 2-field fee budget
+// list and refuses any other length.
 func TestFrameFeeListShapes(t *testing.T) {
-	for count, want := range map[int]string{1: "error", 2: "budget", 3: "legacy", 4: "error"} {
+	for count, wantOK := range map[int]bool{1: false, 2: true, 3: false, 4: false} {
 		fields := make([]*uint256.Int, count)
 		for i := range fields {
 			fields[i] = uint256.NewInt(uint64(i + 1))
@@ -414,16 +322,10 @@ func TestFrameFeeListShapes(t *testing.T) {
 		}
 
 		tx := &FrameTx{}
+		err = tx.decodeFees(raw)
 
-		got := "budget"
-		if err := tx.decodeFees(raw); err != nil {
-			got = "error"
-		} else if tx.LegacyFees {
-			got = "legacy"
-		}
-
-		if got != want {
-			t.Errorf("%d-field fee list decoded as %s, want %s", count, got, want)
+		if (err == nil) != wantOK {
+			t.Errorf("%d-field fee list: err=%v, wantOK=%v", count, err, wantOK)
 		}
 	}
 }

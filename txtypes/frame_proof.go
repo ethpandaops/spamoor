@@ -20,8 +20,6 @@ import (
 // its data is key (32 bytes) || msg (32 bytes) || proof. A zero msg stands for the
 // canonical signature hash. Proof frames lead the frame list.
 const (
-	FrameModeProof FrameMode = 3
-
 	// ProofCommitFlag makes the signature hash commit to the proof's keccak256 digest.
 	ProofCommitFlag = 0x8
 
@@ -182,15 +180,10 @@ func (tx *FrameTx) elidedFrames() []any {
 	return frames
 }
 
-// IdentityHash returns the identifying hash of a ProofFrames transaction,
+// IdentityHash returns the identifying hash of a frame transaction,
 // keccak256(0x06 || rlp([sig_hash, witness_hash])), where witness_hash is keccak256 of
 // the concatenated keccak256 digests of every proof frame's proof, in frame order.
-// Older revisions are identified by the hash of their encoding.
 func (tx *FrameTx) IdentityHash() (common.Hash, bool) {
-	if !tx.ProofFrames {
-		return common.Hash{}, false
-	}
-
 	sigHash, err := tx.SigHash()
 	if err != nil {
 		return common.Hash{}, false
@@ -215,34 +208,16 @@ func (tx *FrameTx) IdentityHash() (common.Hash, bool) {
 // frameDataCost prices a frame's data in the intrinsic cost. A proof is elided from the
 // signature hash, so it is priced as if all non-zero.
 func (tx *FrameTx) frameDataCost(frame *Frame) uint64 {
-	if tx.ProofFrames && frame.IsProof() && len(frame.Data) >= ProofClaimLength {
+	if frame.IsProof() && len(frame.Data) >= ProofClaimLength {
 		return StandardTokenCost * (weightedTokens(frame.Data[:ProofClaimLength]) + floorTokens(frame.Data[ProofClaimLength:]))
 	}
 
 	return calldataCost(frame.Data)
 }
 
-// validateProofFrames checks the static rules of the ProofFrames revision: no signature
-// list, proof frames leading, a proof frame's flags, state budget and claim.
+// validateProofFrames checks the static rules for PROOF frames: leading placement,
+// flags, state budget, and claim shape.
 func (tx *FrameTx) validateProofFrames() error {
-	if !tx.ProofFrames {
-		for i, frame := range tx.Frames {
-			if frame.IsProof() {
-				return fmt.Errorf("%w: frame %d is a PROOF frame outside the PROOF frame revision", ErrInvalidFrameTx, i)
-			}
-		}
-
-		return nil
-	}
-
-	if len(tx.Signatures) != 0 {
-		return fmt.Errorf("%w: the PROOF frame revision has no signature list", ErrInvalidFrameTx)
-	}
-
-	if tx.LegacyFees {
-		return fmt.Errorf("%w: the PROOF frame revision uses the max_fee budget", ErrInvalidFrameTx)
-	}
-
 	for i, frame := range tx.Frames {
 		if !frame.IsProof() {
 			continue

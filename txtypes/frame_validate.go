@@ -1,14 +1,11 @@
 package txtypes
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"fmt"
 	"math/big"
 	"math/bits"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
 )
 
 // FrameSpecies classifies a frame for public mempool validation.
@@ -82,10 +79,6 @@ func (tx *FrameTx) ValidatePayload() error {
 		return fmt.Errorf("%w: frame count %d must be between 1 and %d", ErrInvalidFrameTx, len(tx.Frames), MaxFrames)
 	}
 
-	if tx.LegacyFees && len(tx.BlobHashes) == 0 && tx.Fees.BlobFeeCap != nil && !tx.Fees.BlobFeeCap.IsZero() {
-		return fmt.Errorf("%w: blob fee cap must be zero without blobs", ErrInvalidFrameTx)
-	}
-
 	for i, hash := range tx.BlobHashes {
 		if hash[0] != VersionedHashVersionKZG {
 			return fmt.Errorf("%w: blob hash %d has wrong version byte 0x%02x", ErrInvalidFrameTx, i, hash[0])
@@ -93,10 +86,6 @@ func (tx *FrameTx) ValidatePayload() error {
 	}
 
 	if err := tx.validateNonce(); err != nil {
-		return err
-	}
-
-	if err := tx.validateSignatures(); err != nil {
 		return err
 	}
 
@@ -149,9 +138,7 @@ func (tx *FrameTx) validateExpiryFrames() error {
 }
 
 // validateNonce checks the EIP-8250 keyed nonce constraints: at most MaxNonceKeys keys,
-// strictly increasing, and the single-use sequence only with a non-empty key set. Under
-// LegacyNonceKeyZero the older rules apply instead: at least one key, the zero key
-// alone, and a sequence below MaxNonceSeq.
+// strictly increasing, and the single-use sequence only with a non-empty key set.
 func (tx *FrameTx) validateNonce() error {
 	if !tx.HasKeyedNonces() {
 		// EIP-8141's scalar nonce: there are no keys to check, and carrying any
@@ -177,103 +164,8 @@ func (tx *FrameTx) validateNonce() error {
 		}
 	}
 
-	if tx.UsesLegacyNonceKeyZero() {
-		if len(tx.NonceKeys) == 0 {
-			return fmt.Errorf("%w: nonce key set is empty; this revision selects the account nonce with [0]", ErrInvalidFrameTx)
-		}
-
-		if tx.NonceKeys[0].IsZero() && len(tx.NonceKeys) != 1 {
-			return fmt.Errorf("%w: the zero nonce key must be used alone in this revision", ErrInvalidFrameTx)
-		}
-
-		if tx.NonceSeq == MaxNonceSeq {
-			return fmt.Errorf("%w: nonce sequence %d is out of range in this revision", ErrInvalidFrameTx, tx.NonceSeq)
-		}
-
-		return nil
-	}
-
 	if len(tx.NonceKeys) == 0 && tx.NonceSeq == MaxNonceSeq {
 		return fmt.Errorf("%w: the single-use nonce sequence needs a non-empty key set", ErrInvalidFrameTx)
-	}
-
-	return nil
-}
-
-// validateSignatures checks the signature list's structural constraints.
-func (tx *FrameTx) validateSignatures() error {
-	for i, sig := range tx.Signatures {
-		if _, err := sig.VerificationGas(); err != nil {
-			return err
-		}
-
-		switch sig.Scheme {
-		case SigSchemeSecp256k1, SigSchemeP256:
-			if len(sig.Signer) != 0 && len(sig.Signer) != 20 {
-				return fmt.Errorf("%w: signature %d signer must be empty or 20 bytes", ErrInvalidFrameTx, i)
-			}
-		case SigSchemeArbitrary:
-			if len(sig.Signer) != 0 {
-				return fmt.Errorf("%w: signature %d is ARBITRARY and must have an empty signer", ErrInvalidFrameTx, i)
-			}
-		}
-
-		switch len(sig.Msg) {
-		case 0:
-		case 32:
-			if common.BytesToHash(sig.Msg) == (common.Hash{}) {
-				return fmt.Errorf("%w: signature %d has a zero explicit digest", ErrInvalidFrameTx, i)
-			}
-		default:
-			return fmt.Errorf("%w: signature %d msg must be empty or 32 bytes", ErrInvalidFrameTx, i)
-		}
-
-		if err := tx.validateSignatureBytes(i, sig); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// validateSignatureBytes checks a protocol-validated entry's raw signature encoding.
-// The curve checks reject the malleable encodings the protocol excludes, so each
-// signature has exactly one valid form.
-func (tx *FrameTx) validateSignatureBytes(index int, sig *FrameSignature) error {
-	switch sig.Scheme {
-	case SigSchemeSecp256k1:
-		if len(sig.Signature) != secp256k1SignatureLength {
-			return fmt.Errorf("%w: signature %d must be 65 bytes, got %d", ErrInvalidFrameTx, index, len(sig.Signature))
-		}
-
-		if sig.Signature[0] > 1 {
-			return fmt.Errorf("%w: signature %d has recovery id %d, must be 0 or 1", ErrInvalidFrameTx, index, sig.Signature[0])
-		}
-
-		r := new(big.Int).SetBytes(sig.Signature[1:33])
-		s := new(big.Int).SetBytes(sig.Signature[33:65])
-
-		return validateCurveValues(index, r, s, crypto.S256().Params().N)
-
-	case SigSchemeP256:
-		if len(sig.Signature) != p256SignatureLength {
-			return fmt.Errorf("%w: signature %d must be 128 bytes, got %d", ErrInvalidFrameTx, index, len(sig.Signature))
-		}
-
-		r := new(big.Int).SetBytes(sig.Signature[0:32])
-		s := new(big.Int).SetBytes(sig.Signature[32:64])
-
-		if err := validateCurveValues(index, r, s, elliptic.P256().Params().N); err != nil {
-			return err
-		}
-
-		qx := new(big.Int).SetBytes(sig.Signature[64:96])
-		qy := new(big.Int).SetBytes(sig.Signature[96:128])
-
-		signer, _ := sig.ResolvedSigner(tx.Sender)
-		if signer != P256Signer(qx, qy) {
-			return fmt.Errorf("%w: signature %d signer does not match its public key", ErrInvalidFrameTx, index)
-		}
 	}
 
 	return nil
@@ -521,14 +413,10 @@ func (tx *FrameTx) validateProtocolVerifierPlacement() error {
 }
 
 // validatePrefixGas checks the verification gas caps over the validation prefix. Every
-// prefix frame counts, including EIP-8272's recent root verifier frame.
+// prefix frame counts, including leading PROOF frames and EIP-8272's recent root
+// verifier frame.
 func (tx *FrameTx) validatePrefixGas(prefixLen int) error {
-	sigGas, err := tx.SignatureVerificationGas()
-	if err != nil {
-		return err
-	}
-
-	executionGas := sigGas
+	executionGas := uint64(0)
 	stateGas := uint64(0)
 
 	for i := 0; i < prefixLen; i++ {
@@ -580,95 +468,4 @@ func matchesRecognizedPrefix(shape []FrameSpecies) bool {
 	}
 
 	return false
-}
-
-// VerifySignatures checks every protocol-validated signature entry against the digest
-// it authorizes, which is what a client does before executing any frame: SECP256K1
-// entries by recovery, P256 entries by P256VERIFY. ARBITRARY entries are not
-// protocol-validated.
-//
-// It is kept separate from ValidatePayload because it does curve arithmetic, while
-// ValidatePayload only checks what is decidable from the encoded fields.
-func (tx *FrameTx) VerifySignatures() error {
-	sigHash, err := tx.SigHash()
-	if err != nil {
-		return err
-	}
-
-	for i, sig := range tx.Signatures {
-		if sig.Scheme == SigSchemeArbitrary {
-			continue
-		}
-
-		if err := tx.validateSignatureBytes(i, sig); err != nil {
-			return err
-		}
-
-		digest := sigHash
-		if len(sig.Msg) == 32 {
-			digest = common.BytesToHash(sig.Msg)
-		}
-
-		switch sig.Scheme {
-		case SigSchemeSecp256k1:
-			if err := verifySecp256k1Entry(i, sig, digest, tx.Sender); err != nil {
-				return err
-			}
-
-		case SigSchemeP256:
-			if err := verifyP256Entry(i, sig, digest); err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
-}
-
-// verifySecp256k1Entry recovers the entry's signer and compares it with the resolved one.
-func verifySecp256k1Entry(index int, sig *FrameSignature, digest common.Hash, sender common.Address) error {
-	// go-ethereum's recovery wants r || s || v, the entry carries v || r || s.
-	raw := make([]byte, 65)
-	copy(raw[:64], sig.Signature[1:])
-	raw[64] = sig.Signature[0]
-
-	pub, err := crypto.Ecrecover(digest[:], raw)
-	if err != nil {
-		return fmt.Errorf("%w: signature %d could not be recovered: %v", ErrInvalidFrameTx, index, err)
-	}
-
-	var recovered common.Address
-
-	copy(recovered[:], crypto.Keccak256(pub[1:])[12:])
-
-	expected, _ := sig.ResolvedSigner(sender)
-	if recovered != expected {
-		return fmt.Errorf("%w: signature %d recovered %s, expected %s",
-			ErrInvalidFrameTx, index, recovered, expected)
-	}
-
-	return nil
-}
-
-// verifyP256Entry checks the entry's signature over the public key it carries, which is
-// what P256VERIFY does. The signer address was already matched against that key by
-// validateSignatureBytes, so a passing signature binds the resolved signer.
-func verifyP256Entry(index int, sig *FrameSignature, digest common.Hash) error {
-	// The uncompressed point encoding is 0x04 || qx || qy; parsing it performs the
-	// on-curve check.
-	point := append([]byte{0x04}, sig.Signature[64:128]...)
-
-	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), point)
-	if err != nil {
-		return fmt.Errorf("%w: signature %d carries an invalid P-256 public key: %v", ErrInvalidFrameTx, index, err)
-	}
-
-	r := new(big.Int).SetBytes(sig.Signature[0:32])
-	s := new(big.Int).SetBytes(sig.Signature[32:64])
-
-	if !ecdsa.Verify(pub, digest[:], r, s) {
-		return fmt.Errorf("%w: signature %d does not verify under P-256", ErrInvalidFrameTx, index)
-	}
-
-	return nil
 }

@@ -1129,251 +1129,122 @@ func TestFrameGasUsedAcceptsEverySpelling(t *testing.T) {
 	}
 }
 
-// The same frame transaction as each client of the frames devnet reports it over
-// eth_getTransactionByHash, with the block position fields dropped. EIP-8141 specifies no
-// JSON encoding here either: reth and ethrex name a frame's execution budget gasLimit
-// while nethermind calls it executionGasLimit and writes mode, flags and a signature
-// scheme as bare numbers instead of quantities, and geth reports a type 0x6 transaction
-// with none of its frame fields at all. Reading a limit under the wrong name is worse than
-// failing, because the frame decodes with a budget of zero and the transaction then
-// re-encodes to a different hash - so each spelling is checked against the hash the chain
-// knows the transaction by.
-var clientFrameTransactions = []struct {
-	client string
-	raw    string
-	frames bool
-}{
-	{
-		client: "geth",
-		raw: `{
-  "from": "0xeedd4d5d54b0205efc2e14aef9c97ae6668f2770",
-  "gas": "0x14335",
-  "gasPrice": "0x4a817c800",
-  "hash": "0x19913e328c64448454a530c1bd77921e0af678f768e8222b520c9c7b65a993a7",
-  "input": "0x",
-  "nonce": "0xd33",
-  "r": null,
-  "s": null,
-  "to": null,
-  "type": "0x6",
-  "v": null,
-  "value": "0x0"
-}`,
-		frames: false,
-	},
-	{
-		client: "reth",
-		raw: `{
-  "blobVersionedHashes": [],
-  "chainId": "0x1a3453829",
-  "frames": [
-    {
-      "data": "0x",
-      "flags": "0x3",
-      "gasLimit": "0x1388",
-      "mode": "0x1",
-      "stateLimit": "0x0",
-      "to": null,
-      "value": "0x0"
-    },
-    {
-      "data": "0x",
-      "flags": "0x4",
-      "gasLimit": "0x7530",
-      "mode": "0x2",
-      "stateLimit": "0x0",
-      "to": "0x02dc5238fc5aabcbed86daa15e2c42212ca5f490",
-      "value": "0x0"
-    },
-    {
-      "data": "0x",
-      "flags": "0x4",
-      "gasLimit": "0x1",
-      "mode": "0x2",
-      "stateLimit": "0x0",
-      "to": "0x02dc5238fc5aabcbed86daa15e2c42212ca5f490",
-      "value": "0x0"
-    },
-    {
-      "data": "0x",
-      "flags": "0x0",
-      "gasLimit": "0x7530",
-      "mode": "0x2",
-      "stateLimit": "0x0",
-      "to": "0x02dc5238fc5aabcbed86daa15e2c42212ca5f490",
-      "value": "0x0"
-    }
-  ],
-  "from": "0xeedd4d5d54b0205efc2e14aef9c97ae6668f2770",
-  "gasPrice": "0x77359407",
-  "hash": "0x19913e328c64448454a530c1bd77921e0af678f768e8222b520c9c7b65a993a7",
-  "maxFeePerBlobGas": "0x0",
-  "maxFeePerGas": "0x4a817c800",
-  "maxPriorityFeePerGas": "0x77359400",
-  "nonce": "0xd33",
-  "sender": "0xeedd4d5d54b0205efc2e14aef9c97ae6668f2770",
-  "signatures": [
-    {
-      "msg": "0x",
-      "scheme": "0x1",
-      "signature": "0x0192867c8205c20a9b9675f2673f931aa7732b169904b66bcac8ddb946561c02da0f999c8a348b8b8101a3045611994bf6f4ef5a4a6627d92ff0b6ac88e8a0ab1d",
-      "signer": null
-    }
-  ],
-  "type": "0x6"
-}`,
-		frames: true,
-	},
-	{
-		client: "nethermind",
-		raw: `{
-  "accessList": [],
-  "blobVersionedHashes": [],
-  "chainId": "0x1a3453829",
-  "frames": [
-    {
-      "data": "0x",
-      "executionGasLimit": "0x1388",
-      "flags": 3,
-      "mode": 1,
-      "stateGasLimit": "0x0",
-      "value": "0x0"
-    },
-    {
-      "data": "0x",
-      "executionGasLimit": "0x7530",
-      "flags": 4,
-      "mode": 2,
-      "stateGasLimit": "0x0",
-      "target": "0x02dc5238fc5aabcbed86daa15e2c42212ca5f490",
-      "value": "0x0"
-    },
-    {
-      "data": "0x",
-      "executionGasLimit": "0x1",
-      "flags": 4,
-      "mode": 2,
-      "stateGasLimit": "0x0",
-      "target": "0x02dc5238fc5aabcbed86daa15e2c42212ca5f490",
-      "value": "0x0"
-    },
-    {
-      "data": "0x",
-      "executionGasLimit": "0x7530",
-      "flags": 0,
-      "mode": 2,
-      "stateGasLimit": "0x0",
-      "target": "0x02dc5238fc5aabcbed86daa15e2c42212ca5f490",
-      "value": "0x0"
-    }
-  ],
-  "from": "0xeedd4d5d54b0205efc2e14aef9c97ae6668f2770",
-  "gas": "0xfde9",
-  "gasPrice": "0x77359407",
-  "hash": "0x19913e328c64448454a530c1bd77921e0af678f768e8222b520c9c7b65a993a7",
-  "input": "0x",
-  "maxFeePerBlobGas": "0x0",
-  "maxFeePerGas": "0x4a817c800",
-  "maxPriorityFeePerGas": "0x77359400",
-  "nonce": "0xd33",
-  "r": "0x0",
-  "s": "0x0",
-  "signatures": [
-    {
-      "msg": "0x",
-      "scheme": 1,
-      "signature": "0x0192867c8205c20a9b9675f2673f931aa7732b169904b66bcac8ddb946561c02da0f999c8a348b8b8101a3045611994bf6f4ef5a4a6627d92ff0b6ac88e8a0ab1d"
-    }
-  ],
-  "to": null,
-  "type": "0x6",
-  "v": "0x0",
-  "value": "0x0",
-  "yParity": "0x0"
-}`,
-		frames: true,
-	},
-	{
-		client: "ethrex",
-		raw: `{
-  "blobVersionedHashes": [],
-  "chainId": "0x1a3453829",
-  "frames": [
-    {
-      "data": "0x",
-      "flags": "0x3",
-      "gasLimit": "0x1388",
-      "mode": "0x1",
-      "stateGasLimit": "0x0",
-      "to": null,
-      "value": "0x0"
-    },
-    {
-      "data": "0x",
-      "flags": "0x4",
-      "gasLimit": "0x7530",
-      "mode": "0x2",
-      "stateGasLimit": "0x0",
-      "to": "0x02dc5238fc5aabcbed86daa15e2c42212ca5f490",
-      "value": "0x0"
-    },
-    {
-      "data": "0x",
-      "flags": "0x4",
-      "gasLimit": "0x1",
-      "mode": "0x2",
-      "stateGasLimit": "0x0",
-      "to": "0x02dc5238fc5aabcbed86daa15e2c42212ca5f490",
-      "value": "0x0"
-    },
-    {
-      "data": "0x",
-      "flags": "0x0",
-      "gasLimit": "0x7530",
-      "mode": "0x2",
-      "stateGasLimit": "0x0",
-      "to": "0x02dc5238fc5aabcbed86daa15e2c42212ca5f490",
-      "value": "0x0"
-    }
-  ],
-  "from": "0xeedd4d5d54b0205efc2e14aef9c97ae6668f2770",
-  "hash": "0x19913e328c64448454a530c1bd77921e0af678f768e8222b520c9c7b65a993a7",
-  "maxFeePerBlobGas": "0x0",
-  "maxFeePerGas": "0x4a817c800",
-  "maxPriorityFeePerGas": "0x77359400",
-  "nonce": "0xd33",
-  "sender": "0xeedd4d5d54b0205efc2e14aef9c97ae6668f2770",
-  "signatures": [
-    {
-      "msg": "0x",
-      "scheme": "0x1",
-      "signature": "0x0192867c8205c20a9b9675f2673f931aa7732b169904b66bcac8ddb946561c02da0f999c8a348b8b8101a3045611994bf6f4ef5a4a6627d92ff0b6ac88e8a0ab1d",
-      "signer": null
-    }
-  ],
-  "type": "0x6"
-}`,
-		frames: true,
-	},
-}
-
-// A frame transaction must read the same whichever client served the JSON, and a client
-// that reports no frame fields must still leave an indexable transaction behind.
+// TestFrameTxDecodesEveryClientSpelling checks that a frame transaction reads the same
+// whichever client served the JSON, and that a client reporting no frame fields still
+// leaves an indexable UnknownTx behind.
 func TestFrameTxDecodesEveryClientSpelling(t *testing.T) {
+	tx, inner := decodeProofVector(t, proofVectors[0].rlp)
+	wantHash := tx.Hash()
+	proofData := hexutil.Encode(inner.Frames[0].Data)
+	maxFee := (*hexutil.Big)(inner.GetMaxFee())
+	tipCap := (*hexutil.Big)(inner.GetGasTipCap())
+	chainID := (*hexutil.Big)(inner.GetChainID())
+	sender := inner.Sender
+	target := *inner.Frames[2].Target
+
+	cases := []struct {
+		client string
+		fields map[string]any
+		frames bool
+	}{
+		{
+			client: "geth-generic",
+			fields: map[string]any{
+				"from":     sender,
+				"gas":      "0x14335",
+				"gasPrice": "0x4a817c800",
+				"hash":     wantHash,
+				"input":    "0x",
+				"nonce":    "0x0",
+				"r":        nil,
+				"s":        nil,
+				"to":       nil,
+				"type":     "0x6",
+				"v":        nil,
+				"value":    "0x0",
+			},
+			frames: false,
+		},
+		{
+			client: "reth",
+			fields: map[string]any{
+				"blobVersionedHashes":  []any{},
+				"chainId":              chainID,
+				"from":                 sender,
+				"hash":                 wantHash,
+				"maxFee":               maxFee,
+				"maxPriorityFeePerGas": tipCap,
+				"nonce":                "0x0",
+				"sender":               sender,
+				"type":                 "0x6",
+				"frames": []map[string]any{
+					{"mode": "0x3", "flags": "0x0", "to": Secp256k1Verifier, "gasLimit": "0xc1c", "stateLimit": "0x0", "value": "0x0", "data": proofData},
+					{"mode": "0x1", "flags": "0x3", "to": nil, "gasLimit": "0x186a0", "stateLimit": "0x61a80", "value": "0x0", "data": "0x"},
+					{"mode": "0x2", "flags": "0x0", "to": target, "gasLimit": "0xc350", "stateLimit": "0x61a80", "value": "0x0", "data": "0x0102"},
+				},
+			},
+			frames: true,
+		},
+		{
+			client: "nethermind",
+			fields: map[string]any{
+				"blobVersionedHashes":  []any{},
+				"chainId":              chainID,
+				"from":                 sender,
+				"hash":                 wantHash,
+				"maxFee":               maxFee,
+				"maxPriorityFeePerGas": tipCap,
+				"nonce":                "0x0",
+				"type":                 "0x6",
+				"frames": []map[string]any{
+					{"mode": 3, "flags": 0, "target": Secp256k1Verifier, "executionGasLimit": "0xc1c", "stateGasLimit": "0x0", "value": "0x0", "data": proofData},
+					{"mode": 1, "flags": 3, "executionGasLimit": "0x186a0", "stateGasLimit": "0x61a80", "value": "0x0", "data": "0x"},
+					{"mode": 2, "flags": 0, "target": target, "executionGasLimit": "0xc350", "stateGasLimit": "0x61a80", "value": "0x0", "data": "0x0102"},
+				},
+			},
+			frames: true,
+		},
+		{
+			client: "ethrex",
+			fields: map[string]any{
+				"blobVersionedHashes":  []any{},
+				"chainId":              chainID,
+				"from":                 sender,
+				"hash":                 wantHash,
+				"maxFee":               maxFee,
+				"maxPriorityFeePerGas": tipCap,
+				"nonce":                "0x0",
+				"sender":               sender,
+				"type":                 "0x6",
+				"frames": []map[string]any{
+					{"mode": "0x3", "flags": "0x0", "to": Secp256k1Verifier, "executionGas": "0xc1c", "stateGas": "0x0", "value": "0x0", "data": proofData},
+					{"mode": "0x1", "flags": "0x3", "to": nil, "executionGas": "0x186a0", "stateGas": "0x61a80", "value": "0x0", "data": "0x"},
+					{"mode": "0x2", "flags": "0x0", "to": target, "executionGas": "0xc350", "stateGas": "0x61a80", "value": "0x0", "data": "0x0102"},
+				},
+			},
+			frames: true,
+		},
+	}
+
 	var reference *FrameTx
 
-	for _, tc := range clientFrameTransactions {
+	for _, tc := range cases {
 		t.Run(tc.client, func(t *testing.T) {
-			tx, err := UnmarshalJSONTx([]byte(tc.raw))
+			raw, err := json.Marshal(tc.fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			decoded, err := UnmarshalJSONTx(raw)
 			if err != nil {
 				t.Fatalf("transaction does not decode: %v", err)
 			}
 
-			if tx.Type() != FrameTxType {
-				t.Fatalf("type = %d, want %d", tx.Type(), FrameTxType)
+			if decoded.Type() != FrameTxType {
+				t.Fatalf("type = %d, want %d", decoded.Type(), FrameTxType)
 			}
 
-			frameTx, ok := tx.Inner().(*FrameTx)
+			frameTx, ok := decoded.Inner().(*FrameTx)
 			if !tc.frames {
 				// Nothing can reconstruct frames a client did not report, but the
 				// transaction still has to survive as its generic self.
@@ -1385,17 +1256,13 @@ func TestFrameTxDecodesEveryClientSpelling(t *testing.T) {
 			}
 
 			if !ok {
-				t.Fatalf("decoded as %T, want a frame transaction", tx.Inner())
+				t.Fatalf("decoded as %T, want a frame transaction", decoded.Inner())
 			}
 
-			encoded, err := tx.MarshalBinary()
-			if err != nil {
-				t.Fatalf("re-encode failed: %v", err)
-			}
-
-			// Any field read under the wrong name or dropped shows up here.
-			if got := crypto.Keccak256Hash(encoded); got != tx.Hash() {
-				t.Errorf("re-encoded hash = %s, want the reported %s", got, tx.Hash())
+			// Re-computing the hash from the decoded fields catches any field read
+			// under the wrong name or dropped.
+			if got := NewTx(frameTx).Hash(); got != wantHash {
+				t.Errorf("reconstructed hash = %s, want %s", got, wantHash)
 			}
 
 			if reference == nil {
@@ -1404,8 +1271,7 @@ func TestFrameTxDecodesEveryClientSpelling(t *testing.T) {
 				return
 			}
 
-			if frameTx.Sender != reference.Sender || len(frameTx.Frames) != len(reference.Frames) ||
-				len(frameTx.Signatures) != len(reference.Signatures) {
+			if frameTx.Sender != reference.Sender || len(frameTx.Frames) != len(reference.Frames) {
 				t.Fatalf("envelope differs from the first client's: %+v", frameTx)
 			}
 

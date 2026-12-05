@@ -188,27 +188,25 @@ func TestRecentRootVerifierFrame(t *testing.T) {
 	}
 
 	build := func(frames ...*Frame) *FrameTx {
+		all := append([]*Frame{Secp256k1ProofFrame(sender)}, frames...)
+
 		return NewFrameTxWithExtensions(0, uint256.NewInt(1), sender, 0,
-			FrameFees{GasFeeCap: uint256.NewInt(1)}, frames,
-			[]*FrameSignature{{Scheme: SigSchemeSecp256k1, Signature: append([]byte{0}, bytes.Repeat([]byte{0x11}, 64)...)}})
+			FrameFees{GasFeeCap: uint256.NewInt(1)}, all)
 	}
 
 	roots := func() *Frame { return RecentRootVerifyFrame([]*RecentRootReference{ref}, RecentRootVerifyGas(1)) }
 	verify := func() *Frame { return SelfVerifyFrame(FrameLimits{Execution: 5_000}) }
 	userOp := func() *Frame { return UserOpFrame(&sender, nil, nil, FrameLimits{Execution: 30_000}) }
 
-	// The frame's execution budget counts toward the verification gas cap: a prefix
-	// over it by one is refused, at the cap it is accepted (EIP-8272's test table).
-	sigGas, err := build().SignatureVerificationGas()
-	if err != nil {
-		t.Fatalf("signature gas: %v", err)
-	}
+	// The frame's execution budget counts toward the verification gas cap alongside the
+	// leading proof frame: a prefix over it by one is refused, at the cap it is accepted.
+	proofGas := uint64(ProtocolVerifierEntryGas + Secp256k1VerifierGas)
 
 	atCap := roots()
-	atCap.Limits.Execution = MaxVerifyGas - sigGas - 5_000
+	atCap.Limits.Execution = MaxVerifyGas - proofGas - 5_000
 
 	overCap := roots()
-	overCap.Limits.Execution = MaxVerifyGas - sigGas - 5_000 + 1
+	overCap.Limits.Execution = MaxVerifyGas - proofGas - 5_000 + 1
 
 	for name, tc := range map[string]struct {
 		tx    *FrameTx
@@ -273,11 +271,6 @@ func TestFrameTxUsesAccountNonce(t *testing.T) {
 			name: "key zero is an independent domain",
 			tx:   (&FrameTx{}).WithNonceKeys([]*uint256.Int{uint256.NewInt(0)}, 3),
 			want: false,
-		},
-		{
-			name: "key zero aliases the account nonce under LegacyFees",
-			tx:   (&FrameTx{LegacyFees: true}).WithNonceKeys([]*uint256.Int{uint256.NewInt(0)}, 3),
-			want: true,
 		},
 		{
 			name: "non-zero key is an independent domain",

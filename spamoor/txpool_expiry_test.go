@@ -12,11 +12,9 @@ import (
 
 // expiringFrameTx builds a frame transaction whose expiry verifier frame carries deadline.
 func expiringFrameTx(deadline uint64, feeCap, tipCap uint64) *txtypes.Transaction {
-	// Per-gas fees, so the replaced transaction's caps are the ones given here.
-	return txtypes.NewTx(&txtypes.FrameTx{
-		ChainID:    uint256.NewInt(1),
-		Sender:     common.HexToAddress("0x1111111111111111111111111111111111111111"),
-		LegacyFees: true,
+	frameTx := &txtypes.FrameTx{
+		ChainID: uint256.NewInt(1),
+		Sender:  common.HexToAddress("0x1111111111111111111111111111111111111111"),
 		Fees: txtypes.FrameFees{
 			GasFeeCap: uint256.NewInt(feeCap),
 			GasTipCap: uint256.NewInt(tipCap),
@@ -25,7 +23,10 @@ func expiringFrameTx(deadline uint64, feeCap, tipCap uint64) *txtypes.Transactio
 			txtypes.ExpiryFrame(deadline, 5000),
 			txtypes.SelfVerifyFrame(txtypes.FrameLimits{Execution: 5000}),
 		},
-	})
+	}
+	_ = frameTx.DeriveMaxFee()
+
+	return txtypes.NewTx(frameTx)
 }
 
 // A transaction whose expiry deadline the chain has already reached can never be included
