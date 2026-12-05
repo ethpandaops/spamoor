@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"sort"
 
 	"github.com/ethereum/go-ethereum/rlp"
 )
@@ -12,19 +11,17 @@ import (
 // EIP-8288 mempool wrappers.
 //
 // A transaction with dependency frames does not travel alone: it is submitted in a
-// wrapper carrying the proofs of its dependencies, through eth_sendProofWrapper rather
-// than eth_sendRawTransaction.
+// wrapper carrying the proofs of its dependencies. The EIP defines the wrapper as a
+// mempool object only; eth_sendProofWrapper is the RPC method clients take it through.
 const (
 	// ProofWrapperModeDirect carries one proof per dependency.
 	ProofWrapperModeDirect = 0
 
-	// ProofWrapperModeRecursive carries one recursive STARK over all dependencies.
+	// ProofWrapperModeRecursive carries one dependency proof, a recursive STARK over all
+	// dependencies.
 	ProofWrapperModeRecursive = 1
 
-	// MaxWrapperBytes bounds the complete wrapper encoding in either mode.
-	MaxWrapperBytes = 2 * 1024 * 1024
-
-	// Dependency limits of a direct wrapper.
+	// Dependency limits of a wrapper, in either mode.
 	MaxLeanSigDepsPerWrapper   = 16
 	MaxLeanStarkDepsPerWrapper = 1
 )
@@ -32,22 +29,23 @@ const (
 // ErrInvalidProofWrapper is the base error for a malformed mempool wrapper.
 var ErrInvalidProofWrapper = errors.New("invalid proof wrapper")
 
-// ProofWrapper is the mempool wrapper [transactions, mode, [deps, proof_content]].
+// ProofWrapper is the mempool wrapper [transactions, mode, content], whose content is
+// [deps, proofs] in a direct wrapper and [deps, dependency_proof] in a recursive one.
 //
-// Transactions are frame transactions in strictly ascending hash order. Dependencies is
-// the canonical union of their dependencies. A direct wrapper holds one entry of Proofs
-// per dependency, in the same order; a recursive one holds StarkProof, whose public
-// input is DependenciesHash of the dependencies.
+// Transactions are frame transactions and Dependencies is the canonical union of their
+// dependencies. A direct wrapper holds one entry of Proofs per dependency, in the same
+// order; a recursive one holds DependencyProof, whose public input is DependenciesHash
+// of the dependencies.
 type ProofWrapper struct {
-	Transactions []*Transaction
-	Mode         uint8
-	Dependencies []FrameDependency
-	Proofs       [][]byte
-	StarkProof   []byte
+	Transactions    []*Transaction
+	Mode            uint8
+	Dependencies    []FrameDependency
+	Proofs          [][]byte
+	DependencyProof []byte
 }
 
-// NewDirectProofWrapper builds the direct wrapper of txs: it orders the transactions,
-// takes the union of their dependencies and looks up the proof of each one in proofs,
+// NewDirectProofWrapper builds the direct wrapper of txs: it takes the union of their
+// dependencies and looks up the proof of each one in proofs,
 // which is keyed by the resolved dependency, the one carrying a transaction's signature
 // hash where its frame carries zero.
 func NewDirectProofWrapper(txs []*Transaction, proofs map[FrameDependency][]byte) (*ProofWrapper, error) {
@@ -72,10 +70,10 @@ func NewDirectProofWrapper(txs []*Transaction, proofs map[FrameDependency][]byte
 	return wrapper, nil
 }
 
-// NewRecursiveProofWrapper builds the recursive wrapper of txs around starkProof, a
-// recursive STARK over the union of their dependencies.
-func NewRecursiveProofWrapper(txs []*Transaction, starkProof []byte) (*ProofWrapper, error) {
-	wrapper := &ProofWrapper{Mode: ProofWrapperModeRecursive, StarkProof: starkProof}
+// NewRecursiveProofWrapper builds the recursive wrapper of txs around dependencyProof,
+// a recursive STARK over the union of their dependencies.
+func NewRecursiveProofWrapper(txs []*Transaction, dependencyProof []byte) (*ProofWrapper, error) {
+	wrapper := &ProofWrapper{Mode: ProofWrapperModeRecursive, DependencyProof: dependencyProof}
 
 	if err := wrapper.setTransactions(txs); err != nil {
 		return nil, err
@@ -84,24 +82,14 @@ func NewRecursiveProofWrapper(txs []*Transaction, starkProof []byte) (*ProofWrap
 	return wrapper, nil
 }
 
-// setTransactions stores txs in wrapper order together with the union of their
-// dependencies.
+// setTransactions stores txs together with the union of their dependencies.
 func (w *ProofWrapper) setTransactions(txs []*Transaction) error {
-	sorted := make([]*Transaction, len(txs))
-	copy(sorted, txs)
-
-	sort.Slice(sorted, func(i, j int) bool {
-		a, b := sorted[i].Hash(), sorted[j].Hash()
-
-		return bytes.Compare(a[:], b[:]) < 0
-	})
-
-	deps, err := wrappedDependencies(sorted)
+	deps, err := wrappedDependencies(txs)
 	if err != nil {
 		return err
 	}
 
-	w.Transactions = sorted
+	w.Transactions = txs
 	w.Dependencies = deps
 
 	return nil
@@ -129,19 +117,11 @@ func wrappedDependencies(txs []*Transaction) ([]FrameDependency, error) {
 }
 
 // Validate checks the wrapper against the rules a mempool node applies before it looks
-// at the proofs themselves: the transaction order, the dependency list being the
-// canonical union of the transactions' dependencies, and the mode's own shape and
-// limits.
+// at the proofs themselves: the dependency list being the canonical union of the
+// transactions' dependencies, the dependency limits, and the mode's own shape.
 func (w *ProofWrapper) Validate() error {
 	if len(w.Transactions) == 0 {
 		return fmt.Errorf("%w: no transactions", ErrInvalidProofWrapper)
-	}
-
-	for i := 1; i < len(w.Transactions); i++ {
-		previous, current := w.Transactions[i-1].Hash(), w.Transactions[i].Hash()
-		if bytes.Compare(previous[:], current[:]) >= 0 {
-			return fmt.Errorf("%w: transactions are not in strictly ascending hash order", ErrInvalidProofWrapper)
-		}
 	}
 
 	deps, err := wrappedDependencies(w.Transactions)
@@ -163,25 +143,23 @@ func (w *ProofWrapper) Validate() error {
 
 	switch w.Mode {
 	case ProofWrapperModeDirect:
-		return w.validateDirect()
+		if len(w.Proofs) != len(w.Dependencies) {
+			return fmt.Errorf("%w: %d proofs for %d dependencies",
+				ErrInvalidProofWrapper, len(w.Proofs), len(w.Dependencies))
+		}
 	case ProofWrapperModeRecursive:
-		if len(w.StarkProof) == 0 {
+		if len(w.DependencyProof) == 0 {
 			return fmt.Errorf("%w: recursive wrapper without a proof", ErrInvalidProofWrapper)
 		}
-
-		return nil
 	default:
 		return fmt.Errorf("%w: unknown mode %d", ErrInvalidProofWrapper, w.Mode)
 	}
+
+	return w.validateLimits()
 }
 
-// validateDirect checks a direct wrapper's proof count and dependency limits.
-func (w *ProofWrapper) validateDirect() error {
-	if len(w.Proofs) != len(w.Dependencies) {
-		return fmt.Errorf("%w: %d proofs for %d dependencies",
-			ErrInvalidProofWrapper, len(w.Proofs), len(w.Dependencies))
-	}
-
+// validateLimits checks the wrapper's dependency limits.
+func (w *ProofWrapper) validateLimits() error {
 	sigs, starks := 0, 0
 
 	for _, dep := range w.Dependencies {
@@ -193,12 +171,12 @@ func (w *ProofWrapper) validateDirect() error {
 	}
 
 	if sigs > MaxLeanSigDepsPerWrapper {
-		return fmt.Errorf("%w: %d leanSPHINCS dependencies, a direct wrapper holds %d",
+		return fmt.Errorf("%w: %d leanSPHINCS dependencies, a wrapper holds %d",
 			ErrInvalidProofWrapper, sigs, MaxLeanSigDepsPerWrapper)
 	}
 
 	if starks > MaxLeanStarkDepsPerWrapper {
-		return fmt.Errorf("%w: %d leanSTARK dependencies, a direct wrapper holds %d",
+		return fmt.Errorf("%w: %d leanSTARK dependencies, a wrapper holds %d",
 			ErrInvalidProofWrapper, starks, MaxLeanStarkDepsPerWrapper)
 	}
 
@@ -221,8 +199,8 @@ type rlpDirectContent struct {
 
 // rlpRecursiveContent is the content of a recursive wrapper.
 type rlpRecursiveContent struct {
-	Dependencies [][]byte
-	StarkProof   []byte
+	Dependencies    [][]byte
+	DependencyProof []byte
 }
 
 // MarshalBinary returns the wrapper's RLP encoding, the argument of
@@ -258,7 +236,7 @@ func (w *ProofWrapper) MarshalBinary() ([]byte, error) {
 
 		content = &rlpDirectContent{Dependencies: deps, Proofs: proofs}
 	case ProofWrapperModeRecursive:
-		content = &rlpRecursiveContent{Dependencies: deps, StarkProof: w.StarkProof}
+		content = &rlpRecursiveContent{Dependencies: deps, DependencyProof: w.DependencyProof}
 	default:
 		return nil, fmt.Errorf("%w: unknown mode %d", ErrInvalidProofWrapper, w.Mode)
 	}
@@ -269,25 +247,12 @@ func (w *ProofWrapper) MarshalBinary() ([]byte, error) {
 		return nil, err
 	}
 
-	encoded, err := rlp.EncodeToBytes(&wire)
-	if err != nil {
-		return nil, err
-	}
-
-	if len(encoded) > MaxWrapperBytes {
-		return nil, fmt.Errorf("%w: %d bytes, limit is %d", ErrInvalidProofWrapper, len(encoded), MaxWrapperBytes)
-	}
-
-	return encoded, nil
+	return rlp.EncodeToBytes(&wire)
 }
 
 // UnmarshalBinary decodes a wrapper from its RLP encoding. It checks the encoding only;
 // Validate checks the wrapper against its transactions.
 func (w *ProofWrapper) UnmarshalBinary(data []byte) error {
-	if len(data) > MaxWrapperBytes {
-		return fmt.Errorf("%w: %d bytes, limit is %d", ErrInvalidProofWrapper, len(data), MaxWrapperBytes)
-	}
-
 	var wire rlpProofWrapper
 	if err := rlp.DecodeBytes(data, &wire); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidProofWrapper, err)
@@ -323,7 +288,7 @@ func (w *ProofWrapper) UnmarshalBinary(data []byte) error {
 			return fmt.Errorf("%w: %v", ErrInvalidProofWrapper, err)
 		}
 
-		deps, decoded.StarkProof = content.Dependencies, content.StarkProof
+		deps, decoded.DependencyProof = content.Dependencies, content.DependencyProof
 	default:
 		return fmt.Errorf("%w: unknown mode %d", ErrInvalidProofWrapper, wire.Mode)
 	}
@@ -336,8 +301,8 @@ func (w *ProofWrapper) UnmarshalBinary(data []byte) error {
 		}
 
 		dep := (&Frame{Mode: FrameModeDepVerify, Data: triple}).Dependencies()[0]
-		if !dep.Scheme.Known() {
-			return fmt.Errorf("%w: dependency %d has unknown scheme 0x%02x", ErrInvalidProofWrapper, i, uint8(dep.Scheme))
+		if !dep.Scheme.Allowed() {
+			return fmt.Errorf("%w: dependency %d declares the %s scheme", ErrInvalidProofWrapper, i, dep.Scheme)
 		}
 
 		decoded.Dependencies = append(decoded.Dependencies, dep)

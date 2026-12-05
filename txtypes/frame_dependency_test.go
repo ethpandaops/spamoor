@@ -7,6 +7,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
+	"golang.org/x/crypto/blake2s"
 )
 
 // TestDependencyFrameValidity checks the validity rules of a dependency frame.
@@ -18,13 +19,14 @@ func TestDependencyFrameValidity(t *testing.T) {
 
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 	sphincs := FrameDependency{Scheme: DepSchemeLeanSphincs, VerificationKey: common.HexToHash("0x01")}
+	explicit := FrameDependency{Scheme: DepSchemeLeanSphincs, DataHash: common.HexToHash("0x02"), VerificationKey: common.HexToHash("0x03")}
 	stark := FrameDependency{Scheme: DepSchemeLeanStark, DataHash: common.HexToHash("0x02"), VerificationKey: common.HexToHash("0x03")}
 
 	verify := func() *Frame { return SelfVerifyFrame(FrameLimits{Execution: 5_000}) }
 	userOp := func() *Frame { return UserOpFrame(&testTarget, nil, nil, FrameLimits{Execution: 30_000}) }
 	assert := func() *Frame { return AssertFrame(testTarget, nil, FrameLimits{Execution: 20_000}) }
 	dep := func(mutate func(*Frame)) *Frame {
-		frame := DependencyFrame(sphincs, stark)
+		frame := DependencyFrame(sphincs, explicit)
 		if mutate != nil {
 			mutate(frame)
 		}
@@ -57,6 +59,7 @@ func TestDependencyFrameValidity(t *testing.T) {
 		"partial triple":               {[]*Frame{verify(), dep(func(f *Frame) { f.Data = f.Data[:len(f.Data)-1] })}, false},
 		"non-zero scheme padding":      {[]*Frame{verify(), dep(func(f *Frame) { f.Data[0] = 1 })}, false},
 		"unknown scheme":               {[]*Frame{verify(), dep(func(f *Frame) { f.Data[31] = 0x12 })}, false},
+		"reserved leanSTARK scheme":    {[]*Frame{verify(), DependencyFrame(sphincs, stark)}, false},
 		"state gas budget":             {[]*Frame{verify(), dep(func(f *Frame) { f.Limits.State = 1 })}, false},
 		"execution budget too low":     {[]*Frame{verify(), dep(func(f *Frame) { f.Limits.Execution-- })}, false},
 		"execution budget too high":    {[]*Frame{verify(), dep(func(f *Frame) { f.Limits.Execution++ })}, false},
@@ -83,7 +86,7 @@ func TestDependencyFrameValidity(t *testing.T) {
 }
 
 // TestDependencyGas checks what a dependency costs: the frame's budget per scheme, and
-// the recursive STARK share in the intrinsic cost and the calldata floor per declared
+// the dependency proof share in the intrinsic cost and the calldata floor per declared
 // triple, duplicates included.
 func TestDependencyGas(t *testing.T) {
 	sphincs := FrameDependency{Scheme: DepSchemeLeanSphincs, VerificationKey: common.HexToHash("0x01")}
@@ -98,15 +101,15 @@ func TestDependencyGas(t *testing.T) {
 		return NewFrameTx(testChainID, testTarget, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)}, frames)
 	}
 
-	// The same frame as ordinary calldata prices everything but the recursive STARK share.
+	// The same frame as ordinary calldata prices everything but the dependency proof share.
 	plain := *frame
 	plain.Mode = FrameModeDefault
 
 	with := build(SelfVerifyFrame(FrameLimits{Execution: 5_000}), frame)
 	without := build(SelfVerifyFrame(FrameLimits{Execution: 5_000}), &plain)
 
-	if got := with.RecursiveStarkGas(); got != 3*LeanStarkVerificationGas {
-		t.Fatalf("recursive stark gas = %d, want %d", got, 3*LeanStarkVerificationGas)
+	if got := with.DependencyProofGas(); got != 3*LeanStarkVerificationGas {
+		t.Fatalf("dependency proof gas = %d, want %d", got, 3*LeanStarkVerificationGas)
 	}
 
 	if got, want := with.IntrinsicGas(), without.IntrinsicGas()+3*LeanStarkVerificationGas; got != want {
@@ -117,8 +120,8 @@ func TestDependencyGas(t *testing.T) {
 		t.Errorf("calldata floor = %d, want %d", got, want)
 	}
 
-	if got := without.RecursiveStarkGas(); got != 0 {
-		t.Errorf("a transaction without dependency frames pays %d recursive stark gas", got)
+	if got := without.DependencyProofGas(); got != 0 {
+		t.Errorf("a transaction without dependency frames pays %d dependency proof gas", got)
 	}
 }
 
@@ -175,19 +178,16 @@ func TestDependenciesCanonicalForm(t *testing.T) {
 		t.Error("resolving the dependencies rewrote the frame's data")
 	}
 
-	// A leanSPHINCS list hashes as the EIP specifies, in canonical order whatever order
-	// it is given in.
-	sphincsOnly := crypto.Keccak256Hash(a.DataHash[:], a.VerificationKey[:], b.DataHash[:], b.VerificationKey[:])
-	if hash := DependenciesHash([]FrameDependency{b, a, b}); hash != sphincsOnly {
-		t.Errorf("leanSPHINCS digest = %s, want %s", hash, sphincsOnly)
+	// The digest is BLAKE2s over the data_hash || verification_key entries, in canonical
+	// order whatever order the list is given in.
+	entries := append(append(append(a.DataHash[:], a.VerificationKey[:]...), b.DataHash[:]...), b.VerificationKey[:]...)
+	if hash, want := DependenciesHash([]FrameDependency{b, a, b}), common.Hash(blake2s.Sum256(entries)); hash != want {
+		t.Errorf("digest = %s, want %s", hash, want)
 	}
 
-	if hash := DependenciesHash(nil); hash != crypto.Keccak256Hash() {
-		t.Errorf("empty digest = %s, want the hash of nothing", hash)
-	}
-
-	if DependenciesHash([]FrameDependency{a, c}) == DependenciesHash([]FrameDependency{a}) {
-		t.Error("a leanSTARK dependency does not change the digest")
+	empty := common.HexToHash("0x69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9")
+	if hash := DependenciesHash(nil); hash != empty {
+		t.Errorf("empty digest = %s, want the BLAKE2s hash of nothing", hash)
 	}
 }
 
@@ -205,10 +205,6 @@ func TestDependencyMempoolPolicy(t *testing.T) {
 	sphincs := func(n byte) FrameDependency {
 		return FrameDependency{Scheme: DepSchemeLeanSphincs, VerificationKey: common.BytesToHash([]byte{n})}
 	}
-	stark := func(n byte) FrameDependency {
-		return FrameDependency{Scheme: DepSchemeLeanStark, VerificationKey: common.BytesToHash([]byte{n})}
-	}
-
 	sigs := make([]FrameDependency, MaxSigsPerTx+1)
 	for i := range sigs {
 		sigs[i] = sphincs(byte(i + 1))
@@ -221,11 +217,11 @@ func TestDependencyMempoolPolicy(t *testing.T) {
 	expiry := func() *Frame { return ExpiryFrame(1, 5_000) }
 	dep := func(deps ...FrameDependency) *Frame { return DependencyFrame(deps...) }
 
-	// A full frame of leanSTARK dependencies budgets far more than the verification gas
-	// cap, which it must not count against.
+	// A full frame of one repeated dependency budgets far more than the verification gas
+	// cap, which it must not count against, and counts once toward the limits.
 	repeated := make([]FrameDependency, MaxDependenciesPerFrame)
 	for i := range repeated {
-		repeated[i] = stark(1)
+		repeated[i] = sphincs(1)
 	}
 
 	for name, tc := range map[string]struct {
@@ -242,9 +238,7 @@ func TestDependencyMempoolPolicy(t *testing.T) {
 		"signature limit":                       {[]*Frame{selfVerify(), dep(sigs[:MaxSigsPerTx]...)}, true},
 		"over the signature limit":              {[]*Frame{selfVerify(), dep(sigs...)}, false},
 		"over the signature limit, two frames":  {[]*Frame{dep(sigs[:1]...), selfVerify(), dep(sigs[1:]...)}, false},
-		"one stark":                             {[]*Frame{selfVerify(), dep(stark(1), sphincs(1))}, true},
-		"two starks":                            {[]*Frame{selfVerify(), dep(stark(1), stark(2))}, false},
-		"repeated stark counts once":            {[]*Frame{selfVerify(), dep(stark(1), stark(1))}, true},
+		"repeated signature counts once":        {[]*Frame{selfVerify(), dep(append(sigs[:MaxSigsPerTx:MaxSigsPerTx], sigs[0])...)}, true},
 		"unrecognized prefix with dependencies": {[]*Frame{dep(sphincs(1)), pay(), userOp()}, false},
 	} {
 		t.Run(name, func(t *testing.T) {

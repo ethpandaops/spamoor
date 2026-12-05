@@ -91,7 +91,6 @@ func init() {
 		"MaxStarksPerTx":             reflect.ValueOf(constant.MakeFromLiteral("1", token.INT, 0)),
 		"MaxVerifyGas":               reflect.ValueOf(constant.MakeFromLiteral("100000", token.INT, 0)),
 		"MaxVerifyStateGas":          reflect.ValueOf(constant.MakeFromLiteral("500000", token.INT, 0)),
-		"MaxWrapperBytes":            reflect.ValueOf(constant.MakeFromLiteral("2097152", token.INT, 0)),
 		"NewBlobSidecar":             reflect.ValueOf(txtypes.NewBlobSidecar),
 		"NewDirectProofWrapper":      reflect.ValueOf(txtypes.NewDirectProofWrapper),
 		"NewFrameTx":                 reflect.ValueOf(txtypes.NewFrameTx),

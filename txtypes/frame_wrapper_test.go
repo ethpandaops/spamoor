@@ -45,9 +45,9 @@ func wrappedTx(t *testing.T, nonce uint64, key common.Hash) (*Transaction, Frame
 	return NewTx(frameTx), deps[0]
 }
 
-// TestDirectProofWrapperEncoding checks the wire form of a direct wrapper against the
-// layout the devnet clients decode: [[raw_tx...], 0, [[dependency...], [proof...]]],
-// with transactions in ascending hash order and the resolved dependencies.
+// TestDirectProofWrapperEncoding checks the wire form of a direct wrapper:
+// [[raw_tx...], 0, [[dependency...], [proof...]]], with the transactions as given and
+// the resolved dependencies.
 func TestDirectProofWrapperEncoding(t *testing.T) {
 	txA, depA := wrappedTx(t, 0, common.HexToHash("0x0a"))
 	txB, depB := wrappedTx(t, 1, common.HexToHash("0x0b"))
@@ -88,12 +88,7 @@ func TestDirectProofWrapperEncoding(t *testing.T) {
 		t.Fatalf("mode %d with %d transactions", wire.Mode, len(wire.Transactions))
 	}
 
-	first, second := txA, txB
-	if hashA, hashB := txA.Hash(), txB.Hash(); bytes.Compare(hashA[:], hashB[:]) > 0 {
-		first, second = txB, txA
-	}
-
-	for i, tx := range []*Transaction{first, second} {
+	for i, tx := range []*Transaction{txA, txB} {
 		raw, err := tx.MarshalNetwork()
 		if err != nil {
 			t.Fatalf("failed encoding transaction: %v", err)
@@ -203,13 +198,12 @@ func TestProofWrapperRejections(t *testing.T) {
 	}
 
 	for name, mutate := range map[string]func(*ProofWrapper){
-		"no transactions":       func(w *ProofWrapper) { w.Transactions = nil },
-		"descending hash order": func(w *ProofWrapper) { w.Transactions[0], w.Transactions[1] = w.Transactions[1], w.Transactions[0] },
-		"repeated transaction":  func(w *ProofWrapper) { w.Transactions[1] = w.Transactions[0] },
-		"missing dependency":    func(w *ProofWrapper) { w.Dependencies = w.Dependencies[:1] },
-		"foreign dependency":    func(w *ProofWrapper) { w.Dependencies[0].VerificationKey = common.HexToHash("0xff") },
-		"missing proof":         func(w *ProofWrapper) { w.Proofs = w.Proofs[:1] },
-		"unknown mode":          func(w *ProofWrapper) { w.Mode = 2 },
+		"no transactions":     func(w *ProofWrapper) { w.Transactions = nil },
+		"dropped transaction": func(w *ProofWrapper) { w.Transactions = w.Transactions[:1] },
+		"missing dependency":  func(w *ProofWrapper) { w.Dependencies = w.Dependencies[:1] },
+		"foreign dependency":  func(w *ProofWrapper) { w.Dependencies[0].VerificationKey = common.HexToHash("0xff") },
+		"missing proof":       func(w *ProofWrapper) { w.Proofs = w.Proofs[:1] },
+		"unknown mode":        func(w *ProofWrapper) { w.Mode = 2 },
 		"recursive without proof": func(w *ProofWrapper) {
 			w.Mode, w.Proofs = ProofWrapperModeRecursive, nil
 		},
@@ -224,7 +218,7 @@ func TestProofWrapperRejections(t *testing.T) {
 		})
 	}
 
-	// A direct wrapper holds a bounded number of dependencies.
+	// A wrapper holds a bounded number of dependencies, in either mode.
 	txs := make([]*Transaction, 0, MaxLeanSigDepsPerWrapper+1)
 	many := make(map[FrameDependency][]byte, MaxLeanSigDepsPerWrapper+1)
 
@@ -234,13 +228,22 @@ func TestProofWrapperRejections(t *testing.T) {
 		many[dep] = []byte{byte(i)}
 	}
 
-	wrapper, err := NewDirectProofWrapper(txs, many)
+	direct, err := NewDirectProofWrapper(txs, many)
 	if err != nil {
 		t.Fatalf("failed building wrapper: %v", err)
 	}
 
-	if err := wrapper.Validate(); !errors.Is(err, ErrInvalidProofWrapper) {
-		t.Errorf("over the direct dependency limit: got %v", err)
+	if err := direct.Validate(); !errors.Is(err, ErrInvalidProofWrapper) {
+		t.Errorf("direct wrapper over the dependency limit: got %v", err)
+	}
+
+	recursive, err := NewRecursiveProofWrapper(txs, []byte{0x17})
+	if err != nil {
+		t.Fatalf("failed building wrapper: %v", err)
+	}
+
+	if err := recursive.Validate(); !errors.Is(err, ErrInvalidProofWrapper) {
+		t.Errorf("recursive wrapper over the dependency limit: got %v", err)
 	}
 
 	// Malformed encodings.
@@ -252,16 +255,5 @@ func TestProofWrapperRejections(t *testing.T) {
 	var decoded ProofWrapper
 	if err := decoded.UnmarshalBinary(encoded[:len(encoded)-1]); !errors.Is(err, ErrInvalidProofWrapper) {
 		t.Errorf("truncated wrapper: got %v", err)
-	}
-
-	if err := decoded.UnmarshalBinary(make([]byte, MaxWrapperBytes+1)); !errors.Is(err, ErrInvalidProofWrapper) {
-		t.Errorf("oversized wrapper: got %v", err)
-	}
-
-	oversized := build()
-	oversized.Proofs[0] = make([]byte, MaxWrapperBytes)
-
-	if _, err := oversized.MarshalBinary(); !errors.Is(err, ErrInvalidProofWrapper) {
-		t.Errorf("oversized encoding: got %v", err)
 	}
 }

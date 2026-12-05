@@ -796,7 +796,7 @@ func (tx *FrameTx) IntrinsicGas() uint64 {
 	}
 
 	gas = saturatingAdd(gas, calldataCost(tx.extensionCalldata()))
-	gas = saturatingAdd(gas, tx.RecursiveStarkGas())
+	gas = saturatingAdd(gas, tx.DependencyProofGas())
 
 	return saturatingAdd(gas, tx.keyedNonceAccessCost())
 }
@@ -851,7 +851,7 @@ func (tx *FrameTx) CalldataFloorGas() uint64 {
 
 	gas := saturatingAdd(uint64(FrameTxIntrinsicCost), saturatingMul(uint64(len(tx.Frames)), FrameTxPerFrameCost))
 	gas = saturatingAdd(gas, tx.keyedNonceAccessCost())
-	gas = saturatingAdd(gas, tx.RecursiveStarkGas())
+	gas = saturatingAdd(gas, tx.DependencyProofGas())
 
 	for _, frame := range tx.Frames {
 		gas = saturatingAdd(gas, tx.valueCost(frame))

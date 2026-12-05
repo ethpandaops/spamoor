@@ -6,8 +6,8 @@ import (
 	"sort"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
+	"golang.org/x/crypto/blake2s"
 )
 
 // EIP-8288 dependency verification frames.
@@ -36,27 +36,24 @@ type DependencyScheme uint8
 const (
 	DepSchemeLeanSphincs DependencyScheme = 0x10
 
-	// DepSchemeLeanStark is reserved by the EIP until get_deps_hash is defined for it.
-	// The devnet clients accept it, with the digest DependenciesHash describes.
+	// DepSchemeLeanStark is reserved: a frame declaring it is invalid until the EIP
+	// defines get_deps_hash for it.
 	DepSchemeLeanStark DependencyScheme = 0x11
 )
 
-// leanStarkDepsDomain closes the digest of a dependency list holding leanSTARK entries.
-const leanStarkDepsDomain = "eip8288/leanstark-deps"
-
-// Known reports whether the scheme is one a dependency frame may declare.
-func (s DependencyScheme) Known() bool {
-	return s == DepSchemeLeanSphincs || s == DepSchemeLeanStark
+// Allowed reports whether the scheme is one a dependency frame may declare.
+func (s DependencyScheme) Allowed() bool {
+	return s == DepSchemeLeanSphincs
 }
 
 // VerificationGas returns the execution gas a dependency frame budgets per triple of
 // this scheme.
 func (s DependencyScheme) VerificationGas() uint64 {
-	if s == DepSchemeLeanStark {
-		return LeanStarkVerificationGas
+	if s == DepSchemeLeanSphincs {
+		return LeanSphincsVerificationGas
 	}
 
-	return LeanSphincsVerificationGas
+	return LeanStarkVerificationGas
 }
 
 // String names the scheme.
@@ -166,10 +163,11 @@ func (tx *FrameTx) DependencyCount() int {
 	return count
 }
 
-// RecursiveStarkGas returns the transaction's share of the block's recursive STARK,
-// part of its intrinsic cost: LeanStarkVerificationGas per declared triple of either
-// scheme, duplicates included. It comes on top of the budgets of the dependency frames.
-func (tx *FrameTx) RecursiveStarkGas() uint64 {
+// DependencyProofGas returns dependency_proof_gas, the transaction's share of the
+// block's dependency proof and part of both its intrinsic cost and its calldata floor:
+// LeanStarkVerificationGas per declared triple, duplicates included. It comes on top of
+// the budgets of the dependency frames.
+func (tx *FrameTx) DependencyProofGas() uint64 {
 	return saturatingMul(uint64(tx.DependencyCount()), LeanStarkVerificationGas)
 }
 
@@ -245,41 +243,23 @@ func compareDependencies(a, b FrameDependency) int {
 	return bytes.Compare(a.VerificationKey[:], b.VerificationKey[:])
 }
 
-// DependenciesHash returns get_deps_hash of a dependency list: the digest a recursive
-// STARK commits to, and a block's block_deps_hash when taken over the union of its
+// DependenciesHash returns get_deps_hash of a dependency list: the digest a dependency
+// proof commits to, and a block's block_deps_hash when taken over the union of its
 // transactions' dependencies. The list is canonicalized first.
 //
-// The EIP leaves DEPS_HASH open and defines the digest for leanSPHINCS lists only. This
-// is what the devnet clients compute: Keccak-256 over the data_hash || verification_key
-// entries, and for a list holding any other scheme the digests of the leanSPHINCS
-// entries and of the remaining ones, joined under a domain tag.
+// The EIP leaves DEPS_HASH to be determined and names BLAKE2s as the hash of the
+// current aggregation tooling, which is what this computes, over the
+// data_hash || verification_key entries.
 func DependenciesHash(deps []FrameDependency) common.Hash {
 	deps = CanonicalDependencies(deps)
-
-	sphincs := make([]byte, 0, len(deps)*2*common.HashLength)
-	others := make([]byte, 0, 2*common.HashLength)
+	data := make([]byte, 0, len(deps)*2*common.HashLength)
 
 	for _, dep := range deps {
-		if dep.Scheme == DepSchemeLeanSphincs {
-			sphincs = append(sphincs, dep.DataHash[:]...)
-			sphincs = append(sphincs, dep.VerificationKey[:]...)
-
-			continue
-		}
-
-		others = append(others, dep.DataHash[:]...)
-		others = append(others, dep.VerificationKey[:]...)
+		data = append(data, dep.DataHash[:]...)
+		data = append(data, dep.VerificationKey[:]...)
 	}
 
-	sphincsHash := crypto.Keccak256Hash(sphincs)
-	if len(others) == 0 {
-		return sphincsHash
-	}
-
-	domain := make([]byte, common.HashLength)
-	copy(domain, leanStarkDepsDomain)
-
-	return crypto.Keccak256Hash(sphincsHash[:], crypto.Keccak256(others), domain)
+	return blake2s.Sum256(data)
 }
 
 // validateDependencyFrame checks the validity rules of the dependency frame at index.
@@ -322,9 +302,9 @@ func (tx *FrameTx) validateDependencyFrame(index int, frame *Frame) error {
 		}
 
 		scheme := DependencyScheme(triple[31])
-		if !scheme.Known() {
-			return fmt.Errorf("%w: dependency %d of frame %d has unknown scheme 0x%02x",
-				ErrInvalidFrameTx, i, index, uint8(scheme))
+		if !scheme.Allowed() {
+			return fmt.Errorf("%w: dependency %d of frame %d declares the %s scheme",
+				ErrInvalidFrameTx, i, index, scheme)
 		}
 
 		gas += scheme.VerificationGas()
