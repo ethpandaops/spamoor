@@ -791,6 +791,16 @@ func (wallet *Wallet) ReplaceFrameTx(txData *txtypes.FrameTx, nonce uint64) (*tx
 		}
 	}
 
+	// The same for the wallet's secp256k1 proofs over the signature hash, which go back
+	// to the zero placeholder. Explicit-msg proofs do not depend on the signature hash.
+	ownKey := common.BytesToHash(wallet.address.Bytes())
+	for _, frame := range txData.Frames {
+		key, msg, proof, ok := frame.ProofClaim()
+		if ok && frame.Target != nil && *frame.Target == txtypes.Secp256k1Verifier && key == ownKey && msg == (common.Hash{}) {
+			clear(proof)
+		}
+	}
+
 	if txData.HasKeyedNonces() && len(txData.NonceKeys) == 0 {
 		txData.WithLegacyNonce()
 	}

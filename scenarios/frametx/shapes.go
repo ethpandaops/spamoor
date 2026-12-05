@@ -43,7 +43,7 @@ var defaultShapes = []shapeName{
 //
 // EIP-7906 installs no predeploy, so unlike the envelope extensions there is no chain
 // state that says whether it is active. Rather than guess, these are selected by name:
-// a chain without EIP-7906 rejects mode 3, and quietly sending transactions that
+// a chain without EIP-7906 rejects mode 4, and quietly sending transactions that
 // cannot succeed is worse than requiring one word of configuration.
 var optInShapes = []shapeName{
 	shapeAssert,
@@ -55,16 +55,19 @@ var allShapes = append(append([]shapeName{}, defaultShapes...), optInShapes...)
 
 // shapeParams carries everything a shape needs to build its frames.
 type shapeParams struct {
-	sender      common.Address
-	target      common.Address
-	amount      *uint256.Int
-	data        []byte
-	userOpGas   uint64
-	verifyGas   uint64
-	stateGas    uint64
-	frameCount  uint64
-	expiryAt    uint64
-	targetEmpty bool
+	sender     common.Address
+	target     common.Address
+	amount     *uint256.Int
+	data       []byte
+	userOpGas  uint64
+	verifyGas  uint64
+	stateGas   uint64
+	frameCount uint64
+	// reservedFrames is how many frames the caller adds to the shape, such as a
+	// leading PROOF frame, which the frame cap must leave room for.
+	reservedFrames uint64
+	expiryAt       uint64
+	targetEmpty    bool
 }
 
 // builtShape is a shape's frame list together with its expected frame statuses.
@@ -128,8 +131,8 @@ func buildShape(name shapeName, p shapeParams) (*builtShape, error) {
 			count = 1
 		}
 
-		if count > txtypes.MaxFrames-1 {
-			count = txtypes.MaxFrames - 1
+		if limit := txtypes.MaxFrames - 1 - p.reservedFrames; count > limit {
+			count = limit
 		}
 
 		frames := make([]*txtypes.Frame, 0, count+1)

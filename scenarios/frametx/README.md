@@ -37,7 +37,7 @@ The `assert` shapes use the expiry verifier predeploy as their assertion contrac
 nothing deployed: with an 8-byte future deadline it succeeds, and with any other calldata length it
 reverts. EIP-7906 installs no predeploy, so there is no chain state saying whether it is active;
 these shapes are therefore excluded from `all` and must be named explicitly. A chain without
-EIP-7906 rejects frame mode 3.
+EIP-7906 rejects frame mode 4.
 
 Each shape declares the frame statuses a correct client must report. Confirmed transactions are
 checked against that and any disagreement is logged as a warning, with a summary at the end of the

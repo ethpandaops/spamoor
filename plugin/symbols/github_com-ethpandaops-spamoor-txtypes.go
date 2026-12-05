@@ -51,6 +51,7 @@ func init() {
 		"FrameFlagsMask":             reflect.ValueOf(constant.MakeFromLiteral("7", token.INT, 0)),
 		"FrameModeAssert":            reflect.ValueOf(txtypes.FrameModeAssert),
 		"FrameModeDefault":           reflect.ValueOf(txtypes.FrameModeDefault),
+		"FrameModeProof":             reflect.ValueOf(txtypes.FrameModeProof),
 		"FrameModeSender":            reflect.ValueOf(txtypes.FrameModeSender),
 		"FrameModeVerify":            reflect.ValueOf(txtypes.FrameModeVerify),
 		"FrameStatusFailed":          reflect.ValueOf(txtypes.FrameStatusFailed),
@@ -65,6 +66,9 @@ func init() {
 		"IsTxTypeSupported":          reflect.ValueOf(txtypes.IsTxTypeSupported),
 		"KeyedNonceAccessCost":       reflect.ValueOf(constant.MakeFromLiteral("12100", token.INT, 0)),
 		"KeyedNonceFirstUseStateGas": reflect.ValueOf(constant.MakeFromLiteral("97920", token.INT, 0)),
+		"LeanSphincsSignatureLength": reflect.ValueOf(constant.MakeFromLiteral("7740", token.INT, 0)),
+		"LeanSphincsVerifier":        reflect.ValueOf(&txtypes.LeanSphincsVerifier).Elem(),
+		"LeanSphincsVerifierGas":     reflect.ValueOf(constant.MakeFromLiteral("13200", token.INT, 0)),
 		"LegacyFrameFees":            reflect.ValueOf(&txtypes.LegacyFrameFees).Elem(),
 		"LegacyNonceKeyZero":         reflect.ValueOf(&txtypes.LegacyNonceKeyZero).Elem(),
 		"LegacyTxType":               reflect.ValueOf(constant.MakeFromLiteral("0", token.INT, 0)),
@@ -82,11 +86,20 @@ func init() {
 		"NonceManager":               reflect.ValueOf(&txtypes.NonceManager).Elem(),
 		"NonceManagerSlot":           reflect.ValueOf(txtypes.NonceManagerSlot),
 		"OnlyVerifyFrame":            reflect.ValueOf(txtypes.OnlyVerifyFrame),
+		"P256ProofLength":            reflect.ValueOf(constant.MakeFromLiteral("128", token.INT, 0)),
 		"P256Signer":                 reflect.ValueOf(txtypes.P256Signer),
+		"P256Verifier":               reflect.ValueOf(&txtypes.P256Verifier).Elem(),
+		"P256VerifierGas":            reflect.ValueOf(constant.MakeFromLiteral("6900", token.INT, 0)),
 		"ParseDelegation":            reflect.ValueOf(txtypes.ParseDelegation),
 		"ParseRecentRootVerifyData":  reflect.ValueOf(txtypes.ParseRecentRootVerifyData),
 		"PayFrame":                   reflect.ValueOf(txtypes.PayFrame),
 		"PostOpFrame":                reflect.ValueOf(txtypes.PostOpFrame),
+		"ProofClaimLength":           reflect.ValueOf(constant.MakeFromLiteral("64", token.INT, 0)),
+		"ProofCommitFlag":            reflect.ValueOf(constant.MakeFromLiteral("8", token.INT, 0)),
+		"ProofFrame":                 reflect.ValueOf(txtypes.ProofFrame),
+		"ProtocolProofFrame":         reflect.ValueOf(txtypes.ProtocolProofFrame),
+		"ProtocolVerifierEntryGas":   reflect.ValueOf(constant.MakeFromLiteral("100", token.INT, 0)),
+		"ProtocolVerifierName":       reflect.ValueOf(txtypes.ProtocolVerifierName),
 		"ReceiptStatusFailed":        reflect.ValueOf(txtypes.ReceiptStatusFailed),
 		"ReceiptStatusSuccessful":    reflect.ValueOf(txtypes.ReceiptStatusSuccessful),
 		"RecentRootAddress":          reflect.ValueOf(&txtypes.RecentRootAddress).Elem(),
@@ -109,6 +122,10 @@ func init() {
 		"RegisterReceiptDecoder":     reflect.ValueOf(txtypes.RegisterReceiptDecoder),
 		"RegisterTxType":             reflect.ValueOf(txtypes.RegisterTxType),
 		"RegisteredTxTypes":          reflect.ValueOf(txtypes.RegisteredTxTypes),
+		"Secp256k1ProofFrame":        reflect.ValueOf(txtypes.Secp256k1ProofFrame),
+		"Secp256k1ProofLength":       reflect.ValueOf(constant.MakeFromLiteral("65", token.INT, 0)),
+		"Secp256k1Verifier":          reflect.ValueOf(&txtypes.Secp256k1Verifier).Elem(),
+		"Secp256k1VerifierGas":       reflect.ValueOf(constant.MakeFromLiteral("3000", token.INT, 0)),
 		"SelfVerifyFrame":            reflect.ValueOf(txtypes.SelfVerifyFrame),
 		"SenderSignature":            reflect.ValueOf(txtypes.SenderSignature),
 		"SetCodeTxType":              reflect.ValueOf(constant.MakeFromLiteral("4", token.INT, 0)),
@@ -125,6 +142,7 @@ func init() {
 		"SpeciesOther":               reflect.ValueOf(txtypes.SpeciesOther),
 		"SpeciesPay":                 reflect.ValueOf(txtypes.SpeciesPay),
 		"SpeciesPostOp":              reflect.ValueOf(txtypes.SpeciesPostOp),
+		"SpeciesProof":               reflect.ValueOf(txtypes.SpeciesProof),
 		"SpeciesRecentRootVerify":    reflect.ValueOf(txtypes.SpeciesRecentRootVerify),
 		"SpeciesSelfVerify":          reflect.ValueOf(txtypes.SpeciesSelfVerify),
 		"SpeciesUserOp":              reflect.ValueOf(txtypes.SpeciesUserOp),
@@ -165,6 +183,7 @@ func init() {
 		"FrameSpecies":         reflect.ValueOf((*txtypes.FrameSpecies)(nil)),
 		"FrameTx":              reflect.ValueOf((*txtypes.FrameTx)(nil)),
 		"Header":               reflect.ValueOf((*txtypes.Header)(nil)),
+		"IdentifiedTx":         reflect.ValueOf((*txtypes.IdentifiedTx)(nil)),
 		"IndependentNonceTx":   reflect.ValueOf((*txtypes.IndependentNonceTx)(nil)),
 		"JSONTxData":           reflect.ValueOf((*txtypes.JSONTxData)(nil)),
 		"JSONTxEncoder":        reflect.ValueOf((*txtypes.JSONTxEncoder)(nil)),
@@ -191,6 +210,7 @@ func init() {
 		"_ECDSASignedTx":       reflect.ValueOf((*_github_com_ethpandaops_spamoor_txtypes_ECDSASignedTx)(nil)),
 		"_ExpiringTx":          reflect.ValueOf((*_github_com_ethpandaops_spamoor_txtypes_ExpiringTx)(nil)),
 		"_ExplicitSenderTx":    reflect.ValueOf((*_github_com_ethpandaops_spamoor_txtypes_ExplicitSenderTx)(nil)),
+		"_IdentifiedTx":        reflect.ValueOf((*_github_com_ethpandaops_spamoor_txtypes_IdentifiedTx)(nil)),
 		"_IndependentNonceTx":  reflect.ValueOf((*_github_com_ethpandaops_spamoor_txtypes_IndependentNonceTx)(nil)),
 		"_JSONTxData":          reflect.ValueOf((*_github_com_ethpandaops_spamoor_txtypes_JSONTxData)(nil)),
 		"_JSONTxEncoder":       reflect.ValueOf((*_github_com_ethpandaops_spamoor_txtypes_JSONTxEncoder)(nil)),
@@ -284,6 +304,16 @@ func (W _github_com_ethpandaops_spamoor_txtypes_ExplicitSenderTx) GetSender() co
 }
 func (W _github_com_ethpandaops_spamoor_txtypes_ExplicitSenderTx) SignPayload(chainID *big.Int, key *ecdsa.PrivateKey) error {
 	return W.WSignPayload(chainID, key)
+}
+
+// _github_com_ethpandaops_spamoor_txtypes_IdentifiedTx is an interface wrapper for IdentifiedTx type
+type _github_com_ethpandaops_spamoor_txtypes_IdentifiedTx struct {
+	IValue        interface{}
+	WIdentityHash func() (common.Hash, bool)
+}
+
+func (W _github_com_ethpandaops_spamoor_txtypes_IdentifiedTx) IdentityHash() (common.Hash, bool) {
+	return W.WIdentityHash()
 }
 
 // _github_com_ethpandaops_spamoor_txtypes_IndependentNonceTx is an interface wrapper for IndependentNonceTx type

@@ -125,6 +125,15 @@ type IndependentNonceTx interface {
 	UsesAccountNonce() bool
 }
 
+// IdentifiedTx is implemented by transaction types whose identifying hash is not the
+// keccak256 of their encoding, such as an EIP-8141 frame transaction with PROOF frames,
+// whose hash binds its signature hash to the digests of its proofs.
+type IdentifiedTx interface {
+	// IdentityHash returns the identifying hash, and false when the transaction is
+	// identified by the hash of its encoding after all.
+	IdentityHash() (common.Hash, bool)
+}
+
 // ExpiringTx is implemented by transaction types that carry a deadline after which they
 // can no longer be included. A frame transaction with an EIP-8141 expiry verifier frame is
 // the current case: once the deadline has passed the verifier reverts, so the transaction
@@ -353,11 +362,20 @@ func (tx *Transaction) Cost() *big.Int {
 	return total.Add(total, tx.Value())
 }
 
-// Hash returns the transaction hash, which covers the canonical encoding only. It is
-// computed on first use and cached.
+// Hash returns the transaction hash, which covers the canonical encoding only, unless
+// the type defines its own identifying hash (IdentifiedTx). It is computed on first use
+// and cached.
 func (tx *Transaction) Hash() common.Hash {
 	if hash := tx.hash.Load(); hash != nil {
 		return *hash
+	}
+
+	if inner, ok := tx.inner.(IdentifiedTx); ok {
+		if hash, ok := inner.IdentityHash(); ok {
+			tx.hash.Store(&hash)
+
+			return hash
+		}
 	}
 
 	encoded, err := tx.MarshalBinary()
