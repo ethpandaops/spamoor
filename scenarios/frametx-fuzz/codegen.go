@@ -12,14 +12,14 @@ import (
 // instructions only exist inside an ASSERT frame; generated code runs in SENDER frames,
 // so they halt there, which is one more thing the generator reaches.
 const (
-	opcodeApprove       = 0xaa
-	opcodeTxParam       = 0xb0
-	opcodeFrameDataLoad = 0xb1
-	opcodeFrameDataCopy = 0xb2
-	opcodeFrameParam    = 0xb3
-	opcodeSigParam      = 0xb4
-	opcodeSigDataCopy   = 0xb5
+	opcodeApprove       = OpApprove
+	opcodeTxParam       = OpTxParam
+	opcodeFrameDataLoad = OpFrameDataLoad
+	opcodeFrameDataCopy = OpFrameDataCopy
+	opcodeFrameParam    = OpFrameParam
+	opcodeHasClaim      = OpHasClaim
 	opcodeTxTrace       = OpTxTrace
+	opcodeEventDataCopy = OpEventDataCopy
 )
 
 // push1 emits a single-byte push.
@@ -38,24 +38,22 @@ func concat(parts ...[]byte) []byte {
 // frameOpcodeDefinitions describes the frame instructions to the generator.
 //
 // Every template pushes its own operands, so the generator's stack tracking stays exact.
-// Operands are drawn small but not always in range: an index past the end of the frame or
-// signature list halts, which is as much part of the space as a valid one.
+// Operands are drawn small but not always in range: an index past the end of the frame
+// list halts, which is as much part of the space as a valid one.
 func frameOpcodeDefinitions(rng *utils.DeterministicRNG) []*evmfuzz.OpcodeInfo {
 	// Kept small so a copy does not spend the frame's budget on memory expansion.
 	memOffset := func() []byte { return push1(byte(rng.Intn(0x80))) }
 	length := func() []byte { return push1(byte(rng.Intn(0x40))) }
 	frameIndex := func() []byte { return push1(byte(rng.Intn(8))) }
-	sigIndex := func() []byte { return push1(byte(rng.Intn(4))) }
-	ops := assertOps()
 
-	definitions := []*evmfuzz.OpcodeInfo{
+	return []*evmfuzz.OpcodeInfo{
 		{
 			Name: "TXPARAM", Opcode: opcodeTxParam, StackInput: 0, StackOutput: 1, GasCost: 2,
 			Probability: 1.5,
 			Template: func() []byte {
-				// 0x00-0x10 spans EIP-8141's indices and those EIP-8250 adds, plus
+				// 0x00-0x0f spans EIP-8141's indices and those EIP-8250 adds, plus
 				// one past the end.
-				return concat(push1(byte(rng.Intn(0x12))), []byte{opcodeTxParam})
+				return concat(push1(byte(rng.Intn(0x11))), []byte{opcodeTxParam})
 			},
 		},
 		{
@@ -67,10 +65,12 @@ func frameOpcodeDefinitions(rng *utils.DeterministicRNG) []*evmfuzz.OpcodeInfo {
 			},
 		},
 		{
-			Name: "SIGPARAM", Opcode: opcodeSigParam, StackInput: 0, StackOutput: 1, GasCost: 2,
+			Name: "HASCLAIM", Opcode: opcodeHasClaim, StackInput: 0, StackOutput: 1, GasCost: 100,
 			Probability: 1.0,
 			Template: func() []byte {
-				return concat(push1(byte(rng.Intn(0x05))), sigIndex(), []byte{opcodeSigParam})
+				// Deepest first: msg, key, verifier on top.
+				return concat(push1(byte(rng.Intn(4))), push1(byte(rng.Intn(4))), push1(byte(rng.Intn(4))),
+					[]byte{opcodeHasClaim})
 			},
 		},
 		{
@@ -91,30 +91,22 @@ func frameOpcodeDefinitions(rng *utils.DeterministicRNG) []*evmfuzz.OpcodeInfo {
 			},
 		},
 		{
-			Name: "SIGDATACOPY", Opcode: opcodeSigDataCopy, StackInput: 0, StackOutput: 0, GasCost: 6,
-			Probability: 0.8,
-			Template: func() []byte {
-				return concat(sigIndex(), length(), push1(byte(rng.Intn(0x40))), memOffset(),
-					[]byte{opcodeSigDataCopy})
-			},
-		},
-		{
 			// Every TXTRACE read costs WARM_STORAGE_READ_COST (100 under EIP-8038).
 			Name: "TXTRACE", Opcode: opcodeTxTrace, StackInput: 0, StackOutput: 1, GasCost: 100,
 			Probability: 0.4,
 			Template: func() []byte {
 				// Deepest first: index, then param on top, up to one past the end.
-				return concat(push1(byte(rng.Intn(4))), push1(byte(rng.Intn(int(ops.traceParamEnd)+1))),
+				return concat(push1(byte(rng.Intn(4))), push1(byte(rng.Intn(int(TxTraceGasPayer)+2))),
 					[]byte{opcodeTxTrace})
 			},
 		},
 		{
-			Name: "EVENTDATACOPY", Opcode: uint16(ops.eventDataCopy), StackInput: 0, StackOutput: 0, GasCost: 6,
+			Name: "EVENTDATACOPY", Opcode: opcodeEventDataCopy, StackInput: 0, StackOutput: 0, GasCost: 6,
 			Probability: 0.8,
 			Template: func() []byte {
 				// Deepest first: length, dataOffset, memOffset, eventIndex.
 				return concat(length(), push1(byte(rng.Intn(0x40))), memOffset(), push1(byte(rng.Intn(4))),
-					[]byte{ops.eventDataCopy})
+					[]byte{opcodeEventDataCopy})
 			},
 		},
 		{
@@ -127,23 +119,6 @@ func frameOpcodeDefinitions(rng *utils.DeterministicRNG) []*evmfuzz.OpcodeInfo {
 			},
 		},
 	}
-
-	if ops.txDiff == 0 {
-		return definitions
-	}
-
-	return append(definitions, &evmfuzz.OpcodeInfo{
-		// The live-state parameters cost a cold account access when the address is
-		// untouched (3000 under EIP-8038); the view parameters a warm read.
-		Name: "TXDIFF", Opcode: uint16(ops.txDiff), StackInput: 0, StackOutput: 1, GasCost: 3_000,
-		Probability: 0.4,
-		Template: func() []byte {
-			// Deepest first: key, address, then param on top. Small addresses are the
-			// precompiles and the family's predeploys, as good a lookup as any.
-			return concat(push1(byte(rng.Intn(4))), push1(byte(rng.Intn(0x10))),
-				push1(byte(rng.Intn(int(ops.diffParams)+1))), []byte{ops.txDiff})
-		},
-	})
 }
 
 // GenerateContractCode returns fuzzed runtime code for a contract a frame deploys.

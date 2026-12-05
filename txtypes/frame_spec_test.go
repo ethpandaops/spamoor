@@ -10,20 +10,8 @@ import (
 	"github.com/holiman/uint256"
 )
 
-// Tests for the EIP texts as of 2026-10-18: EIP-8250's empty legacy key set and
-// single-use form, EIP-7906's ASSERT batch rules, EIP-8272's verification gas, and the
-// static validation issues found while aligning with them.
-
-// setLegacyNonceKeyZero selects the EIP-8250 revision for the test's duration. The
-// key-zero revision only exists alongside the per-gas fees, so it selects those too.
-func setLegacyNonceKeyZero(t *testing.T, value bool) {
-	t.Helper()
-
-	previous, previousFees := LegacyNonceKeyZero, LegacyFrameFees
-	LegacyNonceKeyZero, LegacyFrameFees = value, value
-
-	t.Cleanup(func() { LegacyNonceKeyZero, LegacyFrameFees = previous, previousFees })
-}
+// Tests for EIP-8250's empty legacy key set and single-use form, EIP-7906's ASSERT
+// batch rules, EIP-8272's verification gas, and static validation rules.
 
 // signedKeyedTx builds a self-relayed transaction with the given key set and sequence,
 // signed by key.
@@ -34,10 +22,10 @@ func signedKeyedTx(t *testing.T, key *ecdsa.PrivateKey, keys []*uint256.Int, seq
 
 	tx := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
 		[]*Frame{
+			Secp256k1ProofFrame(sender),
 			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
 			UserOpFrame(&testTarget, nil, nil, FrameLimits{Execution: 30_000}),
-		},
-		[]*FrameSignature{SenderSignature()})
+		})
 
 	tx.NonceKeys = keys
 	tx.NonceSeq = seq
@@ -58,8 +46,8 @@ func keys(values ...uint64) []*uint256.Int {
 	return out
 }
 
-// TestFrameNonceForms checks EIP-8250's key set rules in both revisions: which forms
-// are valid, which select the account nonce, and what each one pays.
+// TestFrameNonceForms checks EIP-8250's key set rules: which forms are valid, which
+// select the account nonce, and what each one pays.
 func TestFrameNonceForms(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -75,7 +63,6 @@ func TestFrameNonceForms(t *testing.T) {
 
 	cases := []struct {
 		name       string
-		keyZero    bool
 		keys       []*uint256.Int
 		seq        uint64
 		valid      bool
@@ -83,27 +70,19 @@ func TestFrameNonceForms(t *testing.T) {
 		singleUse  bool
 		accessCost uint64
 	}{
-		{"empty set is the account nonce", false, nil, 3, true, true, false, 0},
-		{"key zero is an ordinary key", false, keys(0), 3, true, false, false, 12_100},
-		{"key zero combines with others", false, keys(0, 5), 3, true, false, false, 2 * 12_100},
-		{"sixteen keys", false, sixteen, 0, true, false, false, 16 * 12_100},
-		{"seventeen keys", false, seventeen, 0, false, false, false, 17 * 12_100},
-		{"unsorted keys", false, keys(9, 7), 0, false, false, false, 2 * 12_100},
-		{"duplicate keys", false, keys(7, 7), 0, false, false, false, 2 * 12_100},
-		{"single use", false, keys(7), MaxNonceSeq, true, false, true, 12_100},
-		{"single use without keys", false, nil, MaxNonceSeq, false, true, false, 0},
-
-		{"key-zero revision: [0] is the account nonce", true, keys(0), 3, true, true, false, 0},
-		{"key-zero revision: empty set is invalid", true, nil, 3, false, false, false, 0},
-		{"key-zero revision: zero must be alone", true, keys(0, 5), 3, false, false, false, 2 * 12_100},
-		{"key-zero revision: no single use", true, keys(7), MaxNonceSeq, false, false, false, 12_100},
-		{"key-zero revision: ordinary key", true, keys(7), 3, true, false, false, 12_100},
+		{"empty set is the account nonce", nil, 3, true, true, false, 0},
+		{"key zero is an ordinary key", keys(0), 3, true, false, false, 12_100},
+		{"key zero combines with others", keys(0, 5), 3, true, false, false, 2 * 12_100},
+		{"sixteen keys", sixteen, 0, true, false, false, 16 * 12_100},
+		{"seventeen keys", seventeen, 0, false, false, false, 17 * 12_100},
+		{"unsorted keys", keys(9, 7), 0, false, false, false, 2 * 12_100},
+		{"duplicate keys", keys(7, 7), 0, false, false, false, 2 * 12_100},
+		{"single use", keys(7), MaxNonceSeq, true, false, true, 12_100},
+		{"single use without keys", nil, MaxNonceSeq, false, true, false, 0},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			setLegacyNonceKeyZero(t, tc.keyZero)
-
 			tx := signedKeyedTx(t, key, tc.keys, tc.seq)
 
 			err := tx.ValidatePayload()
@@ -129,16 +108,14 @@ func TestFrameNonceForms(t *testing.T) {
 		})
 	}
 
-	setLegacyNonceKeyZero(t, false)
-
 	single := signedKeyedTx(t, key, nil, 0).WithSingleUseNonceKeys(keys(7, 9))
 	if !single.UsesSingleUseNonce() || single.NonceSeq != MaxNonceSeq {
 		t.Fatal("WithSingleUseNonceKeys did not select the single-use form")
 	}
 }
 
-// TestFrameLegacyNonceEncoding checks that the two spellings of the account nonce encode
-// differently, decode to what was sent, and that the builders pick the right one.
+// TestFrameLegacyNonceEncoding checks that the empty legacy key set round-trips
+// cleanly through binary and JSON encoding and that WithLegacyNonce clears keys.
 func TestFrameLegacyNonceEncoding(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -147,92 +124,58 @@ func TestFrameLegacyNonceEncoding(t *testing.T) {
 
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
-	build := func(keyZero bool) *FrameTx {
-		setLegacyNonceKeyZero(t, keyZero)
-
-		tx := NewFrameTx(testChainID, sender, 7, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
-			[]*Frame{SelfVerifyFrame(FrameLimits{Execution: 5_000})},
-			[]*FrameSignature{SenderSignature()})
-
-		if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
-			t.Fatalf("failed signing: %v", err)
-		}
-
-		return tx
+	tx := NewFrameTx(testChainID, sender, 7, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
+		[]*Frame{Secp256k1ProofFrame(sender), SelfVerifyFrame(FrameLimits{Execution: 5_000})})
+	if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
+		t.Fatalf("failed signing: %v", err)
 	}
 
-	current := build(false)
-	if len(current.NonceKeys) != 0 || !current.UsesLegacyNonce() {
-		t.Fatalf("current revision built keys %v", current.NonceKeys)
+	if len(tx.NonceKeys) != 0 || !tx.UsesLegacyNonce() {
+		t.Fatalf("built keys %v", tx.NonceKeys)
 	}
 
-	keyZero := build(true)
-	if len(keyZero.NonceKeys) != 1 || !keyZero.NonceKeys[0].IsZero() || !keyZero.UsesLegacyNonce() {
-		t.Fatalf("key-zero revision built keys %v", keyZero.NonceKeys)
+	encoded, err := NewTx(tx).MarshalBinary()
+	if err != nil {
+		t.Fatalf("failed encoding: %v", err)
 	}
 
-	// The same account nonce in the two spellings is two different transactions.
-	if NewTx(current).Hash() == NewTx(keyZero).Hash() {
-		t.Fatal("[] and [0] must not hash alike")
+	decoded, err := DecodeTx(encoded)
+	if err != nil {
+		t.Fatalf("failed decoding: %v", err)
 	}
 
-	for name, tx := range map[string]*FrameTx{"empty": current, "key zero": keyZero} {
-		encoded, err := NewTx(tx).MarshalBinary()
-		if err != nil {
-			t.Fatalf("%s: failed encoding: %v", name, err)
-		}
-
-		decoded, err := DecodeTx(encoded)
-		if err != nil {
-			t.Fatalf("%s: failed decoding: %v", name, err)
-		}
-
-		back, _ := decoded.Inner().(*FrameTx)
-		if len(back.NonceKeys) != len(tx.NonceKeys) {
-			t.Fatalf("%s: decoded %d keys, sent %d", name, len(back.NonceKeys), len(tx.NonceKeys))
-		}
-
-		if decoded.Hash() != NewTx(tx).Hash() {
-			t.Fatalf("%s: hash changed across encoding", name)
-		}
-
-		// JSON keeps the key set as well.
-		asJSON, err := NewTx(tx).MarshalJSON()
-		if err != nil {
-			t.Fatalf("%s: failed JSON encoding: %v", name, err)
-		}
-
-		fromJSON, err := UnmarshalJSONTx(asJSON)
-		if err != nil {
-			t.Fatalf("%s: failed JSON decoding: %v", name, err)
-		}
-
-		if fromJSON.Hash() != NewTx(tx).Hash() {
-			t.Fatalf("%s: hash changed across JSON", name)
-		}
+	back, _ := decoded.Inner().(*FrameTx)
+	if len(back.NonceKeys) != 0 || !back.HasKeyedNonces() || !back.UsesLegacyNonce() {
+		t.Fatalf("decoded keys=%v keyed=%v legacy=%v", back.NonceKeys, back.HasKeyedNonces(), back.UsesLegacyNonce())
 	}
 
-	// WithLegacyNonce spells the account nonce for the selected revision.
-	setLegacyNonceKeyZero(t, true)
-
-	relabelled := build(true).WithNonceKeys(keys(7), 1).WithLegacyNonce()
-	if len(relabelled.NonceKeys) != 1 || !relabelled.UsesLegacyNonce() {
-		t.Fatalf("WithLegacyNonce under the key-zero revision gave %v", relabelled.NonceKeys)
+	if decoded.Hash() != NewTx(tx).Hash() {
+		t.Fatal("hash changed across encoding")
 	}
 
-	setLegacyNonceKeyZero(t, false)
+	asJSON, err := NewTx(tx).MarshalJSON()
+	if err != nil {
+		t.Fatalf("failed JSON encoding: %v", err)
+	}
 
-	relabelled.WithLegacyNonce()
+	fromJSON, err := UnmarshalJSONTx(asJSON)
+	if err != nil {
+		t.Fatalf("failed JSON decoding: %v", err)
+	}
+
+	if fromJSON.Hash() != NewTx(tx).Hash() {
+		t.Fatal("hash changed across JSON")
+	}
+
+	relabelled := tx.CopyTx().(*FrameTx).WithNonceKeys(keys(7), 1).WithLegacyNonce()
 	if len(relabelled.NonceKeys) != 0 || !relabelled.UsesLegacyNonce() {
-		t.Fatalf("WithLegacyNonce under the current revision gave %v", relabelled.NonceKeys)
+		t.Fatalf("WithLegacyNonce gave %v", relabelled.NonceKeys)
 	}
 }
 
 // TestFrameNonceFloorTokensAreFlat checks that the nonce encoding is priced with weighted
 // tokens in the intrinsic cost but flat ones in the calldata floor, as EIP-8250 does.
 func TestFrameNonceFloorTokensAreFlat(t *testing.T) {
-	setLegacyNonceKeyZero(t, false)
-
 	key, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatalf("failed generating key: %v", err)
@@ -242,10 +185,6 @@ func TestFrameNonceFloorTokensAreFlat(t *testing.T) {
 
 	// rlp([0x0100]) || rlp(0) = c3 82 01 00 80: one zero byte among five.
 	keyed := signedKeyedTx(t, key, keys(0x0100), 0)
-
-	// The two signatures differ in their zero bytes, which the weighted intrinsic cost
-	// prices; only the nonce encoding is under test here.
-	keyed.Signatures[0].Signature = legacy.Signatures[0].Signature
 
 	legacyExt, keyedExt := legacy.extensionCalldata(), keyed.extensionCalldata()
 	if len(legacyExt) != 2 || len(keyedExt) != 5 {
@@ -274,8 +213,8 @@ func TestFrameGasOverflowRejected(t *testing.T) {
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
 	build := func(frames ...*Frame) *FrameTx {
-		tx := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1)},
-			frames, []*FrameSignature{SenderSignature()})
+		all := append([]*Frame{Secp256k1ProofFrame(sender)}, frames...)
+		tx := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1)}, all)
 
 		if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
 			t.Fatalf("failed signing: %v", err)
@@ -323,8 +262,8 @@ func TestFrameAssertBatchRules(t *testing.T) {
 	assertions := common.HexToAddress("0xeeee000000000000000000000000000000000006")
 
 	build := func(frames ...*Frame) *FrameTx {
-		tx := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
-			frames, []*FrameSignature{SenderSignature()})
+		all := append([]*Frame{Secp256k1ProofFrame(sender)}, frames...)
+		tx := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)}, all)
 
 		if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
 			t.Fatalf("failed signing: %v", err)
@@ -358,8 +297,8 @@ func TestFrameAssertBatchRules(t *testing.T) {
 	}
 }
 
-// TestFrameP256Verification checks that VerifySignatures verifies P256 entries, not just
-// their encoding.
+// TestFrameP256Verification checks that VerifyProofs verifies P256 proof frames, not
+// just their encoding.
 func TestFrameP256Verification(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -373,42 +312,49 @@ func TestFrameP256Verification(t *testing.T) {
 
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
-	tx := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
-		[]*Frame{SelfVerifyFrame(FrameLimits{Execution: 5_000})},
-		[]*FrameSignature{SenderSignature(), {Scheme: SigSchemeP256}})
+	p256Frame, err := ProtocolProofFrame(P256Verifier, common.Hash{1}, common.Hash{}, false)
+	if err != nil {
+		t.Fatalf("failed building P256 proof frame: %v", err)
+	}
 
-	if err := tx.SignEntryP256(1, p256Key); err != nil {
-		t.Fatalf("failed signing P256 entry: %v", err)
+	tx := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
+		[]*Frame{
+			Secp256k1ProofFrame(sender),
+			p256Frame,
+			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
+		})
+
+	if err := tx.SignProofP256(1, p256Key); err != nil {
+		t.Fatalf("failed signing P256 proof: %v", err)
 	}
 
 	if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
 		t.Fatalf("failed signing: %v", err)
 	}
 
-	if err := tx.VerifySignatures(); err != nil {
-		t.Fatalf("valid signatures rejected: %v", err)
+	if err := tx.VerifyProofs(); err != nil {
+		t.Fatalf("valid proofs rejected: %v", err)
 	}
 
 	// A flipped signature byte keeps the key and signer consistent but no longer
 	// verifies, which only a real P256VERIFY notices.
 	tampered := tx.CopyTx().(*FrameTx)
-	tampered.Signatures[1].Signature[5] ^= 0x01
+	tampered.Frames[1].Data[ProofClaimLength+5] ^= 0x01
 
-	if err := tampered.VerifySignatures(); err == nil {
-		t.Fatal("a tampered P256 signature verified")
+	if err := tampered.VerifyProofs(); err == nil {
+		t.Fatal("a tampered P256 proof verified")
 	}
 
-	// A point off the curve, with a signer derived from it so the format check passes.
+	// A point off the curve, with a key derived from it so the key match passes.
 	offCurve := tx.CopyTx().(*FrameTx)
-	for i := 64; i < 128; i++ {
-		offCurve.Signatures[1].Signature[i] = 0
-	}
+	proof := offCurve.Frames[1].Data[ProofClaimLength:]
+	clear(proof[64:128])
+	proof[95] = 1
+	proof[127] = 1
+	offCurveKey := common.BytesToHash(P256Signer(uint256.NewInt(1).ToBig(), uint256.NewInt(1).ToBig()).Bytes())
+	copy(offCurve.Frames[1].Data[:32], offCurveKey[:])
 
-	offCurve.Signatures[1].Signature[95] = 1
-	offCurve.Signatures[1].Signature[127] = 1
-	offCurve.Signatures[1].Signer = P256Signer(uint256.NewInt(1).ToBig(), uint256.NewInt(1).ToBig()).Bytes()
-
-	if err := offCurve.VerifySignatures(); err == nil {
+	if err := offCurve.VerifyProofs(); err == nil {
 		t.Fatal("a public key off the curve verified")
 	}
 }
@@ -436,11 +382,11 @@ func TestRecentRootVerifyGasFitsCap(t *testing.T) {
 
 	tx := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
 		[]*Frame{
+			Secp256k1ProofFrame(sender),
 			RecentRootVerifyFrame(references, budget),
 			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
 			UserOpFrame(&testTarget, nil, nil, FrameLimits{Execution: 30_000}),
-		},
-		[]*FrameSignature{SenderSignature()})
+		})
 
 	if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
 		t.Fatalf("failed signing: %v", err)

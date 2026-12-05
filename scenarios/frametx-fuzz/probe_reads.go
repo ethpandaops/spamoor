@@ -13,17 +13,14 @@ import (
 // halts stops exercising anything after it:
 //
 //   - FRAMEPARAM's status and gas-used parameters halt for the current or a later frame;
-//   - SIGPARAM's resolved signer halts on an ARBITRARY entry and its raw length halts on
-//     every other scheme;
-//   - SIGDATACOPY is defined for ARBITRARY entries only;
-//   - TXTRACE and EVENTDATACOPY (and TXDIFF, on bogota-devnet-1) exist only inside an
-//     ASSERT frame, and their indexed parameters halt past the end of the table they index.
+//   - TXTRACE and EVENTDATACOPY exist only inside an ASSERT frame, and their indexed
+//     parameters halt past the end of the table they index.
 
 // appendReads adds the introspection sweep for a frame at the given index.
-func appendReads(script *ProbeScript, recipe *Recipe, frameIndex int) {
+func appendReads(script *ProbeScript, recipe *Recipe, sender common.Address, frameIndex int) {
 	appendTxParamReads(script, recipe)
 	appendFrameParamReads(script, frameIndex)
-	appendSigParamReads(script, recipe)
+	appendHasClaimReads(script, sender)
 }
 
 // appendTxParamReads sweeps the transaction-scoped parameters.
@@ -31,16 +28,9 @@ func appendTxParamReads(script *ProbeScript, recipe *Recipe) {
 	for _, param := range []uint8{
 		TxParamTxType, TxParamNonce, TxParamSender,
 		TxParamGasTipCap, TxParamMaxFee, TxParamBlobHashCount, TxParamSigHash,
-		TxParamFrameCount, TxParamFrameIndex, TxParamSignatureCount,
-		TxParamStateGasLeft,
+		TxParamFrameCount, TxParamFrameIndex, TxParamStateGasLeft,
 	} {
 		script.ReadTxParam(param)
-	}
-
-	if txtypes.LegacyFrameFees {
-		for _, param := range legacyTxParamReads {
-			script.ReadTxParam(param)
-		}
 	}
 
 	if recipe.NonceKeys > 0 {
@@ -75,57 +65,34 @@ func appendFrameParamReads(script *ProbeScript, frameIndex int) {
 	}
 }
 
-// appendSigParamReads sweeps the signature-scoped parameters. The sender's entry is at
-// index 0; an ARBITRARY witness, when present, follows it and is the only entry whose raw
-// bytes the EVM may read.
-func appendSigParamReads(script *ProbeScript, recipe *Recipe) {
-	script.ReadSigParam(SigParamScheme, 0)
-	script.ReadSigParam(SigParamMsg, 0)
-	script.ReadSigParam(SigParamSigner, 0)
-
-	if !recipe.Witness {
-		return
-	}
-
-	const witnessIndex = 1
-
-	script.ReadSigParam(SigParamScheme, witnessIndex)
-	script.ReadSigParam(SigParamSignatureLength, witnessIndex)
-	script.ReadSigData(witnessIndex, 0)
+// appendHasClaimReads exercises HASCLAIM against the sender's secp256k1 claim and an
+// unmatched claim.
+func appendHasClaimReads(script *ProbeScript, sender common.Address) {
+	script.ReadHasClaim(txtypes.Secp256k1Verifier, common.BytesToHash(sender.Bytes()), common.Hash{})
+	script.ReadHasClaim(txtypes.P256Verifier, common.Hash{0x01}, common.Hash{0x02})
 }
 
-// appendAssertReads sweeps EIP-7906's assertion instructions from inside an ASSERT
-// frame, against the transaction's own sender.
+// appendAssertReads sweeps EIP-7906's assertion instructions from inside an ASSERT frame.
 //
-// The count parameters and the per-address lookups are defined for any transaction. The
-// balance table always has an entry, since the payer's pre-charge is a balance change,
-// so its index 0 is safe to read. The event table is only read when an earlier probe
-// frame emitted a log, and even then a batch unroll can have discarded it: a halt there
-// is the whole-body revert EIP-7906 specifies, which is as much a case as the read.
-func appendAssertReads(script *ProbeScript, recipe *Recipe, sender common.Address) {
-	ops := assertOps()
-
-	for _, param := range ops.traceCounts {
+// The count parameters are defined for any transaction. The balance table always has an
+// entry, since the payer's pre-charge is a balance change, so its index 0 is safe to
+// read. The event table is only read when an earlier probe frame emitted a log, and even
+// then a batch unroll can have discarded it: a halt there is the whole-body revert
+// EIP-7906 specifies, which is as much a case as the read.
+func appendAssertReads(script *ProbeScript, recipe *Recipe) {
+	for _, param := range assertTraceCounts {
 		script.ReadTxTrace(param, 0)
 	}
 
-	for _, param := range ops.traceBalance {
+	for _, param := range assertTraceBalance {
 		script.ReadTxTrace(param, 0)
-	}
-
-	for _, param := range ops.diffAccount {
-		script.ReadTxDiff(param, sender, common.Hash{})
-	}
-
-	for _, param := range ops.diffSlot {
-		script.ReadTxDiff(param, sender, common.HexToHash("0x01"))
 	}
 
 	if !recipe.emitsLog() {
 		return
 	}
 
-	for _, param := range ops.traceEvent {
+	for _, param := range assertTraceEvent {
 		script.ReadTxTrace(param, 0)
 	}
 

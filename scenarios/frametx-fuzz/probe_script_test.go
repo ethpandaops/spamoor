@@ -148,9 +148,8 @@ func TestScriptFrameInstructionsAreReached(t *testing.T) {
 	}{
 		{"txparam", NewProbeScript().ReadTxParam(TxParamFrameCount)},
 		{"frameparam", NewProbeScript().ReadFrameParam(FrameParamMode, 0)},
-		{"sigparam", NewProbeScript().ReadSigParam(SigParamScheme, 0)},
+		{"hasclaim", NewProbeScript().ReadHasClaim(txtypes.Secp256k1Verifier, common.Hash{1}, common.Hash{})},
 		{"framedata", NewProbeScript().ReadFrameData(0, 0)},
-		{"sigdata", NewProbeScript().ReadSigData(0, 0)},
 		{"txtrace", NewProbeScript().ReadTxTrace(TxTraceBalancesChanged, 0)},
 		{"eventdata", NewProbeScript().ReadEventData(0, 0, 32)},
 		{"approve", NewProbeScript().Approve(txtypes.ApproveExecutionAndPayment)},

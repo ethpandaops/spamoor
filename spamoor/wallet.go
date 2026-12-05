@@ -519,7 +519,7 @@ func (wallet *Wallet) BuildSetCodeTx(txData *txtypes.SetCodeTx) (*txtypes.Transa
 
 // BuildFrameTx builds and signs an EIP-8141 frame transaction.
 // It assigns the sender, chain id and next available nonce, then signs every
-// secp256k1 signature entry belonging to this wallet.
+// unsigned secp256k1 PROOF frame belonging to this wallet.
 //
 // The nonce is assigned to the sequence of the EIP-8250 key set the caller selected.
 // A transaction left with the legacy key set uses the wallet's account nonce, so it
@@ -529,13 +529,13 @@ func (wallet *Wallet) BuildFrameTx(txData *txtypes.FrameTx) (*txtypes.Transactio
 	return wallet.BuildFrameTxWithSigners(txData)
 }
 
-// BuildFrameTxWithSigners builds and signs a frame transaction whose signature list
-// carries entries from more than one party, such as a paymaster establishing itself as
-// payer through its own entry.
+// BuildFrameTxWithSigners builds and signs a frame transaction whose leading PROOF
+// frames carry claims from more than one party, such as a paymaster establishing itself
+// as payer through its own proof frame.
 //
-// Every entry is signed over the canonical signature hash, which covers the sender, chain
-// id and nonce, so those are assigned first. A signer with nothing to sign is an error,
-// since it almost always means an entry's signer address was set wrong.
+// Every sig-hash proof is signed over the canonical signature hash, which covers the
+// sender, chain id and nonce, so those are assigned first. A signer with nothing to
+// sign is an error, since it almost always means a proof frame's key was set wrong.
 func (wallet *Wallet) BuildFrameTxWithSigners(txData *txtypes.FrameTx, signers ...*Wallet) (*txtypes.Transaction, error) {
 	if err := wallet.PrepareFrameTx(txData); err != nil {
 		return nil, err
@@ -783,16 +783,9 @@ func (wallet *Wallet) ReplaceFrameTx(txData *txtypes.FrameTx, nonce uint64) (*tx
 	txData.Sender = wallet.address
 	txData.Fees.MaxFee = nil
 
-	// The new nonce and fees change the signature hash, so the sender's entries are
-	// signed again rather than skipped as already signed.
-	for _, sig := range txData.Signatures {
-		if sig.Scheme == txtypes.SigSchemeSecp256k1 && (len(sig.Signer) == 0 || common.BytesToAddress(sig.Signer) == wallet.address) {
-			sig.Signature = nil
-		}
-	}
-
-	// The same for the wallet's secp256k1 proofs over the signature hash, which go back
-	// to the zero placeholder. Explicit-msg proofs do not depend on the signature hash.
+	// The new nonce and fees change the signature hash, so the wallet's secp256k1 proofs
+	// over the signature hash go back to the zero placeholder and are signed again.
+	// Explicit-msg proofs do not depend on the signature hash.
 	ownKey := common.BytesToHash(wallet.address.Bytes())
 	for _, frame := range txData.Frames {
 		key, msg, proof, ok := frame.ProofClaim()

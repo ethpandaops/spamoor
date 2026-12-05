@@ -84,7 +84,12 @@ var violations = []violation{
 		name:          "batched-prefix-frame",
 		alwaysInvalid: false,
 		apply: func(tx *txtypes.FrameTx) error {
-			tx.Frames[0].Flags |= txtypes.AtomicBatchFlag
+			idx := tx.ProofCount()
+			if idx >= len(tx.Frames) {
+				return errViolationNotApplicable
+			}
+
+			tx.Frames[idx].Flags |= txtypes.AtomicBatchFlag
 
 			return nil
 		},
@@ -229,7 +234,12 @@ var violations = []violation{
 		name:          "prefix-over-verify-gas",
 		alwaysInvalid: false, // mempool policy, not block validity
 		apply: func(tx *txtypes.FrameTx) error {
-			tx.Frames[0].Limits.Execution = txtypes.MaxVerifyGas + 1
+			idx := tx.ProofCount()
+			if idx >= len(tx.Frames) {
+				return errViolationNotApplicable
+			}
+
+			tx.Frames[idx].Limits.Execution = txtypes.MaxVerifyGas + 1
 
 			return nil
 		},
@@ -242,7 +252,7 @@ var violations = []violation{
 		alwaysInvalid: false,
 		apply: func(tx *txtypes.FrameTx) error {
 			frame := txtypes.RecentRootVerifyFrame([]*txtypes.RecentRootReference{{}}, txtypes.MaxVerifyGas)
-			tx.Frames = append([]*txtypes.Frame{frame}, tx.Frames...)
+			insertAfterProofs(tx, frame)
 
 			return nil
 		},
@@ -279,38 +289,7 @@ var violations = []violation{
 		},
 	},
 	{
-		// Only under the key-zero revision; the current text makes [0, 7] an ordinary
-		// key set.
-		name:          "zero-key-mixed",
-		alwaysInvalid: true,
-		apply: func(tx *txtypes.FrameTx) error {
-			if !tx.HasKeyedNonces() || !tx.UsesLegacyNonceKeyZero() {
-				return errViolationNotApplicable
-			}
-
-			tx.NonceKeys = []*uint256.Int{uint256.NewInt(0), uint256.NewInt(7)}
-
-			return nil
-		},
-	},
-	{
-		// Only under the key-zero revision; the current text reads an empty key set as
-		// the account nonce.
-		name:          "empty-nonce-keys",
-		alwaysInvalid: true,
-		apply: func(tx *txtypes.FrameTx) error {
-			if !tx.HasKeyedNonces() || !tx.UsesLegacyNonceKeyZero() {
-				return errViolationNotApplicable
-			}
-
-			tx.NonceKeys = nil
-
-			return nil
-		},
-	},
-	{
-		// The single-use sequence needs a non-empty key set; under the key-zero
-		// revision it is out of range altogether.
+		// The single-use sequence needs a non-empty key set.
 		name:          "single-use-without-keys",
 		alwaysInvalid: true,
 		apply: func(tx *txtypes.FrameTx) error {
@@ -333,7 +312,7 @@ var violations = []violation{
 		apply: func(tx *txtypes.FrameTx) error {
 			frame := txtypes.RecentRootVerifyFrame(nil, txtypes.RecentRootVerifyGas(txtypes.MaxRecentRootReferences+1))
 			frame.Data = make([]byte, (txtypes.MaxRecentRootReferences+1)*txtypes.RecentRootTupleBytes)
-			tx.Frames = append([]*txtypes.Frame{frame}, tx.Frames...)
+			insertAfterProofs(tx, frame)
 
 			return nil
 		},
@@ -344,7 +323,7 @@ var violations = []violation{
 		apply: func(tx *txtypes.FrameTx) error {
 			frame := txtypes.RecentRootVerifyFrame(nil, txtypes.RecentRootVerifyGas(1))
 			frame.Data = make([]byte, txtypes.RecentRootTupleBytes+1)
-			tx.Frames = append([]*txtypes.Frame{frame}, tx.Frames...)
+			insertAfterProofs(tx, frame)
 
 			return nil
 		},
@@ -372,37 +351,47 @@ var violations = []violation{
 		},
 	},
 	{
-		// Only with per-gas fees; a max_fee budget has no blob fee cap.
-		name:          "blob-fee-without-blobs",
+		// PROOF frames must form a leading prefix of the frame list.
+		name:          "proof-after-non-proof",
 		alwaysInvalid: true,
 		apply: func(tx *txtypes.FrameTx) error {
-			if !tx.LegacyFees {
-				return errViolationNotApplicable
-			}
-
-			tx.Fees.BlobFeeCap = uint256.NewInt(1)
+			tx.Frames = append(tx.Frames, txtypes.Secp256k1ProofFrame(common.HexToAddress("0xdead")))
 
 			return nil
 		},
 	},
 	{
-		name:          "signer-on-arbitrary-entry",
+		// A committed PROOF frame must name an explicit non-zero msg.
+		name:          "committed-zero-msg-proof",
 		alwaysInvalid: true,
 		apply: func(tx *txtypes.FrameTx) error {
-			entry := txtypes.ArbitrarySignature([]byte("witness"))
-			entry.Signer = tx.Sender.Bytes()
-			tx.Signatures = append(tx.Signatures, entry)
+			frame := txtypes.ProofFrame(
+				txtypes.Secp256k1Verifier,
+				common.BytesToHash(common.HexToAddress("0xdead").Bytes()),
+				common.Hash{},
+				bytes.Repeat([]byte{0x11}, txtypes.Secp256k1ProofLength),
+				txtypes.ProtocolVerifierEntryGas+txtypes.Secp256k1VerifierGas,
+				true,
+			)
+			tx.Frames = append([]*txtypes.Frame{frame}, tx.Frames...)
 
 			return nil
 		},
 	},
 	{
-		name:          "zero-explicit-digest",
+		// Every PROOF frame must carry a non-zero claim key.
+		name:          "zero-key-proof",
 		alwaysInvalid: true,
 		apply: func(tx *txtypes.FrameTx) error {
-			entry := txtypes.SenderSignature()
-			entry.Msg = make([]byte, 32)
-			tx.Signatures = append(tx.Signatures, entry)
+			frame := txtypes.ProofFrame(
+				txtypes.Secp256k1Verifier,
+				common.Hash{},
+				common.HexToHash("0x01"),
+				bytes.Repeat([]byte{0x11}, txtypes.Secp256k1ProofLength),
+				txtypes.ProtocolVerifierEntryGas+txtypes.Secp256k1VerifierGas,
+				false,
+			)
+			tx.Frames = append([]*txtypes.Frame{frame}, tx.Frames...)
 
 			return nil
 		},
@@ -416,14 +405,23 @@ var violations = []violation{
 		rewrite:       flipSignatureS,
 	},
 	{
-		// A P256 entry whose public key is left intact but whose signature no longer
-		// verifies. The distinction matters: an entry with a corrupted key fails the
-		// format check that the signer matches its public key, which says nothing
-		// about whether the signature itself was ever checked.
+		// A P256 proof whose public key is left intact but whose signature no longer
+		// verifies. The distinction matters: a proof with a corrupted key fails the
+		// key-match check before verifying the ECDSA signature.
 		name:          "p256-signature-does-not-verify",
 		alwaysInvalid: true,
 		rewrite:       corruptP256Signature,
 	},
+}
+
+// insertAfterProofs inserts frame directly after the leading PROOF frames.
+func insertAfterProofs(tx *txtypes.FrameTx, frame *txtypes.Frame) {
+	idx := tx.ProofCount()
+	frames := make([]*txtypes.Frame, 0, len(tx.Frames)+1)
+	frames = append(frames, tx.Frames[:idx]...)
+	frames = append(frames, frame)
+	frames = append(frames, tx.Frames[idx:]...)
+	tx.Frames = frames
 }
 
 // errViolationNotApplicable reports that a mutation cannot be expressed on this chain's
@@ -509,6 +507,18 @@ func (s *Scenario) sendInvalid(ctx context.Context, client *spamoor.Client, resu
 		return err
 	}
 
+	if result.p256 != nil {
+		if signed, ok := tx.Inner().(*txtypes.FrameTx); ok {
+			if idx := p256ProofIndex(signed); idx >= 0 {
+				if err := signed.SignProofP256(idx, result.p256); err != nil {
+					return err
+				}
+
+				tx = txtypes.NewTx(signed)
+			}
+		}
+	}
+
 	raw, err := tx.MarshalNetwork()
 	if err != nil {
 		return err
@@ -531,57 +541,60 @@ func (s *Scenario) sendInvalid(ctx context.Context, client *spamoor.Client, resu
 	return nil
 }
 
-// flipSignatureS rewrites the sender entry's s value to its high form, which keeps the
-// signature recoverable but non-canonical.
+// flipSignatureS rewrites the first secp256k1 PROOF frame's s value to its high form,
+// which keeps the signature recoverable but non-canonical.
 func flipSignatureS(tx *txtypes.Transaction, raw []byte) []byte {
 	frameTx, ok := tx.Inner().(*txtypes.FrameTx)
-	if !ok || len(frameTx.Signatures) == 0 || len(frameTx.Signatures[0].Signature) != 65 {
+	if !ok {
 		return raw
 	}
 
-	original := common.CopyBytes(frameTx.Signatures[0].Signature)
+	for _, frame := range frameTx.Frames {
+		_, _, proof, ok := frame.ProofClaim()
+		if !ok || frame.Target == nil || *frame.Target != txtypes.Secp256k1Verifier || len(proof) != txtypes.Secp256k1ProofLength {
+			continue
+		}
 
-	order := new(big.Int).SetBytes(common.FromHex("0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"))
-	s := new(big.Int).SetBytes(original[33:65])
-	high := new(big.Int).Sub(order, s)
+		original := common.CopyBytes(proof)
 
-	flipped := common.CopyBytes(original)
-	high.FillBytes(flipped[33:65])
+		order := new(big.Int).SetBytes(common.FromHex("0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"))
+		s := new(big.Int).SetBytes(original[33:65])
+		high := new(big.Int).Sub(order, s)
 
-	frameTx.Signatures[0].Signature = flipped
+		high.FillBytes(proof[33:65])
 
-	mutated, err := tx.MarshalNetwork()
-	frameTx.Signatures[0].Signature = original
+		mutated, err := tx.MarshalNetwork()
+		copy(proof, original)
 
-	if err != nil {
-		return raw
+		if err != nil {
+			return raw
+		}
+
+		return mutated
 	}
 
-	return mutated
+	return raw
 }
 
-// corruptP256Signature flips a bit of a P256 entry's r value, leaving the public key in
-// place so the entry still resolves to the signer it names.
+// corruptP256Signature flips a bit of a P256 PROOF frame's r value, leaving the public
+// key in place so the proof still matches the claim key.
 func corruptP256Signature(tx *txtypes.Transaction, raw []byte) []byte {
 	frameTx, ok := tx.Inner().(*txtypes.FrameTx)
 	if !ok {
 		return raw
 	}
 
-	for _, sig := range frameTx.Signatures {
-		if sig.Scheme != txtypes.SigSchemeP256 || len(sig.Signature) != 128 {
+	for _, frame := range frameTx.Frames {
+		_, _, proof, ok := frame.ProofClaim()
+		if !ok || frame.Target == nil || *frame.Target != txtypes.P256Verifier || len(proof) != txtypes.P256ProofLength {
 			continue
 		}
 
-		original := common.CopyBytes(sig.Signature)
-
-		corrupted := common.CopyBytes(original)
-		corrupted[31] ^= 0x01
-
-		sig.Signature = corrupted
+		original := common.CopyBytes(proof)
+		proof[31] ^= 0x01
 
 		mutated, err := tx.MarshalNetwork()
-		sig.Signature = original
+		copy(proof, original)
 
 		if err != nil {
 			return raw

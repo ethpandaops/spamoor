@@ -47,7 +47,6 @@ type ScenarioOptions struct {
 	ExpiryOffset  uint64 `yaml:"expiry_offset"`
 	VerifyFrames  bool   `yaml:"verify_frames"`
 	SkipMempoolOK bool   `yaml:"skip_mempool_check"`
-	ProofFrames   bool   `yaml:"proof_frames"`
 }
 
 type Scenario struct {
@@ -134,8 +133,6 @@ func (s *Scenario) Flags(flags *pflag.FlagSet) error {
 	flags.Uint64Var(&s.options.ExpiryOffset, "expiry-offset", ScenarioDefaultOptions.ExpiryOffset, "Seconds ahead of now to set the deadline of the 'expiry' shape")
 	flags.BoolVar(&s.options.VerifyFrames, "verify-frames", ScenarioDefaultOptions.VerifyFrames, "Check per-frame receipt statuses against what each shape should produce")
 	flags.BoolVar(&s.options.SkipMempoolOK, "skip-mempool-check", ScenarioDefaultOptions.SkipMempoolOK, "Skip the local public-mempool policy check before sending")
-	flags.BoolVar(&s.options.ProofFrames, "proof-frames", ScenarioDefaultOptions.ProofFrames,
-		"Send the PROOF frame revision of EIP-8141 (EIPs#12714, bogota-devnet-3): no signature list, the sender's secp256k1 signature in a leading PROOF frame")
 
 	return nil
 }
@@ -392,9 +389,7 @@ func (s *Scenario) sendTx(ctx context.Context, txIdx uint64) (scenario.ReceiptCh
 			GasFeeCap: uint256.MustFromBig(feeCap),
 		},
 		shape.frames,
-		s.senderSignatures(),
 	)
-	frameTx.ProofFrames = s.options.ProofFrames
 
 	tx, err := wallet.BuildFrameTx(frameTx)
 	if err != nil {
@@ -466,11 +461,6 @@ func (s *Scenario) buildShapeFor(txIdx uint64, wallet *spamoor.Wallet) (*builtSh
 	}
 
 	// The sender's PROOF frame is prepended below, so the shape leaves room for it.
-	var proofFrames uint64
-	if s.options.ProofFrames {
-		proofFrames = 1
-	}
-
 	shape, err := buildShape(s.shapes.pick(txIdx), shapeParams{
 		sender:         wallet.GetAddress(),
 		target:         target,
@@ -480,12 +470,12 @@ func (s *Scenario) buildShapeFor(txIdx uint64, wallet *spamoor.Wallet) (*builtSh
 		verifyGas:      s.options.VerifyGas,
 		stateGas:       s.options.StateGas,
 		frameCount:     s.options.FramesPerTx,
-		reservedFrames: proofFrames,
+		reservedFrames: 1,
 		expiryAt:       uint64(time.Now().Unix()) + s.options.ExpiryOffset,
 		targetEmpty:    targetEmpty,
 	})
-	if err != nil || !s.options.ProofFrames {
-		return shape, err
+	if err != nil {
+		return nil, err
 	}
 
 	// The sender's default code approves only with its secp256k1 signature of the
@@ -496,24 +486,10 @@ func (s *Scenario) buildShapeFor(txIdx uint64, wallet *spamoor.Wallet) (*builtSh
 	return shape, nil
 }
 
-// senderSignatures returns the signature list: the sender's secp256k1 entry, or none
-// in the PROOF frame revision, where the sender proves its signature in a PROOF frame.
-func (s *Scenario) senderSignatures() []*txtypes.FrameSignature {
-	if s.options.ProofFrames {
-		return nil
-	}
-
-	return []*txtypes.FrameSignature{txtypes.SenderSignature()}
-}
-
 // validate runs the local validity and mempool policy checks so a malformed shape is
 // caught here rather than as an opaque RPC rejection.
 func (s *Scenario) validate(tx *txtypes.FrameTx) error {
 	if err := tx.ValidatePayload(); err != nil {
-		return err
-	}
-
-	if err := tx.VerifySignatures(); err != nil {
 		return err
 	}
 

@@ -26,8 +26,7 @@ func TestShapesWithProofFrame(t *testing.T) {
 
 			frames := append([]*txtypes.Frame{txtypes.Secp256k1ProofFrame(sender)}, shape.frames...)
 			tx := txtypes.NewFrameTx(uint256.NewInt(1), sender, 0,
-				txtypes.FrameFees{MaxFee: uint256.NewInt(1e18), GasTipCap: uint256.NewInt(1)}, frames, nil)
-			tx.ProofFrames = true
+				txtypes.FrameFees{MaxFee: uint256.NewInt(1e18), GasTipCap: uint256.NewInt(1)}, frames)
 
 			if err := tx.ValidatePayload(); err != nil {
 				t.Fatalf("invalid: %v", err)
@@ -58,8 +57,7 @@ func TestBatchShapeLeavesRoomForProofFrame(t *testing.T) {
 	}
 
 	tx := txtypes.NewFrameTx(uint256.NewInt(1), sender, 0,
-		txtypes.FrameFees{MaxFee: uint256.NewInt(1e18), GasTipCap: uint256.NewInt(1)}, frames, nil)
-	tx.ProofFrames = true
+		txtypes.FrameFees{MaxFee: uint256.NewInt(1e18), GasTipCap: uint256.NewInt(1)}, frames)
 
 	if err := tx.ValidatePayload(); err != nil {
 		t.Fatalf("invalid: %v", err)
