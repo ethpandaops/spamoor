@@ -117,11 +117,27 @@ func wrappedDependencies(txs []*Transaction) ([]FrameDependency, error) {
 }
 
 // Validate checks the wrapper against the rules a mempool node applies before it looks
-// at the proofs themselves: the dependency list being the canonical union of the
-// transactions' dependencies, the dependency limits, and the mode's own shape.
+// at the proofs themselves: every transaction being valid and within its own dependency
+// limits, the dependency list being the canonical union of the transactions'
+// dependencies, the wrapper's dependency limits, and the mode's own shape.
 func (w *ProofWrapper) Validate() error {
 	if len(w.Transactions) == 0 {
 		return fmt.Errorf("%w: no transactions", ErrInvalidProofWrapper)
+	}
+
+	for i, tx := range w.Transactions {
+		frameTx, ok := tx.Inner().(*FrameTx)
+		if !ok {
+			return fmt.Errorf("%w: transaction %d is not a frame transaction", ErrInvalidProofWrapper, i)
+		}
+
+		if err := frameTx.ValidatePayload(); err != nil {
+			return fmt.Errorf("%w: transaction %d: %w", ErrInvalidProofWrapper, i, err)
+		}
+
+		if err := frameTx.validateDependencyLimits(); err != nil {
+			return fmt.Errorf("%w: transaction %d: %w", ErrInvalidProofWrapper, i, err)
+		}
 	}
 
 	deps, err := wrappedDependencies(w.Transactions)

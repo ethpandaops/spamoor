@@ -218,6 +218,41 @@ func TestProofWrapperRejections(t *testing.T) {
 		})
 	}
 
+	// A wrapped transaction has to be valid itself.
+	signer, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed generating key: %v", err)
+	}
+
+	sender := crypto.PubkeyToAddress(signer.PublicKey)
+	sphincs := func(n int) FrameDependency {
+		return FrameDependency{Scheme: DepSchemeLeanSphincs, DataHash: common.HexToHash("0x01"), VerificationKey: common.BytesToHash([]byte{byte(n + 1)})}
+	}
+
+	partial := DependencyFrame(sphincs(0))
+	partial.Data = append(partial.Data, 0x00)
+
+	for name, frame := range map[string]*Frame{
+		"reserved scheme": DependencyFrame(FrameDependency{Scheme: DepSchemeLeanStark, DataHash: common.HexToHash("0x01")}),
+		"partial triple":  partial,
+	} {
+		frameTx := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
+			[]*Frame{Secp256k1ProofFrame(sender), SelfVerifyFrame(FrameLimits{Execution: 5_000}), frame})
+
+		if err := frameTx.SignPayload(testChainID.ToBig(), signer); err != nil {
+			t.Fatalf("failed signing: %v", err)
+		}
+
+		wrapper, err := NewRecursiveProofWrapper([]*Transaction{NewTx(frameTx)}, []byte{0x17})
+		if err != nil {
+			t.Fatalf("%s: failed building wrapper: %v", name, err)
+		}
+
+		if err := wrapper.Validate(); !errors.Is(err, ErrInvalidProofWrapper) {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+
 	// A wrapper holds a bounded number of dependencies, in either mode.
 	txs := make([]*Transaction, 0, MaxLeanSigDepsPerWrapper+1)
 	many := make(map[FrameDependency][]byte, MaxLeanSigDepsPerWrapper+1)
