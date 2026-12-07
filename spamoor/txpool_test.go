@@ -859,3 +859,39 @@ func TestRebroadcastRefusedByAllClientsFails(t *testing.T) {
 	expectTxPending(t, "one client takes it", rebroadcast(true, refuse, accept))
 	expectTxPending(t, "not final", rebroadcast(false, refuse, refuse))
 }
+
+// A submit callback replaces the eth_sendRawTransaction call entirely: the client is
+// handed to it untouched, and so is whatever it returns.
+func TestSendToClientUsesSubmitCallback(t *testing.T) {
+	tx := txtypes.NewTx(&txtypes.LegacyTx{Nonce: 7})
+	client := &Client{}
+	refused := errors.New("refused")
+
+	var (
+		calls     int
+		gotClient *Client
+		gotTx     *txtypes.Transaction
+	)
+
+	options := &SendTransactionOptions{
+		OnSubmit: func(_ context.Context, client *Client, tx *txtypes.Transaction) error {
+			calls++
+			gotClient, gotTx = client, tx
+
+			return refused
+		},
+		OnEncode: func(*txtypes.Transaction) ([]byte, error) {
+			t.Error("the encode callback ran although a submit callback is set")
+
+			return nil, nil
+		},
+	}
+
+	if err := sendToClient(context.Background(), client, tx, options); !errors.Is(err, refused) {
+		t.Fatalf("got %v, want the callback's error", err)
+	}
+
+	if calls != 1 || gotClient != client || gotTx != tx {
+		t.Fatalf("callback ran %d times with client %p and tx %p", calls, gotClient, gotTx)
+	}
+}
