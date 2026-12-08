@@ -1,6 +1,7 @@
 package selfdelegate
 
 import (
+	"encoding/binary"
 	"fmt"
 	"strconv"
 	"strings"
@@ -19,16 +20,23 @@ const (
 	// EIP-7851 (spec@2531ce09).
 	SetSelfDelegateGas uint64 = 9_500
 
+	// gasProbeOverhead is the exact regular gas of the instructions bracketed between
+	// the two GAS opcodes in op_gas: SWAP1 (3) + POP (2) + GAS (2) = 7.
+	gasProbeOverhead uint64 = 7
+
 	// Command selectors dispatched by the delegate helper contract on byte 0 of calldata.
 	selPing        byte = 0x00
 	selSetDelegate byte = 0x01
 	selSetDeferred byte = 0x02
 	selSetTwice    byte = 0x03
-	// 0x04 is invoked internally by op_subframe_revert (sets pending delegation then reverts).
+	// 0x04 is invoked internally by op_subframe_revert (sets pending delegation then reverts with its result).
 	selSubframeRevert byte = 0x05
 	selSetP256Key     byte = 0x06
 	selStaticSelf     byte = 0x07
 	selRequireTag     byte = 0x08
+	selSetReturn      byte = 0x09
+	selSweep          byte = 0x0a
+	selGasProbe       byte = 0x0b
 
 	// Delegate tags used to distinguish delegateA from delegateB on live calls.
 	delegateTagA byte = 0x01
@@ -42,16 +50,23 @@ const (
 )
 
 var (
-	// ECDSAEnabledPrefix is the EIP-7702 ECDSA-enabled delegation indicator prefix.
-	ECDSAEnabledPrefix = []byte{0xef, 0x01, 0x00}
-	// ECDSADisabledPrefix is the EIP-7851 ECDSA-disabled delegation indicator prefix.
-	ECDSADisabledPrefix = []byte{0xef, 0x01, 0x01}
+	// ecdsaEnabledPrefix is the EIP-7702 ECDSA-enabled delegation indicator prefix.
+	ecdsaEnabledPrefix = []byte{0xef, 0x01, 0x00}
+	// ecdsaDisabledPrefix is the EIP-7851 ECDSA-disabled delegation indicator prefix.
+	ecdsaDisabledPrefix = []byte{0xef, 0x01, 0x01}
 
 	ecrecoverAddress = common.BytesToAddress([]byte{0x01})
 )
 
-// DelegationIndicator builds a 23-byte delegation indicator (prefix || target).
-func DelegationIndicator(prefix []byte, target common.Address) []byte {
+func slotKey(slot uint64) common.Hash {
+	var h common.Hash
+	binary.BigEndian.PutUint64(h[24:32], slot)
+
+	return h
+}
+
+// delegationIndicator builds a 23-byte delegation indicator (prefix || target).
+func delegationIndicator(prefix []byte, target common.Address) []byte {
 	code := make([]byte, 0, len(prefix)+common.AddressLength)
 	code = append(code, prefix...)
 	code = append(code, target.Bytes()...)
@@ -59,8 +74,8 @@ func DelegationIndicator(prefix []byte, target common.Address) []byte {
 	return code
 }
 
-// ParseOpcodeByte parses a single-byte opcode specification such as "0xa7" or "167".
-func ParseOpcodeByte(raw string) (byte, error) {
+// parseOpcodeByte parses a single-byte opcode specification such as "0xa7" or "167".
+func parseOpcodeByte(raw string) (byte, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return 0, fmt.Errorf("empty opcode value")
@@ -210,6 +225,24 @@ dispatch:
 	push @op_require_tag
 	jumpi
 
+	dup1
+	push 9
+	eq
+	push @op_set_return
+	jumpi
+
+	dup1
+	push 10
+	eq
+	push @op_sweep
+	jumpi
+
+	dup1
+	push 11
+	eq
+	push @op_gas
+	jumpi
+
 	push @fail
 	jump
 
@@ -259,6 +292,7 @@ op_set_deferred:
 	sstore
 
 	;; Re-entrant ping to address() using 1 zero byte at mem[96] (selPing = 0x00).
+	;; Revert if the inner STATICCALL fails so gas estimation cannot starve it.
 	push 32
 	push 64
 	push 1
@@ -266,7 +300,9 @@ op_set_deferred:
 	address
 	gas
 	staticcall
-	pop
+	iszero
+	push @fail
+	jumpi
 	push 64
 	mload
 	push 3
@@ -305,8 +341,9 @@ op_set_revert:
 	push 1
 	calldataload
 	#bytes 0x%02[1]x
-	pop
 	push 0
+	mstore
+	push 32
 	push 0
 	revert
 
@@ -334,6 +371,31 @@ op_subframe_revert:
 	sstore
 	push 0
 	mstore
+
+	;; Record the 32-byte revert payload (SETSELFDELEGATE result) in slot 2 so the
+	;; caller can distinguish an intentional revert from a halt or out-of-gas.
+	push 32
+	returndatasize
+	lt
+	push @subframe_no_ret
+	jumpi
+	push 32
+	push 0
+	push 32
+	returndatacopy
+	push 32
+	mload
+	push 2
+	sstore
+	push @subframe_done
+	jump
+
+subframe_no_ret:
+	push 0
+	push 2
+	sstore
+
+subframe_done:
 	push 32
 	push 0
 	return
@@ -346,9 +408,11 @@ op_set_key:
 	sstore
 	stop
 
+;; Invoke op_set_return (0x09, which performs no SSTORE) under STATICCALL so a halt
+;; isolates EIP-7851's static-context rule rather than an SSTORE write violation.
 op_static_self:
 	pop
-	push 1
+	push 9
 	push 0
 	mstore8
 	push 32
@@ -381,6 +445,51 @@ op_require_tag:
 	push @fail
 	jump
 
+;; Execute SETSELFDELEGATE and return its stack result without touching storage.
+op_set_return:
+	pop
+	push 1
+	calldataload
+	#bytes 0x%02[1]x
+	push 0
+	mstore
+	push 32
+	push 0
+	return
+
+;; Sweep remaining account ETH back to caller so throwaway test EOAs do not leak funds.
+op_sweep:
+	pop
+	push0
+	push0
+	push0
+	push0
+	selfbalance
+	caller
+	gas
+	call
+	pop
+	stop
+
+;; Measure the regular execution gas of SETSELFDELEGATE:
+;; delta = cost(SWAP1=3) + cost(SETSELFDELEGATE=9500) + cost(POP=2) + cost(GAS=2) = 9507.
+op_gas:
+	pop
+	push 1
+	calldataload
+	gas
+	swap1
+	#bytes 0x%02[1]x
+	pop
+	gas
+	swap1
+	sub
+	push 0
+	mstore
+	push 32
+	push 0
+	return
+
 done:
 	stop
 
@@ -388,6 +497,15 @@ fail:
 	push 0
 	push 0
 	revert
+`
+
+// constructionSetSelfDelegateTemplate is initcode that executes SETSELFDELEGATE during
+// contract creation; per EIP-7851, an account under construction must halt exceptionally.
+const constructionSetSelfDelegateTemplate = `
+	push %s
+	#bytes 0x%02x
+	pop
+	stop
 `
 
 // ecrecoverProbeSource forwards a caller-chosen gas stipend to ecRecover (0x01)
@@ -481,6 +599,14 @@ func delegateInitCode(opcode, tag byte) ([]byte, error) {
 	return withConstructor("delegate", runtime)
 }
 
+// constructionSetSelfDelegateInitCode compiles creation initcode that calls
+// SETSELFDELEGATE(target) on the account under construction.
+func constructionSetSelfDelegateInitCode(opcode byte, target common.Address) ([]byte, error) {
+	src := fmt.Sprintf(constructionSetSelfDelegateTemplate, target.Hex(), opcode)
+
+	return compileGeas(fmt.Sprintf("construction-ssd(op=0x%02x)", opcode), src)
+}
+
 // ecrecoverProbeRuntimeCode compiles the EIP-8151 ecRecover gas/result probe runtime.
 func ecrecoverProbeRuntimeCode() ([]byte, error) {
 	return compileGeas("ecrecover probe", ecrecoverProbeSource)
@@ -518,6 +644,10 @@ func pingCalldata() []byte {
 	return []byte{selPing}
 }
 
+func sweepCalldata() []byte {
+	return []byte{selSweep}
+}
+
 func selectorAddressCalldata(selector byte, addr common.Address) []byte {
 	data := make([]byte, 1+32)
 	data[0] = selector
@@ -526,8 +656,28 @@ func selectorAddressCalldata(selector byte, addr common.Address) []byte {
 	return data
 }
 
+func selectorWordCalldata(selector byte, word common.Hash) []byte {
+	data := make([]byte, 1+32)
+	data[0] = selector
+	copy(data[1:], word.Bytes())
+
+	return data
+}
+
 func setSelfDelegateCalldata(target common.Address) []byte {
 	return selectorAddressCalldata(selSetDelegate, target)
+}
+
+func setSelfDelegateReturnCalldata(target common.Address) []byte {
+	return selectorAddressCalldata(selSetReturn, target)
+}
+
+func setSelfDelegateReturnWordCalldata(word common.Hash) []byte {
+	return selectorWordCalldata(selSetReturn, word)
+}
+
+func gasProbeCalldata(target common.Address) []byte {
+	return selectorAddressCalldata(selGasProbe, target)
 }
 
 func setDeferredCheckCalldata(target common.Address) []byte {
@@ -548,11 +698,7 @@ func subframeRevertCalldata(target common.Address) []byte {
 }
 
 func setP256KeyCalldata(keyHash common.Hash) []byte {
-	data := make([]byte, 1+32)
-	data[0] = selSetP256Key
-	copy(data[1:], keyHash.Bytes())
-
-	return data
+	return selectorWordCalldata(selSetP256Key, keyHash)
 }
 
 func staticSelfDelegateCalldata(target common.Address) []byte {
@@ -569,7 +715,7 @@ func requireTagCalldata(tag byte) []byte {
 
 func ecrecoverProbeCalldata(gasLimit uint64, input []byte) []byte {
 	data := make([]byte, 32+len(input))
-	copy(data[:32], common.LeftPadBytes(common.BigToHash(newBigInt(gasLimit)).Bytes(), 32))
+	binary.BigEndian.PutUint64(data[24:32], gasLimit)
 	copy(data[32:], input)
 
 	return data

@@ -17,6 +17,14 @@ Exercise the `hegota-devnet-0` EOA migration EIPs and verify the state each case
 spamoor selfdelegate [flags]
 ```
 
+Note: `frame-rotate` and `pure-ecrecover-halt` require EIP-8141 frame transactions and will wait for
+frame support on startup. On a chain that activates EIP-7851 and EIP-8151 without EIP-8141, select
+only the non-frame cases:
+
+```bash
+spamoor selfdelegate --cases lifecycle,deferred-and-last-wins,self-retire-ecdsa,ecrecover-restriction [flags]
+```
+
 ## What it does
 
 On start it deploys two tagged delegate helper contracts (`delegateA` returning tag `1` and
@@ -30,23 +38,27 @@ Once active, it runs one-time precondition checks:
 | Check | Expected |
 |---|---|
 | `SETSELFDELEGATE` on a regular contract | exceptional halt |
-| `SETSELFDELEGATE` inside `STATICCALL` on a delegated account | exceptional halt |
+| `SETSELFDELEGATE` storage-free helper on delegated account | pushes `1` |
+| `SETSELFDELEGATE` inside `STATICCALL` on a delegated account (no `SSTORE`) | exceptional halt |
 | `SETSELFDELEGATE(address(0))` on a delegated account | pushes `0`, no state change |
+| Dirty high 96 bits (`0xff..ff \|\| delegateB` and `0xff..ff \|\| 0`) | masked to low 160 bits (`1` and `0`) |
+| `SETSELFDELEGATE` inside creation initcode (account under construction) | exceptional halt |
+| `SETSELFDELEGATE` regular execution gas delta | `9500` gas (`9507` including bracket overhead) |
 | Deferred visibility (`EXTCODECOPY` and re-entrant call mid-call) | still observes old delegation indicator and old delegate tag |
 | `ecRecover` with `3000` gas on valid signature | halts out of gas |
 | `ecRecover` with `10000` gas on valid empty-EOA signature | succeeds and returns the address |
 | `ecRecover` with `3000` gas on invalid signature | succeeds with empty output |
 
-Each case then runs as one unit of throughput and verifies post-transaction state from the node
-that confirmed its transactions:
+Each case then runs as one unit of throughput, verifies post-transaction state from the node that
+confirmed its transactions, and sweeps leftover funds back to the child wallet:
 
 | Case | What it checks |
 |---|---|
-| `lifecycle` | EIP-7702 bootstrap (`0xef0100`), zero-address no-op, reverted sub-frame rollback, transition to `0xef0101` with on-chain deferred visibility checks, `ecRecover` rejection, ECDSA transaction refusal, skipped EIP-7702 re-authorization, and post-retirement code-controlled delegate rotation (`delegateA` to `delegateB`) |
+| `lifecycle` | EIP-7702 bootstrap (`0xef0100`), zero-address no-op, reverted sub-frame rollback (confirming `SETSELFDELEGATE` returned `1` before reverting), transition `delegateA -> delegateB` to `0xef0101` with non-vacuous on-chain deferred visibility checks, `ecRecover` rejection, ECDSA transaction refusal, skipped EIP-7702 re-authorization, and post-retirement code-controlled delegate rotation (`delegateB -> delegateA`) |
 | `deferred-and-last-wins` | Same-transaction EIP-7702 bootstrap plus `SETSELFDELEGATE`, last-pending-write-wins replacement, and `SETSELFDELEGATE(0)` preserving an earlier pending write |
 | `self-retire-ecdsa` | Delegated EOA sends its own final ECDSA-authenticated transaction to itself to disable ECDSA, followed by refusal of subsequent ECDSA transactions |
 | `ecrecover-restriction` | EIP-8151 `ecRecover` gas (`3000` vs `10000`) and return behavior across empty, `0xef0100`, and `0xef0101` states |
-| `frame-rotate` | P-256 authenticated EIP-8141 frame transaction rotating a `0xef0101` account in frame 2 and verifying in frame 3 that the deferred delegation committed at the end of frame 2 |
+| `frame-rotate` | P-256 authenticated EIP-8141 frame transaction rotating a `0xef0101` account in frame 2 and verifying per-frame receipts and frame 3 running `delegateB` immediately after frame 2 |
 | `pure-ecrecover-halt` | EIP-8141 `PROOF` frame contract verifier `STATICCALL` to `IDENTITY` (`0x04`) succeeds while `STATICCALL` to `ecRecover` (`0x01`) halts in pure context and is rejected |
 
 ## Configuration
@@ -63,7 +75,7 @@ that confirmed its transactions:
 ### Case Settings
 - `--cases`: Comma-separated cases to run, or `all` (default)
 - `--opcode`: `SETSELFDELEGATE` opcode byte in hex or decimal (default: `0xa7`, provisional until ACDE #251)
-- `--fund-amount`: Gwei funded to each test EOA for self-signed and frame transactions (default: `10000000`)
+- `--fund-amount`: Gwei funded to each test EOA for self-signed and frame transactions, swept back on completion (default: `10000000`)
 
 ### Transaction Settings
 - `--basefee` / `--basefee-wei`: Max fee per gas

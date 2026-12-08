@@ -40,6 +40,7 @@ type ScenarioOptions struct {
 type Scenario struct {
 	options       ScenarioOptions
 	opcode        byte
+	timeout       time.Duration
 	logger        *logrus.Entry
 	walletPool    *spamoor.WalletPool
 	cases         []caseFn
@@ -102,9 +103,9 @@ func (s *Scenario) Flags(flags *pflag.FlagSet) error {
 	flags.StringVar(&s.options.Timeout, "timeout", ScenarioDefaultOptions.Timeout, "Timeout for the scenario (e.g. '1h', '30m')")
 	flags.StringVar(&s.options.ClientGroup, "client-group", ScenarioDefaultOptions.ClientGroup, "Client group to use for sending transactions")
 	flags.BoolVar(&s.options.LogTxs, "log-txs", ScenarioDefaultOptions.LogTxs, "Log every case result")
-	flags.StringVar(&s.options.Cases, "cases", ScenarioDefaultOptions.Cases, "Comma-separated cases to run ("+strings.Join(allCaseNames(), ", ")+"), or 'all'")
+	flags.StringVar(&s.options.Cases, "cases", ScenarioDefaultOptions.Cases, "Comma-separated cases to run ("+strings.Join(allCaseNames(), ", ")+"), or 'all' (frame-rotate and pure-ecrecover-halt require EIP-8141)")
 	flags.StringVar(&s.options.Opcode, "opcode", ScenarioDefaultOptions.Opcode, "SETSELFDELEGATE opcode byte (hex or decimal; provisional default 0xa7)")
-	flags.Uint64Var(&s.options.FundAmount, "fund-amount", ScenarioDefaultOptions.FundAmount, "Amount in gwei funded to each test EOA for self-signed and frame transactions")
+	flags.Uint64Var(&s.options.FundAmount, "fund-amount", ScenarioDefaultOptions.FundAmount, "Amount in gwei funded to each test EOA for self-signed and frame transactions (swept back on completion)")
 
 	return nil
 }
@@ -118,12 +119,21 @@ func (s *Scenario) Init(options *scenario.Options) error {
 		}
 	}
 
-	opcode, err := ParseOpcodeByte(s.options.Opcode)
+	opcode, err := parseOpcodeByte(s.options.Opcode)
 	if err != nil {
 		return err
 	}
 
 	s.opcode = opcode
+
+	if s.options.Timeout != "" {
+		timeout, err := time.ParseDuration(s.options.Timeout)
+		if err != nil {
+			return fmt.Errorf("invalid timeout value: %w", err)
+		}
+
+		s.timeout = timeout
+	}
 
 	if s.options.TotalCount == 0 && s.options.Throughput == 0 {
 		return fmt.Errorf("neither total count nor throughput limit set, must define at least one of them (see --help for list of all flags)")
@@ -180,18 +190,6 @@ func (s *Scenario) Run(ctx context.Context) error {
 		return err
 	}
 
-	var (
-		timeout time.Duration
-		err     error
-	)
-
-	if s.options.Timeout != "" {
-		timeout, err = time.ParseDuration(s.options.Timeout)
-		if err != nil {
-			return fmt.Errorf("invalid timeout value: %v", err)
-		}
-	}
-
 	maxPending := s.options.MaxPending
 	if maxPending == 0 {
 		maxPending = max(s.options.Throughput*4, 4)
@@ -203,7 +201,7 @@ func (s *Scenario) Run(ctx context.Context) error {
 		TotalCount: s.options.TotalCount,
 		Throughput: s.options.Throughput,
 		MaxPending: maxPending,
-		Timeout:    timeout,
+		Timeout:    s.timeout,
 		WalletPool: s.walletPool,
 		Logger:     s.logger,
 		ProcessNextTxFn: func(ctx context.Context, params *scenario.ProcessNextTxParams) error {
@@ -214,12 +212,16 @@ func (s *Scenario) Run(ctx context.Context) error {
 			params.NotifySubmitted()
 
 			caseErr := s.cases[idx](ctx, run)
-			if caseErr != nil {
+			canceled := caseErr != nil && ctx.Err() != nil
+
+			if caseErr != nil && !canceled {
 				s.casesErrored.Add(1)
 			}
 
 			params.OrderedLogCb(func() {
 				switch {
+				case canceled:
+					run.logger.Debugf("case %s stopped on shutdown: %v", name, caseErr)
 				case caseErr != nil:
 					run.logger.Warnf("case %s did not complete: %v", name, caseErr)
 				case run.failed > 0:
@@ -231,8 +233,10 @@ func (s *Scenario) Run(ctx context.Context) error {
 				}
 			})
 
-			if n := s.casesRun.Add(1); n%50 == 0 {
-				s.logSummary()
+			if !canceled {
+				if n := s.casesRun.Add(1); n%50 == 0 {
+					s.logSummary()
+				}
 			}
 
 			return nil
@@ -250,6 +254,12 @@ func (s *Scenario) client() *spamoor.Client {
 		spamoor.WithClientSelectionMode(spamoor.SelectClientRandom),
 		spamoor.WithClientGroup(s.options.ClientGroup),
 	)
+}
+
+type fixtureSpec struct {
+	name    string
+	code    []byte
+	address *common.Address
 }
 
 func (s *Scenario) deployFixtures(ctx context.Context) error {
@@ -278,11 +288,7 @@ func (s *Scenario) deployFixtures(ctx context.Context) error {
 		return err
 	}
 
-	fixtures := []struct {
-		name    string
-		code    []byte
-		address *common.Address
-	}{
+	fixtures := []fixtureSpec{
 		{"delegateA", delegateACode, &s.delegateA},
 		{"delegateB", delegateBCode, &s.delegateB},
 		{"ecrecoverProbe", ecrecoverCode, &s.ecrecoverProbe},
@@ -300,16 +306,8 @@ func (s *Scenario) deployFixtures(ctx context.Context) error {
 		}
 
 		fixtures = append(fixtures,
-			struct {
-				name    string
-				code    []byte
-				address *common.Address
-			}{"pureEcrecoverVerifier", pureEcrecoverCode, &s.pureEcrecoverVerifier},
-			struct {
-				name    string
-				code    []byte
-				address *common.Address
-			}{"pureIdentityVerifier", pureIdentityCode, &s.pureIdentityVerifier},
+			fixtureSpec{"pureEcrecoverVerifier", pureEcrecoverCode, &s.pureEcrecoverVerifier},
+			fixtureSpec{"pureIdentityVerifier", pureIdentityCode, &s.pureIdentityVerifier},
 		)
 	}
 
@@ -335,11 +333,7 @@ func (s *Scenario) deployFixtures(ctx context.Context) error {
 
 	s.probeEOA = crypto.PubkeyToAddress(probeKey.PublicKey)
 
-	auth, err := txtypes.SignAuthorization(txtypes.SetCodeAuthorization{
-		ChainID: *uint256.MustFromBig(s.walletPool.GetChainId()),
-		Address: s.delegateA,
-		Nonce:   0,
-	}, probeKey)
+	auth, err := s.signAuth(probeKey, s.delegateA, 0)
 	if err != nil {
 		return fmt.Errorf("signing probe authorization: %w", err)
 	}
@@ -355,8 +349,13 @@ func (s *Scenario) deployFixtures(ctx context.Context) error {
 
 	s.fixtureBlock = lastBlock
 
-	s.logger.Infof("fixtures: delegateA %s, delegateB %s, ecrecoverProbe %s, probeEOA %s (opcode 0x%02x)",
-		s.delegateA, s.delegateB, s.ecrecoverProbe, s.probeEOA, s.opcode)
+	if s.requiresFrame {
+		s.logger.Infof("fixtures: delegateA %s, delegateB %s, ecrecoverProbe %s, pureEcrecoverVerifier %s, pureIdentityVerifier %s, probeEOA %s (opcode 0x%02x)",
+			s.delegateA, s.delegateB, s.ecrecoverProbe, s.pureEcrecoverVerifier, s.pureIdentityVerifier, s.probeEOA, s.opcode)
+	} else {
+		s.logger.Infof("fixtures: delegateA %s, delegateB %s, ecrecoverProbe %s, probeEOA %s (opcode 0x%02x)",
+			s.delegateA, s.delegateB, s.ecrecoverProbe, s.probeEOA, s.opcode)
+	}
 
 	return nil
 }
@@ -370,7 +369,7 @@ func (s *Scenario) awaitActivation(ctx context.Context) error {
 			return scenario.ErrNoClients
 		}
 
-		out, err := s.call(ctx, client, s.probeEOA, setSelfDelegateCalldata(s.delegateB))
+		out, err := s.call(ctx, client, s.probeEOA, setSelfDelegateReturnCalldata(s.delegateB))
 		if err == nil && word(out) == 1 && s.awaitBlock(ctx, client, s.fixtureBlock) == nil {
 			if waiting {
 				s.logger.Infof("SETSELFDELEGATE (0x%02x) is active", s.opcode)

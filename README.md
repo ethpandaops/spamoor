@@ -84,6 +84,7 @@ Ready-to-run scenarios that work out of the box with sensible defaults.
 | [`curve-swaps`](./scenarios/curve-swaps/README.md) | **Curve Swaps** - Curve StableSwap exchanges across self-deployed 3-coin stable pools |
 | [`safe-multisig`](./scenarios/safe-multisig/README.md) | **Safe Multisig** - Create Safe multisigs with varying owner counts and drive EOA & contract-call execTransactions |
 | [`xentoken`](./scenarios/xentoken/README.md) | **XEN Sybil Attack** - Simulate XEN token sybil attacks |
+| [`selfdelegate`](./scenarios/selfdelegate/README.md) | **Code-Controlled EOA Delegation** - Exercise EIP-7851 `SETSELFDELEGATE` and EIP-8151 restricted `ecRecover` |
 | [`setcodetx`](./scenarios/setcodetx/README.md) | **Set Code Transactions** - EIP-7702 set-code transactions |
 | [`gasburnertx`](./scenarios/gasburnertx/README.md) | **Gas Burner** - Burn a configurable amount of gas per transaction |
 | [`deploy-destruct`](./scenarios/deploy-destruct/README.md) | **Self-Destruct Deployments** - Deploy and self-destruct contracts |

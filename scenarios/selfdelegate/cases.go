@@ -3,7 +3,7 @@ package selfdelegate
 import (
 	"bytes"
 	"context"
-	"errors"
+	"crypto/ecdsa"
 	"fmt"
 	"math/big"
 	"strings"
@@ -37,8 +37,6 @@ var caseTable = []caseSpec{
 	{name: "frame-rotate", requiresFrame: true, fn: func(s *Scenario) caseFn { return s.caseFrameRotate }},
 	{name: "pure-ecrecover-halt", requiresFrame: true, fn: func(s *Scenario) caseFn { return s.casePureEcrecoverHalt }},
 }
-
-var errNoClient = errors.New("no client available")
 
 func allCaseNames() []string {
 	names := make([]string, 0, len(caseTable))
@@ -95,8 +93,6 @@ func selectCases(s *Scenario, spec string) ([]caseFn, []string, bool, error) {
 
 type caseRun struct {
 	s      *Scenario
-	name   string
-	idx    uint64
 	logger *logrus.Entry
 	client *spamoor.Client
 	wallet *spamoor.Wallet
@@ -117,7 +113,7 @@ func (s *Scenario) newCaseRun(name string, idx uint64) *caseRun {
 		logger = logger.WithField("wallet", s.walletPool.GetWalletName(wallet.GetAddress()))
 	}
 
-	return &caseRun{s: s, name: name, idx: idx, logger: logger, client: client, wallet: wallet}
+	return &caseRun{s: s, logger: logger, client: client, wallet: wallet}
 }
 
 func (r *caseRun) expect(check string, ok bool, format string, args ...any) {
@@ -135,7 +131,7 @@ func (r *caseRun) expect(check string, ok bool, format string, args ...any) {
 
 func (r *caseRun) ready() error {
 	if r.client == nil || r.wallet == nil {
-		return errNoClient
+		return scenario.ErrNoClients
 	}
 
 	return nil
@@ -145,12 +141,30 @@ func (r *caseRun) send(ctx context.Context, to *common.Address, value *uint256.I
 	return r.s.send(ctx, r.client, r.wallet, to, value, data, auths)
 }
 
+func (r *caseRun) sweepDelegated(ctx context.Context, account common.Address) {
+	if _, err := r.send(ctx, &account, nil, sweepCalldata(), nil); err != nil {
+		r.logger.Debugf("sweep delegated account %s failed: %v", account, err)
+	}
+}
+
+func (s *Scenario) signAuth(key *ecdsa.PrivateKey, delegate common.Address, nonce uint64) (txtypes.SetCodeAuthorization, error) {
+	return txtypes.SignAuthorization(txtypes.SetCodeAuthorization{
+		ChainID: *uint256.MustFromBig(s.walletPool.GetChainId()),
+		Address: delegate,
+		Nonce:   nonce,
+	}, key)
+}
+
+func (s *Scenario) fundAmount() *uint256.Int {
+	return new(uint256.Int).Mul(uint256.NewInt(s.options.FundAmount), uint256.NewInt(1e9))
+}
+
 func (s *Scenario) send(ctx context.Context, client *spamoor.Client, wallet *spamoor.Wallet, to *common.Address, value *uint256.Int, data []byte, auths []txtypes.SetCodeAuthorization) (*txtypes.Receipt, error) {
 	if value == nil {
 		value = new(uint256.Int)
 	}
 
-	gas, err := client.EstimateGas(ctx, ethereum.CallMsg{
+	est, err := client.EstimateGas(ctx, ethereum.CallMsg{
 		From:              wallet.GetAddress(),
 		To:                to,
 		Value:             value.ToBig(),
@@ -161,6 +175,19 @@ func (s *Scenario) send(ctx context.Context, client *spamoor.Client, wallet *spa
 		return nil, fmt.Errorf("estimating gas: %w", err)
 	}
 
+	gas := est*3/2 + 20_000
+	if len(auths) > 0 {
+		// Apply a floor for EIP-7702 transactions so delegated execution and EIP-8037
+		// state gas are covered even on RPC clients that ignore authorizationList during
+		// eth_estimateGas.
+		minGas := uint64(setCodeEmptyMinGas)
+		if len(data) > 0 {
+			minGas = setCodeCallMinGas
+		}
+
+		gas = max(gas, minGas)
+	}
+
 	feeCap, tipCap, err := s.fees(client)
 	if err != nil {
 		return nil, fmt.Errorf("getting fees: %w", err)
@@ -169,7 +196,7 @@ func (s *Scenario) send(ctx context.Context, client *spamoor.Client, wallet *spa
 	metadata := &txbuilder.TxMetadata{
 		GasFeeCap: feeCap,
 		GasTipCap: tipCap,
-		Gas:       gas*3/2 + 20_000,
+		Gas:       gas,
 		To:        to,
 		Value:     value,
 		Data:      data,
@@ -292,25 +319,61 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 	}
 
 	// 1. Calling SETSELFDELEGATE on a regular deployed contract must halt exceptionally.
-	out, err := s.call(ctx, run.client, s.delegateA, setSelfDelegateCalldata(s.delegateB))
+	out, err := s.call(ctx, run.client, s.delegateA, setSelfDelegateReturnCalldata(s.delegateB))
 	run.expect("SETSELFDELEGATE halts on non-delegated contract", err != nil, "got %x err %v", out, err)
 
-	// 2. Calling SETSELFDELEGATE inside STATICCALL on a delegated account must halt.
+	// 2. Positive control for storage-free op_set_return (0x09), then static-context halt check.
+	out, err = s.call(ctx, run.client, s.probeEOA, setSelfDelegateReturnCalldata(s.delegateB))
+	run.expect("SETSELFDELEGATE storage-free helper pushes 1 on delegated account", err == nil && word(out) == 1, "got %x err %v", out, err)
+
 	out, err = s.call(ctx, run.client, s.probeEOA, staticSelfDelegateCalldata(s.delegateB))
 	run.expect("SETSELFDELEGATE halts in static context", err == nil && word(out) == 0, "got %x err %v", out, err)
 
-	// 3. Calling SETSELFDELEGATE(address(0)) on a delegated account returns 0 without halting.
-	out, err = s.call(ctx, run.client, s.probeEOA, setSelfDelegateCalldata(common.Address{}))
+	// 3. Zero address and 160-bit address masking (dirty high 96 bits).
+	out, err = s.call(ctx, run.client, s.probeEOA, setSelfDelegateReturnCalldata(common.Address{}))
 	run.expect("SETSELFDELEGATE(0) pushes 0", err == nil && word(out) == 0, "got %x err %v", out, err)
 
-	// 4. Deferred write: during the same call, EXTCODECOPY and re-entrant call still see old code.
-	expectedOld := DelegationIndicator(ECDSAEnabledPrefix, s.delegateA)
+	var dirtyDelegate common.Hash
+	for i := range 12 {
+		dirtyDelegate[i] = 0xff
+	}
+
+	copy(dirtyDelegate[12:], s.delegateB.Bytes())
+
+	out, err = s.call(ctx, run.client, s.probeEOA, setSelfDelegateReturnWordCalldata(dirtyDelegate))
+	run.expect("SETSELFDELEGATE masks dirty high 96 bits for non-zero target", err == nil && word(out) == 1, "got %x err %v", out, err)
+
+	var dirtyZero common.Hash
+	for i := range 12 {
+		dirtyZero[i] = 0xff
+	}
+
+	out, err = s.call(ctx, run.client, s.probeEOA, setSelfDelegateReturnWordCalldata(dirtyZero))
+	run.expect("SETSELFDELEGATE masks dirty high 96 bits to address(0) and pushes 0", err == nil && word(out) == 0, "got %x err %v", out, err)
+
+	// 4. Account under construction must halt exceptionally.
+	initCode, err := constructionSetSelfDelegateInitCode(s.opcode, s.delegateB)
+	if err != nil {
+		return err
+	}
+
+	out, err = run.client.GetEthClient().CallContract(ctx, ethereum.CallMsg{Data: initCode}, nil)
+	run.expect("SETSELFDELEGATE halts in account under construction", err != nil, "got %x err %v", out, err)
+
+	// 5. Static gas cost check (SETSELFDELEGATE_GAS = 9500 regular gas).
+	expectedGas := SetSelfDelegateGas + gasProbeOverhead
+	out, err = s.call(ctx, run.client, s.probeEOA, gasProbeCalldata(s.delegateB))
+	run.expect("SETSELFDELEGATE charges 9500 regular gas", err == nil && word(out) == expectedGas,
+		"got %d (raw %x) err %v, want %d", word(out), out, err, expectedGas)
+
+	// 6. Deferred write: during the same call, EXTCODECOPY and re-entrant call still see old code.
+	expectedOld := delegationIndicator(ecdsaEnabledPrefix, s.delegateA)
 	out, err = s.call(ctx, run.client, s.probeEOA, setDeferredCheckCalldata(s.delegateB))
 	run.expect("SETSELFDELEGATE deferred write keeps old code visible mid-call",
 		err == nil && len(out) == 96 && word(out[:32]) == 1 && bytes.Equal(out[32:55], expectedOld) && word(out[64:96]) == uint64(delegateTagA),
 		"got %x err %v", out, err)
 
-	// 5. EIP-8151 ecRecover gas checks: fixed 3000 gas runs OOG on valid sig, succeeds on invalid sig.
+	// 7. EIP-8151 ecRecover gas checks: fixed 3000 gas runs OOG on valid sig, succeeds on invalid sig.
 	probeKey, err := crypto.GenerateKey()
 	if err != nil {
 		return err
@@ -345,13 +408,13 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 //  1. Empty EOA passes ecRecover.
 //  2. Bootstrap via EIP-7702 to delegateA (0xef0100 || delegateA); ecRecover still passes.
 //  3. SETSELFDELEGATE(address(0)) leaves 0xef0100 || delegateA unchanged.
-//  4. Reverting sub-frame SETSELFDELEGATE(delegateB) leaves 0xef0100 || delegateA unchanged.
-//  5. SETSELFDELEGATE(delegateA) transitions to 0xef0101 || delegateA while verifying
-//     deferred EXTCODECOPY and re-entrant call behavior on-chain.
+//  4. Reverting sub-frame runs SETSELFDELEGATE(delegateB) (reverts with 1) and leaves 0xef0100 || delegateA unchanged.
+//  5. SETSELFDELEGATE(delegateB) transitions to 0xef0101 || delegateB while verifying
+//     deferred EXTCODECOPY and re-entrant call (still running delegateA) on-chain.
 //  6. After 0xef0101: ecRecover returns empty, ECDSA tx is refused, and an EIP-7702
 //     authorization signed by the disabled key is skipped.
-//  7. Code-controlled rotation via SETSELFDELEGATE(delegateB) updates code to
-//     0xef0101 || delegateB while ECDSA stays permanently disabled.
+//  7. Code-controlled rotation via SETSELFDELEGATE(delegateA) updates code to
+//     0xef0101 || delegateA while ECDSA stays permanently disabled.
 func (s *Scenario) caseLifecycle(ctx context.Context, run *caseRun) error {
 	if err := run.ready(); err != nil {
 		return err
@@ -374,22 +437,17 @@ func (s *Scenario) caseLifecycle(ctx context.Context, run *caseRun) error {
 	out, err := s.call(ctx, run.client, ecrecoverAddress, recoverInput)
 	run.expect("ecRecover returns empty-code EOA", err == nil && bytes.Equal(out, paddedAccount), "got %x err %v", out, err)
 
-	auth, err := txtypes.SignAuthorization(txtypes.SetCodeAuthorization{
-		ChainID: *uint256.MustFromBig(s.walletPool.GetChainId()),
-		Address: s.delegateA,
-		Nonce:   0,
-	}, key)
+	auth, err := s.signAuth(key, s.delegateA, 0)
 	if err != nil {
 		return err
 	}
 
-	fund := new(uint256.Int).Mul(uint256.NewInt(s.options.FundAmount), uint256.NewInt(1e9))
-
-	if _, err := run.send(ctx, &account, fund, nil, []txtypes.SetCodeAuthorization{auth}); err != nil {
+	if _, err := run.send(ctx, &account, s.fundAmount(), nil, []txtypes.SetCodeAuthorization{auth}); err != nil {
 		return err
 	}
+	defer run.sweepDelegated(ctx, account)
 
-	enabledA := DelegationIndicator(ECDSAEnabledPrefix, s.delegateA)
+	enabledA := delegationIndicator(ecdsaEnabledPrefix, s.delegateA)
 
 	code, err := run.client.GetCodeAt(ctx, account)
 	run.expect("EIP-7702 bootstrap writes 0xef0100 || delegateA", err == nil && bytes.Equal(code, enabledA), "code %x err %v", code, err)
@@ -405,41 +463,48 @@ func (s *Scenario) caseLifecycle(ctx context.Context, run *caseRun) error {
 		return err
 	}
 
-	slot1, err := run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotResult1)))
+	slot1, err := run.client.GetStorageAt(ctx, account, slotKey(slotResult1))
 	run.expect("SETSELFDELEGATE(0) stores 0", err == nil && slot1 == (common.Hash{}), "slot1 %s err %v", slot1, err)
 
 	code, err = run.client.GetCodeAt(ctx, account)
 	run.expect("SETSELFDELEGATE(0) keeps 0xef0100 || delegateA", err == nil && bytes.Equal(code, enabledA), "code %x err %v", code, err)
 
-	// Reverting sub-frame must discard its pending delegation.
+	// Reverting sub-frame must execute SETSELFDELEGATE (revert data == 1) and discard its pending write.
 	if _, err := run.send(ctx, &account, nil, subframeRevertCalldata(s.delegateB), nil); err != nil {
 		return err
 	}
 
+	slot1, err1 := run.client.GetStorageAt(ctx, account, slotKey(slotResult1))
+	slot2, err2 := run.client.GetStorageAt(ctx, account, slotKey(slotResult2))
+	run.expect("reverted sub-frame ran SETSELFDELEGATE and reverted cleanly",
+		err1 == nil && err2 == nil && slot1 == (common.Hash{}) && slot2 == slotKey(1),
+		"slot1 %s (err %v) slot2 %s (err %v)", slot1, err1, slot2, err2)
+
 	code, err = run.client.GetCodeAt(ctx, account)
 	run.expect("reverted sub-frame discards pending SETSELFDELEGATE", err == nil && bytes.Equal(code, enabledA), "code %x err %v", code, err)
 
-	// Disable ECDSA via SETSELFDELEGATE(delegateA) and check on-chain deferred visibility.
-	if _, err := run.send(ctx, &account, nil, setDeferredCheckCalldata(s.delegateA), nil); err != nil {
+	// Disable ECDSA while rotating delegateA -> delegateB so the mid-tx re-entrant ping
+	// (which must still execute delegateA) is non-vacuous.
+	if _, err := run.send(ctx, &account, nil, setDeferredCheckCalldata(s.delegateB), nil); err != nil {
 		return err
 	}
 
-	slot1, err = run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotResult1)))
-	run.expect("SETSELFDELEGATE transition returns 1", err == nil && slot1 == common.BigToHash(big.NewInt(1)), "slot1 %s err %v", slot1, err)
+	slot1, err = run.client.GetStorageAt(ctx, account, slotKey(slotResult1))
+	run.expect("SETSELFDELEGATE transition returns 1", err == nil && slot1 == slotKey(1), "slot1 %s err %v", slot1, err)
 
-	slot2, err := run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotResult2)))
+	slot2, err = run.client.GetStorageAt(ctx, account, slotKey(slotResult2))
 	run.expect("EXTCODECOPY during tx still observed 0xef0100 || delegateA", err == nil && bytes.Equal(slot2[:23], enabledA), "slot2 %x err %v", slot2, err)
 
-	slot3, err := run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotReentrantTag)))
-	run.expect("re-entrant call during tx still executed delegateA", err == nil && slot3 == common.BigToHash(big.NewInt(int64(delegateTagA))), "slot3 %s err %v", slot3, err)
+	slot3, err := run.client.GetStorageAt(ctx, account, slotKey(slotReentrantTag))
+	run.expect("re-entrant call during tx still executed delegateA", err == nil && slot3 == slotKey(uint64(delegateTagA)), "slot3 %s err %v", slot3, err)
 
-	disabledA := DelegationIndicator(ECDSADisabledPrefix, s.delegateA)
+	disabledB := delegationIndicator(ecdsaDisabledPrefix, s.delegateB)
 
 	code, err = run.client.GetCodeAt(ctx, account)
-	run.expect("deferred write commits 0xef0101 || delegateA", err == nil && bytes.Equal(code, disabledA), "code %x err %v", code, err)
+	run.expect("deferred write commits 0xef0101 || delegateB", err == nil && bytes.Equal(code, disabledB), "code %x err %v", code, err)
 
 	out, err = s.call(ctx, run.client, account, pingCalldata())
-	run.expect("0xef0101 delegation executes delegateA", err == nil && word(out) == uint64(delegateTagA), "got %x err %v", out, err)
+	run.expect("0xef0101 delegation executes delegateB", err == nil && word(out) == uint64(delegateTagB), "got %x err %v", out, err)
 
 	out, err = s.call(ctx, run.client, ecrecoverAddress, recoverInput)
 	run.expect("EIP-8151 ecRecover returns empty for 0xef0101 account", err == nil && len(out) == 0, "got %x err %v", out, err)
@@ -449,15 +514,20 @@ func (s *Scenario) caseLifecycle(ctx context.Context, run *caseRun) error {
 		return err
 	}
 
-	_, err = s.sendECDSARaw(ctx, run.client, key, nonce, run.wallet.GetAddress(), common.Big1, nil, ecdsaSelfTxGas)
+	_, rawECDSA, err := s.prepareECDSATx(run.client, key, nonce, run.wallet.GetAddress(), common.Big1, nil, ecdsaRefusedTxGas)
+	if err != nil {
+		return err
+	}
+
+	err = run.client.SendRawTransaction(ctx, rawECDSA)
 	run.expect("ECDSA tx from 0xef0101 account is refused", err != nil, "node accepted ECDSA tx from disabled account")
 
+	if err != nil {
+		run.logger.Debugf("ECDSA tx from disabled account refused: %v", err)
+	}
+
 	// EIP-7702 re-authorization signed by disabled ECDSA key must be skipped.
-	reAuth, err := txtypes.SignAuthorization(txtypes.SetCodeAuthorization{
-		ChainID: *uint256.MustFromBig(s.walletPool.GetChainId()),
-		Address: s.delegateB,
-		Nonce:   nonce,
-	}, key)
+	reAuth, err := s.signAuth(key, s.delegateA, nonce)
 	if err != nil {
 		return err
 	}
@@ -467,20 +537,20 @@ func (s *Scenario) caseLifecycle(ctx context.Context, run *caseRun) error {
 	}
 
 	code, err = run.client.GetCodeAt(ctx, account)
-	run.expect("disabled ECDSA key cannot authorize EIP-7702 redelegation", err == nil && bytes.Equal(code, disabledA), "code %x err %v", code, err)
+	run.expect("disabled ECDSA key cannot authorize EIP-7702 redelegation", err == nil && bytes.Equal(code, disabledB), "code %x err %v", code, err)
 
-	// Rotate delegate from code after ECDSA is disabled (delegateA -> delegateB).
-	if _, err := run.send(ctx, &account, nil, setSelfDelegateCalldata(s.delegateB), nil); err != nil {
+	// Rotate delegate from code after ECDSA is disabled (delegateB -> delegateA).
+	if _, err := run.send(ctx, &account, nil, setSelfDelegateCalldata(s.delegateA), nil); err != nil {
 		return err
 	}
 
-	disabledB := DelegationIndicator(ECDSADisabledPrefix, s.delegateB)
+	disabledA := delegationIndicator(ecdsaDisabledPrefix, s.delegateA)
 
 	code, err = run.client.GetCodeAt(ctx, account)
-	run.expect("code-controlled rotation writes 0xef0101 || delegateB", err == nil && bytes.Equal(code, disabledB), "code %x err %v", code, err)
+	run.expect("code-controlled rotation writes 0xef0101 || delegateA", err == nil && bytes.Equal(code, disabledA), "code %x err %v", code, err)
 
 	out, err = s.call(ctx, run.client, account, pingCalldata())
-	run.expect("rotated 0xef0101 delegation executes delegateB", err == nil && word(out) == uint64(delegateTagB), "got %x err %v", out, err)
+	run.expect("rotated 0xef0101 delegation executes delegateA", err == nil && word(out) == uint64(delegateTagA), "got %x err %v", out, err)
 
 	out, err = s.call(ctx, run.client, ecrecoverAddress, recoverInput)
 	run.expect("EIP-8151 ecRecover still returns empty after rotation", err == nil && len(out) == 0, "got %x err %v", out, err)
@@ -502,11 +572,7 @@ func (s *Scenario) caseDeferredAndLastWins(ctx context.Context, run *caseRun) er
 
 	account := crypto.PubkeyToAddress(key.PublicKey)
 
-	auth, err := txtypes.SignAuthorization(txtypes.SetCodeAuthorization{
-		ChainID: *uint256.MustFromBig(s.walletPool.GetChainId()),
-		Address: s.delegateA,
-		Nonce:   0,
-	}, key)
+	auth, err := s.signAuth(key, s.delegateA, 0)
 	if err != nil {
 		return err
 	}
@@ -517,13 +583,13 @@ func (s *Scenario) caseDeferredAndLastWins(ctx context.Context, run *caseRun) er
 		return err
 	}
 
-	slot1, err1 := run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotResult1)))
-	slot2, err2 := run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotResult2)))
+	slot1, err1 := run.client.GetStorageAt(ctx, account, slotKey(slotResult1))
+	slot2, err2 := run.client.GetStorageAt(ctx, account, slotKey(slotResult2))
 	run.expect("both SETSELFDELEGATE calls in same tx push 1",
-		err1 == nil && err2 == nil && slot1 == common.BigToHash(big.NewInt(1)) && slot2 == common.BigToHash(big.NewInt(1)),
+		err1 == nil && err2 == nil && slot1 == slotKey(1) && slot2 == slotKey(1),
 		"slot1 %s (err %v) slot2 %s (err %v)", slot1, err1, slot2, err2)
 
-	disabledA := DelegationIndicator(ECDSADisabledPrefix, s.delegateA)
+	disabledA := delegationIndicator(ecdsaDisabledPrefix, s.delegateA)
 
 	code, err := run.client.GetCodeAt(ctx, account)
 	run.expect("same-tx 7702 bootstrap + last-write-wins commits 0xef0101 || delegateA",
@@ -535,13 +601,13 @@ func (s *Scenario) caseDeferredAndLastWins(ctx context.Context, run *caseRun) er
 		return err
 	}
 
-	slot1, err1 = run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotResult1)))
-	slot2, err2 = run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotResult2)))
+	slot1, err1 = run.client.GetStorageAt(ctx, account, slotKey(slotResult1))
+	slot2, err2 = run.client.GetStorageAt(ctx, account, slotKey(slotResult2))
 	run.expect("SETSELFDELEGATE(B) pushes 1 then SETSELFDELEGATE(0) pushes 0",
-		err1 == nil && err2 == nil && slot1 == common.BigToHash(big.NewInt(1)) && slot2 == (common.Hash{}),
+		err1 == nil && err2 == nil && slot1 == slotKey(1) && slot2 == (common.Hash{}),
 		"slot1 %s (err %v) slot2 %s (err %v)", slot1, err1, slot2, err2)
 
-	disabledB := DelegationIndicator(ECDSADisabledPrefix, s.delegateB)
+	disabledB := delegationIndicator(ecdsaDisabledPrefix, s.delegateB)
 
 	code, err = run.client.GetCodeAt(ctx, account)
 	run.expect("SETSELFDELEGATE(0) preserves earlier pending delegateB",
@@ -573,20 +639,15 @@ func (s *Scenario) caseSelfRetireECDSA(ctx context.Context, run *caseRun) error 
 		return err
 	}
 
-	auth, err := txtypes.SignAuthorization(txtypes.SetCodeAuthorization{
-		ChainID: *uint256.MustFromBig(s.walletPool.GetChainId()),
-		Address: s.delegateA,
-		Nonce:   0,
-	}, key)
+	auth, err := s.signAuth(key, s.delegateA, 0)
 	if err != nil {
 		return err
 	}
 
-	fund := new(uint256.Int).Mul(uint256.NewInt(s.options.FundAmount), uint256.NewInt(1e9))
-
-	if _, err := run.send(ctx, &account, fund, nil, []txtypes.SetCodeAuthorization{auth}); err != nil {
+	if _, err := run.send(ctx, &account, s.fundAmount(), nil, []txtypes.SetCodeAuthorization{auth}); err != nil {
 		return err
 	}
+	defer run.sweepDelegated(ctx, account)
 
 	nonce, err := run.client.GetNonceAt(ctx, account, nil)
 	if err != nil {
@@ -594,11 +655,11 @@ func (s *Scenario) caseSelfRetireECDSA(ctx context.Context, run *caseRun) error 
 	}
 
 	// Final ECDSA-authenticated tx signed by the EOA itself calls SETSELFDELEGATE(delegateB).
-	if _, err := s.sendECDSAAndAwait(ctx, run.client, key, nonce, account, nil, setSelfDelegateCalldata(s.delegateB), ecdsaSelfTxGas); err != nil {
+	if _, err := s.sendECDSAAndAwait(ctx, run.client, key, nonce, account, nil, setSelfDelegateCalldata(s.delegateB)); err != nil {
 		return fmt.Errorf("final self-retiring ECDSA tx: %w", err)
 	}
 
-	disabledB := DelegationIndicator(ECDSADisabledPrefix, s.delegateB)
+	disabledB := delegationIndicator(ecdsaDisabledPrefix, s.delegateB)
 
 	code, err := run.client.GetCodeAt(ctx, account)
 	run.expect("self-signed ECDSA tx retires key to 0xef0101 || delegateB", err == nil && bytes.Equal(code, disabledB), "code %x err %v", code, err)
@@ -606,8 +667,17 @@ func (s *Scenario) caseSelfRetireECDSA(ctx context.Context, run *caseRun) error 
 	out, err := s.call(ctx, run.client, ecrecoverAddress, recoverInput)
 	run.expect("ecRecover rejects self-retired 0xef0101 account", err == nil && len(out) == 0, "got %x err %v", out, err)
 
-	_, err = s.sendECDSARaw(ctx, run.client, key, nonce+1, run.wallet.GetAddress(), common.Big1, nil, ecdsaSelfTxGas)
+	_, rawECDSA, err := s.prepareECDSATx(run.client, key, nonce+1, run.wallet.GetAddress(), common.Big1, nil, ecdsaRefusedTxGas)
+	if err != nil {
+		return err
+	}
+
+	err = run.client.SendRawTransaction(ctx, rawECDSA)
 	run.expect("subsequent ECDSA tx after self-retirement is refused", err != nil, "node accepted post-retirement ECDSA tx")
+
+	if err != nil {
+		run.logger.Debugf("post-retirement ECDSA tx refused: %v", err)
+	}
 
 	return nil
 }
@@ -642,11 +712,7 @@ func (s *Scenario) caseEcrecoverRestriction(ctx context.Context, run *caseRun) e
 		"res %+v err %v", res, err)
 
 	// Delegate via EIP-7702 to delegateA (0xef0100).
-	auth, err := txtypes.SignAuthorization(txtypes.SetCodeAuthorization{
-		ChainID: *uint256.MustFromBig(s.walletPool.GetChainId()),
-		Address: s.delegateA,
-		Nonce:   0,
-	}, key)
+	auth, err := s.signAuth(key, s.delegateA, 0)
 	if err != nil {
 		return err
 	}
@@ -701,23 +767,18 @@ func (s *Scenario) caseFrameRotate(ctx context.Context, run *caseRun) error {
 		return err
 	}
 
-	auth, err := txtypes.SignAuthorization(txtypes.SetCodeAuthorization{
-		ChainID: *uint256.MustFromBig(s.walletPool.GetChainId()),
-		Address: s.delegateA,
-		Nonce:   0,
-	}, ecdsaKey)
+	auth, err := s.signAuth(ecdsaKey, s.delegateA, 0)
 	if err != nil {
 		return err
 	}
 
-	fund := new(uint256.Int).Mul(uint256.NewInt(s.options.FundAmount), uint256.NewInt(1e9))
-
 	// Bootstrap EIP-7702 to delegateA, fund the account, and store the P-256 signer in slot 0.
-	if _, err := run.send(ctx, &account, fund, setP256KeyCalldata(p256Signer), []txtypes.SetCodeAuthorization{auth}); err != nil {
+	if _, err := run.send(ctx, &account, s.fundAmount(), setP256KeyCalldata(p256Signer), []txtypes.SetCodeAuthorization{auth}); err != nil {
 		return err
 	}
+	defer run.sweepDelegated(ctx, account)
 
-	storedKey, err := run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotP256Key)))
+	storedKey, err := run.client.GetStorageAt(ctx, account, slotKey(slotP256Key))
 	run.expect("P-256 signer stored in slot 0", err == nil && storedKey == p256Signer, "slot0 %s err %v", storedKey, err)
 
 	// Disable ECDSA while staying on delegateA (0xef0101 || delegateA).
@@ -755,8 +816,11 @@ func (s *Scenario) caseFrameRotate(ctx context.Context, run *caseRun) error {
 
 	run.expect("P-256 frame tx lands after ECDSA retirement", receipt.Status == txtypes.ReceiptStatusSuccessful, "receipt %s", receiptStatus(receipt))
 
-	if extra := receipt.FrameExtra(); extra != nil {
-		allOK := len(extra.Frames) == 4
+	extra := receipt.FrameExtra()
+	run.expect("frame tx receipt includes per-frame statuses", extra != nil && len(extra.Frames) == 4, "extra %+v", extra)
+
+	if extra != nil && len(extra.Frames) == 4 {
+		allOK := true
 		for _, fr := range extra.Frames {
 			if fr.Status != txtypes.FrameStatusSuccess {
 				allOK = false
@@ -764,10 +828,11 @@ func (s *Scenario) caseFrameRotate(ctx context.Context, run *caseRun) error {
 		}
 
 		run.expect("frame 3 runs newly committed delegateB immediately after frame 2 SETSELFDELEGATE",
-			allOK, "frame statuses: %+v", extra.Frames)
+			allOK && extra.Frames[3].Status == txtypes.FrameStatusSuccess,
+			"frame statuses: %+v", extra.Frames)
 	}
 
-	disabledB := DelegationIndicator(ECDSADisabledPrefix, s.delegateB)
+	disabledB := delegationIndicator(ecdsaDisabledPrefix, s.delegateB)
 
 	code, err := run.client.GetCodeAt(ctx, account)
 	run.expect("frame tx rotated account to 0xef0101 || delegateB", err == nil && bytes.Equal(code, disabledB), "code %x err %v", code, err)
@@ -789,11 +854,11 @@ func (s *Scenario) casePureEcrecoverHalt(ctx context.Context, run *caseRun) erro
 	}
 
 	account := crypto.PubkeyToAddress(key.PublicKey)
-	fund := new(uint256.Int).Mul(uint256.NewInt(s.options.FundAmount), uint256.NewInt(1e9))
 
-	if _, err := run.send(ctx, &account, fund, nil, nil); err != nil {
+	if _, err := run.send(ctx, &account, s.fundAmount(), nil, nil); err != nil {
 		return err
 	}
+	defer s.sweepEOABalance(ctx, run.client, key, run.wallet.GetAddress())
 
 	nonce, err := run.client.GetNonceAt(ctx, account, nil)
 	if err != nil {

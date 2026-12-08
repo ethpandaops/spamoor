@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"time"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
@@ -23,13 +24,13 @@ const (
 	frameRequireTagGas   = 50_000
 	pureVerifierProofGas = 60_000
 	frameTransferGas     = 30_000
-	ecdsaSelfTxGas       = 100_000
+	ecdsaRefusedTxGas    = 100_000
+	ecdsaSelfTxMinGas    = 150_000
+	eoaSweepGas          = 21_000
+	setCodeEmptyMinGas   = 200_000
+	setCodeCallMinGas    = 500_000
 	txReceiptAwait       = 3 * time.Minute
 )
-
-func newBigInt(v uint64) *big.Int {
-	return new(big.Int).SetUint64(v)
-}
 
 // ecrecoverInput builds a valid 128-byte input (hash || v || r || s) for the
 // ecRecover precompile signed by key.
@@ -117,27 +118,40 @@ func buildSignedECDSATx(chainID *big.Int, key *ecdsa.PrivateKey, nonce uint64, t
 	return signed, raw, nil
 }
 
-func (s *Scenario) sendECDSARaw(ctx context.Context, client *spamoor.Client, key *ecdsa.PrivateKey, nonce uint64, to common.Address, value *big.Int, data []byte, gas uint64) (*txtypes.Transaction, error) {
+// prepareECDSATx fetches fees and signs an ECDSA tx without submitting it, so callers
+// testing RPC refusal can separate local preparation errors from node rejection.
+func (s *Scenario) prepareECDSATx(client *spamoor.Client, key *ecdsa.PrivateKey, nonce uint64, to common.Address, value *big.Int, data []byte, gas uint64) (*txtypes.Transaction, []byte, error) {
 	feeCap, tipCap, err := s.fees(client)
 	if err != nil {
-		return nil, fmt.Errorf("getting fees: %w", err)
+		return nil, nil, fmt.Errorf("getting fees: %w", err)
 	}
 
-	signed, raw, err := buildSignedECDSATx(s.walletPool.GetChainId(), key, nonce, to, value, data, gas, feeCap, tipCap)
+	return buildSignedECDSATx(s.walletPool.GetChainId(), key, nonce, to, value, data, gas, feeCap, tipCap)
+}
+
+// sendECDSAAndAwait estimates gas, signs, submits, and awaits a self-signed ECDSA
+// transaction from key.
+func (s *Scenario) sendECDSAAndAwait(ctx context.Context, client *spamoor.Client, key *ecdsa.PrivateKey, nonce uint64, to common.Address, value *big.Int, data []byte) (*txtypes.Receipt, error) {
+	from := crypto.PubkeyToAddress(key.PublicKey)
+
+	est, err := client.EstimateGas(ctx, ethereum.CallMsg{
+		From:  from,
+		To:    &to,
+		Value: value,
+		Data:  data,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("estimating ECDSA tx gas: %w", err)
+	}
+
+	gas := max(est*3/2+20_000, ecdsaSelfTxMinGas)
+
+	tx, raw, err := s.prepareECDSATx(client, key, nonce, to, value, data, gas)
 	if err != nil {
 		return nil, err
 	}
 
 	if err := client.SendRawTransaction(ctx, raw); err != nil {
-		return signed, err
-	}
-
-	return signed, nil
-}
-
-func (s *Scenario) sendECDSAAndAwait(ctx context.Context, client *spamoor.Client, key *ecdsa.PrivateKey, nonce uint64, to common.Address, value *big.Int, data []byte, gas uint64) (*txtypes.Receipt, error) {
-	tx, err := s.sendECDSARaw(ctx, client, key, nonce, to, value, data, gas)
-	if err != nil {
 		return nil, err
 	}
 
@@ -151,6 +165,46 @@ func (s *Scenario) sendECDSAAndAwait(ctx context.Context, client *spamoor.Client
 	}
 
 	return receipt, s.awaitBlock(ctx, client, receipt.BlockNumber.Uint64())
+}
+
+// sweepEOABalance performs a best-effort ETH sweep from an undelegated throwaway EOA back
+// to recipient so long-running scenarios do not leak wallet funds.
+func (s *Scenario) sweepEOABalance(ctx context.Context, client *spamoor.Client, key *ecdsa.PrivateKey, recipient common.Address) {
+	account := crypto.PubkeyToAddress(key.PublicKey)
+
+	balance, err := client.GetBalanceAt(ctx, account)
+	if err != nil || balance.Sign() <= 0 {
+		return
+	}
+
+	feeCap, tipCap, err := s.fees(client)
+	if err != nil {
+		return
+	}
+
+	cost := new(big.Int).Mul(new(big.Int).SetUint64(eoaSweepGas), feeCap.ToBig())
+	if balance.Cmp(cost) <= 0 {
+		return
+	}
+
+	nonce, err := client.GetNonceAt(ctx, account, nil)
+	if err != nil {
+		return
+	}
+
+	value := new(big.Int).Sub(balance, cost)
+
+	tx, raw, err := buildSignedECDSATx(s.walletPool.GetChainId(), key, nonce, recipient, value, nil, eoaSweepGas, feeCap, tipCap)
+	if err != nil {
+		return
+	}
+
+	if err := client.SendRawTransaction(ctx, raw); err != nil {
+		s.logger.Debugf("sweep EOA %s failed: %v", account, err)
+		return
+	}
+
+	_, _ = s.awaitReceipt(ctx, client, tx.Hash())
 }
 
 // buildRotateFrameTx builds a signed EIP-8141 frame transaction authenticated by a

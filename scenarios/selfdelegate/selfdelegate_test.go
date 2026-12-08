@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"math/big"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -37,7 +38,7 @@ func TestScenarioFlagsAndInit(t *testing.T) {
 			t.Fatalf("Flags: %v", err)
 		}
 
-		if err := fs.Parse([]string{"--opcode", "0xa8", "--cases", "lifecycle,ecrecover-restriction", "--count", "4"}); err != nil {
+		if err := fs.Parse([]string{"--opcode", "0xa8", "--cases", "lifecycle,ecrecover-restriction", "--count", "4", "--timeout", "15m"}); err != nil {
 			t.Fatalf("Parse flags: %v", err)
 		}
 
@@ -47,6 +48,10 @@ func TestScenarioFlagsAndInit(t *testing.T) {
 
 		if s.opcode != 0xa8 {
 			t.Fatalf("opcode = 0x%02x, want 0xa8", s.opcode)
+		}
+
+		if s.timeout != 15*time.Minute {
+			t.Fatalf("timeout = %v, want 15m", s.timeout)
 		}
 
 		if s.requiresFrame {
@@ -83,18 +88,18 @@ func TestScenarioFlagsAndInit(t *testing.T) {
 		t.Parallel()
 
 		s := newTestScenario()
-		cfg := "total_count: 5\nthroughput: 1\nopcode: '0xaa'\ncases: frame-rotate,pure-ecrecover-halt\n"
+		cfg := "total_count: 5\nthroughput: 1\nopcode: '0xaa'\ncases: frame-rotate,pure-ecrecover-halt\ntimeout: 30s\n"
 
 		if err := s.Init(&scenario.Options{Config: cfg}); err != nil {
 			t.Fatalf("Init with YAML config: %v", err)
 		}
 
-		if s.opcode != 0xaa || !s.requiresFrame || len(s.cases) != 2 {
-			t.Fatalf("unexpected state after YAML init: opcode=0x%02x requiresFrame=%v cases=%v", s.opcode, s.requiresFrame, s.caseNames)
+		if s.opcode != 0xaa || !s.requiresFrame || len(s.cases) != 2 || s.timeout != 30*time.Second {
+			t.Fatalf("unexpected state after YAML init: opcode=0x%02x requiresFrame=%v cases=%v timeout=%v", s.opcode, s.requiresFrame, s.caseNames, s.timeout)
 		}
 	})
 
-	t.Run("rejects invalid opcode, unknown case, and zero limits", func(t *testing.T) {
+	t.Run("rejects invalid opcode, unknown case, invalid timeout, and zero limits", func(t *testing.T) {
 		t.Parallel()
 
 		s := newTestScenario()
@@ -112,6 +117,13 @@ func TestScenarioFlagsAndInit(t *testing.T) {
 		}
 
 		s = newTestScenario()
+		s.options.Timeout = "not-a-duration"
+
+		if err := s.Init(&scenario.Options{}); err == nil {
+			t.Fatal("expected error for invalid timeout")
+		}
+
+		s = newTestScenario()
 		s.options.TotalCount = 0
 		s.options.Throughput = 0
 
@@ -119,6 +131,59 @@ func TestScenarioFlagsAndInit(t *testing.T) {
 			t.Fatal("expected error when both count and throughput are zero")
 		}
 	})
+}
+
+func TestSelectCasesAndWord(t *testing.T) {
+	t.Parallel()
+
+	s := &Scenario{}
+
+	cases := []struct {
+		spec      string
+		wantCount int
+		wantFrame bool
+		wantErr   bool
+	}{
+		{"", len(caseTable), true, false},
+		{"all", len(caseTable), true, false},
+		{"lifecycle", 1, false, false},
+		{" lifecycle , lifecycle , self-retire-ecdsa ", 2, false, false},
+		{"frame-rotate", 1, true, false},
+		{", ,", len(caseTable), true, false},
+		{"lifecycle,unknown", 0, false, true},
+	}
+
+	for _, tc := range cases {
+		fns, names, reqFrame, err := selectCases(s, tc.spec)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("selectCases(%q) succeeded, want error", tc.spec)
+			}
+
+			continue
+		}
+
+		if err != nil {
+			t.Errorf("selectCases(%q) unexpected error: %v", tc.spec, err)
+			continue
+		}
+
+		if len(fns) != tc.wantCount || len(names) != tc.wantCount || reqFrame != tc.wantFrame {
+			t.Errorf("selectCases(%q) = (len=%d, frame=%v), want (len=%d, frame=%v)", tc.spec, len(fns), reqFrame, tc.wantCount, tc.wantFrame)
+		}
+	}
+
+	if got := word(nil); got != ^uint64(0) {
+		t.Fatalf("word(nil) = %d, want max uint64", got)
+	}
+
+	if got := word(make([]byte, 31)); got != ^uint64(0) {
+		t.Fatalf("word(31 bytes) = %d, want max uint64", got)
+	}
+
+	if got := word(slotKey(9507).Bytes()); got != 9507 {
+		t.Fatalf("word(9507) = %d, want 9507", got)
+	}
 }
 
 func TestEcrecoverInputRecoversSigner(t *testing.T) {
@@ -185,7 +250,7 @@ func TestBuildSignedECDSATx(t *testing.T) {
 		to,
 		nil,
 		setSelfDelegateCalldata(delegateB),
-		ecdsaSelfTxGas,
+		ecdsaRefusedTxGas,
 		uint256.NewInt(20e9),
 		uint256.NewInt(2e9),
 	)
