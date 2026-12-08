@@ -517,11 +517,11 @@ func (s *Scenario) caseDeferredAndLastWins(ctx context.Context, run *caseRun) er
 		return err
 	}
 
-	slot1, err := run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotResult1)))
-	slot2, err := run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotResult2)))
+	slot1, err1 := run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotResult1)))
+	slot2, err2 := run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotResult2)))
 	run.expect("both SETSELFDELEGATE calls in same tx push 1",
-		err == nil && slot1 == common.BigToHash(big.NewInt(1)) && slot2 == common.BigToHash(big.NewInt(1)),
-		"slot1 %s slot2 %s err %v", slot1, slot2, err)
+		err1 == nil && err2 == nil && slot1 == common.BigToHash(big.NewInt(1)) && slot2 == common.BigToHash(big.NewInt(1)),
+		"slot1 %s (err %v) slot2 %s (err %v)", slot1, err1, slot2, err2)
 
 	disabledA := DelegationIndicator(ECDSADisabledPrefix, s.delegateA)
 
@@ -535,11 +535,11 @@ func (s *Scenario) caseDeferredAndLastWins(ctx context.Context, run *caseRun) er
 		return err
 	}
 
-	slot1, err = run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotResult1)))
-	slot2, err = run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotResult2)))
+	slot1, err1 = run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotResult1)))
+	slot2, err2 = run.client.GetStorageAt(ctx, account, common.BigToHash(newBigInt(slotResult2)))
 	run.expect("SETSELFDELEGATE(B) pushes 1 then SETSELFDELEGATE(0) pushes 0",
-		err == nil && slot1 == common.BigToHash(big.NewInt(1)) && slot2 == (common.Hash{}),
-		"slot1 %s slot2 %s err %v", slot1, slot2, err)
+		err1 == nil && err2 == nil && slot1 == common.BigToHash(big.NewInt(1)) && slot2 == (common.Hash{}),
+		"slot1 %s (err %v) slot2 %s (err %v)", slot1, err1, slot2, err2)
 
 	disabledB := DelegationIndicator(ECDSADisabledPrefix, s.delegateB)
 
