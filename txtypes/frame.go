@@ -90,19 +90,20 @@ const (
 	FrameModeDepVerify FrameMode = 5
 )
 
-// FrameExtensions records which envelope extensions a frame transaction uses.
+// FrameExtensions records which protocol extensions a frame transaction uses.
 //
-// EIP-8250 amends EIP-8141's payload, so a chain may run either shape. The set has to
-// travel with the transaction: it decides the wire layout, and it distinguishes a
-// chain without keyed nonces from one whose transaction happened to use key zero.
+// EIP-8141 reserves nonce_keys as an empty list in the 7-field payload, so EIP-8250
+// shares the same wire layout and signature hash. FrameExtKeyedNonces controls whether
+// EIP-8250's keyed nonce rules (non-empty nonce_keys, single-use MaxNonceSeq) and
+// keyed-nonce gas accounting apply.
 //
 // EIP-8272 is not an envelope extension: it verifies recent roots through a canonical
 // VERIFY frame, so a chain running it changes nothing about the payload layout.
 type FrameExtensions uint8
 
-// Envelope extensions.
+// Protocol extensions.
 const (
-	// FrameExtKeyedNonces is EIP-8250: nonce becomes nonce_keys, nonce_seq.
+	// FrameExtKeyedNonces enables EIP-8250 keyed nonces and their gas pricing.
 	FrameExtKeyedNonces FrameExtensions = 1 << iota
 )
 
@@ -182,18 +183,18 @@ type frameFeeBudget struct {
 	GasTipCap *uint256.Int
 }
 
-// FrameTx is an EIP-8141 frame transaction, with the envelope extension of EIP-8250
-// (keyed nonces).
+// FrameTx is an EIP-8141 frame transaction, with optional EIP-8250 keyed nonces.
 //
 // Its sender is an explicit field rather than something recovered from a signature,
 // and leading PROOF frames carry signatures and cryptographic claims verified before
 // validation frames execute.
 //
-// EIP-8250 replaces EIP-8141's single nonce with NonceKeys and NonceSeq. An empty
-// NonceKeys selects the sender's ordinary account nonce, which is what a transaction
-// that does not use independent nonce domains carries; every key, including zero, is an
-// independent sequence in NONCE_MANAGER. A NonceSeq of MaxNonceSeq with a non-empty
-// key set is the single-use form.
+// The 7-field payload always carries nonce_keys before nonce:
+// [chain_id, nonce_keys, nonce, sender, frames, fees, blob_versioned_hashes].
+// In base EIP-8141, nonce_keys is reserved and must be empty ([]), and nonce is the
+// sender's account nonce. Under EIP-8250 (FrameExtKeyedNonces), non-empty nonce_keys
+// select independent sequences in NONCE_MANAGER, and NonceSeq == MaxNonceSeq with a
+// non-empty key set is the single-use form.
 type FrameTx struct {
 	ChainID    *uint256.Int
 	NonceKeys  []*uint256.Int
@@ -203,7 +204,8 @@ type FrameTx struct {
 	Fees       FrameFees
 	BlobHashes []common.Hash
 
-	// Extensions selects the envelope shape. It is not itself encoded.
+	// Extensions selects active protocol extensions (such as EIP-8250 keyed nonces).
+	// It is not itself encoded.
 	Extensions FrameExtensions `rlp:"-"`
 
 	// Sidecar is wire-only data, excluded from the canonical encoding and the hash.
@@ -231,19 +233,9 @@ type frameTxWithSidecar struct {
 	Proofs      []kzg4844.Proof
 }
 
-// The two envelope shapes, as decoded. EIP-8141 defines the base; EIP-8250 replaces
-// nonce with nonce_keys and nonce_seq.
-
+// frameEnvelope is the canonical 7-field EIP-8141 payload layout:
+// [chain_id, nonce_keys, nonce, sender, frames, fees, blob_versioned_hashes].
 type frameEnvelope struct {
-	ChainID    *uint256.Int
-	Nonce      uint64
-	Sender     common.Address
-	Frames     []*Frame
-	Fees       rlp.RawValue
-	BlobHashes []common.Hash
-}
-
-type frameEnvelopeKeyed struct {
 	ChainID    *uint256.Int
 	NonceKeys  []*uint256.Int
 	NonceSeq   uint64
@@ -253,7 +245,7 @@ type frameEnvelopeKeyed struct {
 	BlobHashes []common.Hash
 }
 
-// envelope returns the transaction in the layout its extensions select.
+// envelope returns the transaction payload fields in canonical RLP order.
 func (tx *FrameTx) envelope() []any {
 	return tx.envelopeWith(tx.Frames)
 }
@@ -261,52 +253,35 @@ func (tx *FrameTx) envelope() []any {
 // envelopeWith returns the envelope with the frame list replaced, which is how the
 // signature hash elides proof bytes.
 func (tx *FrameTx) envelopeWith(frames any) []any {
-	fields := []any{tx.ChainID}
-
-	if tx.Extensions.Has(FrameExtKeyedNonces) {
-		fields = append(fields, tx.NonceKeys, tx.NonceSeq)
-	} else {
-		fields = append(fields, tx.NonceSeq)
-	}
-
 	fees := &frameFeeBudget{MaxFee: tx.Fees.MaxFee, GasTipCap: tx.Fees.GasTipCap}
 
-	return append(fields, tx.Sender, frames, fees, tx.BlobHashes)
+	return []any{tx.ChainID, tx.NonceKeys, tx.NonceSeq, tx.Sender, frames, fees, tx.BlobHashes}
 }
 
-// decodeEnvelope parses the payload in whichever shape it is encoded and records the
-// extensions it found.
+// decodeEnvelope parses the 7-field EIP-8141 payload. Non-empty nonce_keys mark the
+// transaction as using EIP-8250 keyed nonces; an empty nonce_keys list leaves
+// Extensions cleared (base EIP-8141).
 func (tx *FrameTx) decodeEnvelope(b []byte) error {
-	extensions, err := detectFrameExtensions(b)
-	if err != nil {
+	if err := validateEnvelopeShape(b); err != nil {
 		return err
 	}
 
-	var fees rlp.RawValue
-
-	if extensions == FrameExtKeyedNonces {
-		var env frameEnvelopeKeyed
-		if err := rlp.DecodeBytes(b, &env); err != nil {
-			return err
-		}
-
-		tx.ChainID, tx.NonceKeys, tx.NonceSeq = env.ChainID, env.NonceKeys, env.NonceSeq
-		tx.Sender, tx.Frames = env.Sender, env.Frames
-		fees, tx.BlobHashes = env.Fees, env.BlobHashes
-	} else {
-		var env frameEnvelope
-		if err := rlp.DecodeBytes(b, &env); err != nil {
-			return err
-		}
-
-		tx.ChainID, tx.NonceKeys, tx.NonceSeq = env.ChainID, nil, env.Nonce
-		tx.Sender, tx.Frames = env.Sender, env.Frames
-		fees, tx.BlobHashes = env.Fees, env.BlobHashes
+	var env frameEnvelope
+	if err := rlp.DecodeBytes(b, &env); err != nil {
+		return err
 	}
 
-	tx.Extensions = extensions
+	tx.ChainID, tx.NonceKeys, tx.NonceSeq = env.ChainID, env.NonceKeys, env.NonceSeq
+	tx.Sender, tx.Frames = env.Sender, env.Frames
+	tx.BlobHashes = env.BlobHashes
 
-	return tx.decodeFees(fees)
+	if len(env.NonceKeys) > 0 {
+		tx.Extensions = FrameExtKeyedNonces
+	} else {
+		tx.Extensions = 0
+	}
+
+	return tx.decodeFees(env.Fees)
 }
 
 // decodeFees parses the 2-field fee budget list [max_fee, max_priority_fee_per_gas].
@@ -335,14 +310,12 @@ func (tx *FrameTx) decodeFees(b []byte) error {
 	return nil
 }
 
-// detectFrameExtensions reads the envelope shape off the payload.
-//
-// The field count tells the shapes apart, and the second element confirms it: EIP-8250's
-// nonce_keys is an RLP list where EIP-8141's nonce is an integer.
-func detectFrameExtensions(b []byte) (FrameExtensions, error) {
+// validateEnvelopeShape checks that the payload is a 7-field RLP list whose second
+// element is the nonce_keys list.
+func validateEnvelopeShape(b []byte) error {
 	content, _, err := rlp.SplitList(b)
 	if err != nil {
-		return 0, err
+		return err
 	}
 
 	count := 0
@@ -352,7 +325,7 @@ func detectFrameExtensions(b []byte) (FrameExtensions, error) {
 	for len(rest) > 0 {
 		kind, _, next, err := rlp.Split(rest)
 		if err != nil {
-			return 0, err
+			return err
 		}
 
 		if count == 1 {
@@ -363,22 +336,15 @@ func detectFrameExtensions(b []byte) (FrameExtensions, error) {
 		rest = next
 	}
 
-	switch count {
-	case 6:
-		if secondKind == rlp.List {
-			return 0, fmt.Errorf("%w: six-field envelope whose second element is a list", ErrInvalidFrameTx)
-		}
-
-		return 0, nil
-	case 7:
-		if secondKind != rlp.List {
-			return 0, fmt.Errorf("%w: seven-field envelope whose second element is not a nonce key list", ErrInvalidFrameTx)
-		}
-
-		return FrameExtKeyedNonces, nil
-	default:
-		return 0, fmt.Errorf("%w: envelope has %d fields, expected 6 or 7", ErrInvalidFrameTx, count)
+	if count != 7 {
+		return fmt.Errorf("%w: envelope has %d fields, expected 7", ErrInvalidFrameTx, count)
 	}
+
+	if secondKind != rlp.List {
+		return fmt.Errorf("%w: seven-field envelope whose second element is not a nonce key list", ErrInvalidFrameTx)
+	}
+
+	return nil
 }
 
 // ResolvedTarget returns the frame's target, resolving a nil target to sender.
@@ -711,8 +677,7 @@ func (tx *FrameTx) DecodePayload(b []byte) error {
 
 // SigHash returns the canonical signature hash.
 //
-// Each leading PROOF frame's data is replaced by [claim, len(proof)], or
-// [claim, len(proof), keccak256(proof)] when ProofCommitFlag is set. An unset max_fee
+// Each leading PROOF frame's data is replaced by [claim, len(proof)]. An unset max_fee
 // is filled from the per-gas caps the same way signing will derive it.
 func (tx *FrameTx) SigHash() (common.Hash, error) {
 	hashed := tx
@@ -1059,17 +1024,9 @@ func (tx *FrameTx) DecodeJSONTx(fields *JSONTxFields) error {
 		return errors.New("frame transaction object carries no maxFee")
 	}
 
-	// The envelope shape is inferred from whether the node reported nonceKeys, so that
-	// re-encoding reproduces the transaction the chain actually carried.
-	tx.Extensions = 0
-	if hasJSONField(fields.Raw, "nonceKeys") {
-		tx.Extensions |= FrameExtKeyedNonces
-	}
-
 	tx.ChainID = jsonU256(fields.ChainID)
 
-	// Clients report the EIP-8250 sequence as "nonce"; "nonceSeq" is what EncodeJSONTx
-	// writes, so accept both.
+	// Clients report the sequence as "nonce"; "nonceSeq" is also accepted.
 	tx.NonceSeq = jsonUint64(fields.Nonce)
 	if dec.NonceSeq != nil {
 		tx.NonceSeq = uint64(*dec.NonceSeq)
@@ -1092,16 +1049,15 @@ func (tx *FrameTx) DecodeJSONTx(fields *JSONTxFields) error {
 		return errors.New("frame transaction object carries no sender")
 	}
 
-	if tx.HasKeyedNonces() {
-		// An empty list stays empty: it is the legacy form, and a decoded transaction
-		// must re-encode to the hash the chain carried.
+	if len(dec.NonceKeys) > 0 {
+		tx.Extensions = FrameExtKeyedNonces
 		tx.NonceKeys = make([]*uint256.Int, 0, len(dec.NonceKeys))
 		for _, key := range dec.NonceKeys {
 			tx.NonceKeys = append(tx.NonceKeys, jsonU256(key))
 		}
 	} else {
+		tx.Extensions = 0
 		tx.NonceKeys = nil
-		tx.NonceSeq = jsonUint64(fields.Nonce)
 	}
 
 	tx.Frames = make([]*Frame, 0, len(dec.Frames))
@@ -1140,13 +1096,14 @@ func (tx *FrameTx) EncodeJSONTx(fields map[string]any) {
 	fields["maxPriorityFeePerGas"] = (*hexutil.Big)(tx.GetGasTipCap())
 	fields["blobVersionedHashes"] = tx.BlobHashes
 
-	if tx.HasKeyedNonces() {
-		nonceKeys := make([]*hexutil.Big, 0, len(tx.NonceKeys))
-		for _, key := range tx.NonceKeys {
-			nonceKeys = append(nonceKeys, (*hexutil.Big)(u256ToBig(key)))
-		}
+	nonceKeys := make([]*hexutil.Big, 0, len(tx.NonceKeys))
+	for _, key := range tx.NonceKeys {
+		nonceKeys = append(nonceKeys, (*hexutil.Big)(u256ToBig(key)))
+	}
 
-		fields["nonceKeys"] = nonceKeys
+	fields["nonceKeys"] = nonceKeys
+
+	if tx.HasKeyedNonces() {
 		fields["nonceSeq"] = hexutil.Uint64(tx.NonceSeq)
 	} else {
 		fields["nonce"] = hexutil.Uint64(tx.NonceSeq)

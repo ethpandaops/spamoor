@@ -1,7 +1,7 @@
 package frametxfuzz
 
 // Instructions and parameter indices introduced by the frame transaction EIPs
-// (EIPs#12714@75fa26cc, bogota-devnet-3).
+// (EIP-8141@d44d2fd4, hegota-devnet-0).
 //
 // They live here rather than in txtypes because they describe the EVM, not the
 // transaction: only code written to run inside a frame encodes them. The probe contract

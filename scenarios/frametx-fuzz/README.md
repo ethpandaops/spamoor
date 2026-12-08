@@ -65,7 +65,7 @@ axis with equal weight. An axis whose EIP the chain does not run is disabled aut
 | `prefix` | The recognized validation prefixes, and the optional leading expiry frame |
 | `batches` | Atomic batch runs, holding and unrolling |
 | `failures` | Frames built to fail: a revert, or a budget too small for the frame-entry charge |
-| `signatures` | Committed explicit-message proofs and P256 `PROOF` frames alongside the sender's own |
+| `signatures` | Explicit-message proofs and P256 `PROOF` frames alongside the sender's own |
 | `nonces` | EIP-8250 keyed nonce domains, including how many see their first use, and the single-use form |
 | `roots` | EIP-8272 recent root verifier frames, including the window edges and the cases that must be refused |
 | `assert` | EIP-7906 `ASSERT` frames, and the `TXTRACE`/`EVENTDATACOPY` sweep that only exists inside them |

@@ -24,7 +24,7 @@ func feeListLength(t *testing.T, tx *FrameTx) int {
 		t.Fatalf("failed encoding: %v", err)
 	}
 
-	var env frameEnvelopeKeyed
+	var env frameEnvelope
 	if err := rlp.DecodeBytes(buf.Bytes(), &env); err != nil {
 		t.Fatalf("failed decoding envelope: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestFrameElidedProofPricing(t *testing.T) {
 
 	withProof := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
 		[]*Frame{
-			ProofFrame(verifier, keyHash, common.Hash{}, zeros, 5_000, false),
+			ProofFrame(verifier, keyHash, common.Hash{}, zeros, 5_000),
 			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
 		})
 
@@ -262,14 +262,14 @@ func TestFrameMaxFeeBelowRequired(t *testing.T) {
 	}
 }
 
-// TestFrameMixedProofShapes checks that a key signing both a committed explicit-msg
-// proof and a sig-hash proof signs the committed one first, and that signing out of
-// order while another party's committed proof is still unsigned is refused.
+// TestFrameMixedProofShapes checks that a key signing both an explicit-msg proof and a
+// sig-hash proof verifies cleanly, and that signing a sig-hash proof succeeds even when
+// another party's explicit-msg proof is still unsigned (unordered signing, EIPs#12848).
 func TestFrameMixedProofShapes(t *testing.T) {
 	key := mustKey(t)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
-	explicit, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(sender.Bytes()), common.HexToHash("0x42"), true)
+	explicit, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(sender.Bytes()), common.HexToHash("0x42"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,8 +289,13 @@ func TestFrameMixedProofShapes(t *testing.T) {
 		t.Fatalf("mixed proofs do not verify: %v", err)
 	}
 
-	// Another party's committed proof still unsigned: the sig-hash proof must wait.
-	pending, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(testTarget.Bytes()), common.HexToHash("0x42"), true)
+	// Another party's explicit-msg proof still unsigned: because proof bytes are elided
+	// from the canonical signature hash, signing the sig-hash proof first works and
+	// stays valid after the other party signs later.
+	otherKey := mustKey(t)
+	otherAddr := crypto.PubkeyToAddress(otherKey.PublicKey)
+
+	pending, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(otherAddr.Bytes()), common.HexToHash("0x42"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,8 +307,16 @@ func TestFrameMixedProofShapes(t *testing.T) {
 			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
 		})
 
-	if err := other.SignProof(0, key); err == nil {
-		t.Fatal("signed the sig-hash proof while a committed proof is unsigned")
+	if err := other.SignProof(0, key); err != nil {
+		t.Fatalf("signing sig-hash proof before another party's explicit-msg proof failed: %v", err)
+	}
+
+	if err := other.SignProof(1, otherKey); err != nil {
+		t.Fatalf("signing second party's explicit-msg proof failed: %v", err)
+	}
+
+	if err := other.VerifyProofs(); err != nil {
+		t.Fatalf("unordered multi-party proofs do not verify: %v", err)
 	}
 }
 

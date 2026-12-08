@@ -111,7 +111,6 @@ func init() {
 		"PayFrame":                   reflect.ValueOf(txtypes.PayFrame),
 		"PostOpFrame":                reflect.ValueOf(txtypes.PostOpFrame),
 		"ProofClaimLength":           reflect.ValueOf(constant.MakeFromLiteral("64", token.INT, 0)),
-		"ProofCommitFlag":            reflect.ValueOf(constant.MakeFromLiteral("8", token.INT, 0)),
 		"ProofFrame":                 reflect.ValueOf(txtypes.ProofFrame),
 		"ProofWrapperModeDirect":     reflect.ValueOf(constant.MakeFromLiteral("0", token.INT, 0)),
 		"ProofWrapperModeRecursive":  reflect.ValueOf(constant.MakeFromLiteral("1", token.INT, 0)),

@@ -145,7 +145,7 @@ func TestFrameLegacyNonceEncoding(t *testing.T) {
 	}
 
 	back, _ := decoded.Inner().(*FrameTx)
-	if len(back.NonceKeys) != 0 || !back.HasKeyedNonces() || !back.UsesLegacyNonce() {
+	if len(back.NonceKeys) != 0 || back.HasKeyedNonces() || !back.UsesLegacyNonce() {
 		t.Fatalf("decoded keys=%v keyed=%v legacy=%v", back.NonceKeys, back.HasKeyedNonces(), back.UsesLegacyNonce())
 	}
 
@@ -312,7 +312,7 @@ func TestFrameP256Verification(t *testing.T) {
 
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
-	p256Frame, err := ProtocolProofFrame(P256Verifier, common.Hash{1}, common.Hash{}, false)
+	p256Frame, err := ProtocolProofFrame(P256Verifier, common.Hash{1}, common.Hash{})
 	if err != nil {
 		t.Fatalf("failed building P256 proof frame: %v", err)
 	}

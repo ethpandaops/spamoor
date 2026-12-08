@@ -505,9 +505,9 @@ func (s *Scenario) sendTx(ctx context.Context, txIdx uint64) (scenario.ReceiptCh
 	}
 
 	if result.p256 != nil {
-		// The P256 proof's key hash was placed in the claim when the frame was built
-		// and the proof is uncommitted, so signing it after secp256k1 (including any
-		// committed explicit-msg proof) leaves the signature hash intact.
+		// The P256 proof's key hash was placed in the claim when the frame was built,
+		// and proof bytes are elided from the canonical signature hash, so signing it
+		// after secp256k1 leaves the signature hash intact.
 		if err := signed.SignProofP256(p256ProofIndex(signed), result.p256); err != nil {
 			s.abandon(result)
 

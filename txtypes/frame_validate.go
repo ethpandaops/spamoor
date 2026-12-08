@@ -140,14 +140,18 @@ func (tx *FrameTx) validateExpiryFrames() error {
 	return nil
 }
 
-// validateNonce checks the EIP-8250 keyed nonce constraints: at most MaxNonceKeys keys,
-// strictly increasing, and the single-use sequence only with a non-empty key set.
+// validateNonce checks the EIP-8141 and EIP-8250 nonce constraints: without EIP-8250,
+// nonce_keys must be empty and nonce must be strictly below 2^64-1; with EIP-8250, at
+// most MaxNonceKeys strictly increasing keys are allowed, and the single-use sequence
+// needs a non-empty key set.
 func (tx *FrameTx) validateNonce() error {
 	if !tx.HasKeyedNonces() {
-		// EIP-8141's scalar nonce: there are no keys to check, and carrying any
-		// would not survive encoding.
 		if len(tx.NonceKeys) > 0 {
-			return fmt.Errorf("%w: nonce keys set without the EIP-8250 extension", ErrInvalidFrameTx)
+			return fmt.Errorf("%w: nonce keys must be empty without the EIP-8250 extension", ErrInvalidFrameTx)
+		}
+
+		if tx.NonceSeq == MaxNonceSeq {
+			return fmt.Errorf("%w: nonce must be below 2^64-1", ErrInvalidFrameTx)
 		}
 
 		return nil

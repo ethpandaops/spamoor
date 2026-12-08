@@ -114,8 +114,9 @@ func TestFrameTxRoundTrip(t *testing.T) {
 	}
 }
 
-// TestFrameSigHashElision checks that uncommitted proof frames elide their proof bytes
-// from the preimage, while committed proof frames include their proof digest.
+// TestFrameSigHashElision checks that proof frames elide their proof bytes from the
+// canonical signature hash (both over the signature hash and over an explicit msg),
+// while the transaction hash binds the proof digests.
 func TestFrameSigHashElision(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -137,25 +138,31 @@ func TestFrameSigHashElision(t *testing.T) {
 	}
 
 	if after := sigHash(t, tx); after != before {
-		t.Fatal("signing an uncommitted proof frame changed the signature hash")
+		t.Fatal("signing a proof frame changed the signature hash")
 	}
 
-	// A committed proof frame with an explicit digest covers keccak256(proof), so
-	// filling it must change the signature hash.
+	// An explicit-msg proof frame also elides its proof bytes from the signature hash
+	// (EIPs#12848): replacing proof bytes of the same length keeps SigHash identical
+	// while changing the transaction hash.
 	digest := common.HexToHash("0x1122334455667788112233445566778811223344556677881122334455667788")
-	committed, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(testTarget.Bytes()), digest, true)
+	explicit, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(testTarget.Bytes()), digest)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	tx.Frames = append([]*Frame{tx.Frames[0], committed}, tx.Frames[1:]...)
+	tx.Frames = append([]*Frame{tx.Frames[0], explicit}, tx.Frames[1:]...)
 
-	withEmpty := sigHash(t, tx)
+	withEmptySigHash := sigHash(t, tx)
+	withEmptyTxHash := NewTx(tx).Hash()
 
 	copy(tx.Frames[1].Data[ProofClaimLength:], bytes.Repeat([]byte{0xaa}, Secp256k1ProofLength))
 
-	if withFilled := sigHash(t, tx); withFilled == withEmpty {
-		t.Fatal("a committed proof frame's proof bytes should be covered by the hash")
+	if withFilled := sigHash(t, tx); withFilled != withEmptySigHash {
+		t.Fatal("replacing explicit-msg proof bytes changed the signature hash")
+	}
+
+	if NewTx(tx).Hash() == withEmptyTxHash {
+		t.Fatal("replacing explicit-msg proof bytes did not change the transaction hash")
 	}
 }
 
@@ -207,7 +214,7 @@ func TestFrameP256Signature(t *testing.T) {
 	}
 
 	sender := common.HexToAddress("0xaaaa000000000000000000000000000000000001")
-	p256Frame, err := ProtocolProofFrame(P256Verifier, common.Hash{1}, common.Hash{}, false)
+	p256Frame, err := ProtocolProofFrame(P256Verifier, common.Hash{1}, common.Hash{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +406,11 @@ func TestFrameValidatePayload(t *testing.T) {
 		{"proof after non-proof", func(tx *FrameTx) { tx.Frames[0], tx.Frames[1] = tx.Frames[1], tx.Frames[0] }},
 		{"proof short claim", func(tx *FrameTx) { tx.Frames[0].Data = tx.Frames[0].Data[:63] }},
 		{"proof zero key", func(tx *FrameTx) { clear(tx.Frames[0].Data[:32]) }},
-		{"committed proof with zero msg", func(tx *FrameTx) { tx.Frames[0].Flags = ProofCommitFlag }},
+		{"proof with removed commit flag", func(tx *FrameTx) { tx.Frames[0].Flags = 0x8 }},
+		{"proof with explicit msg and removed commit flag", func(tx *FrameTx) {
+			tx.Frames[0].Data[63] = 1
+			tx.Frames[0].Flags = 0x8
+		}},
 		{"bad blob hash version", func(tx *FrameTx) {
 			tx.BlobHashes = []common.Hash{{0x02}}
 		}},
@@ -844,11 +855,9 @@ func TestFrameProofBytesValidation(t *testing.T) {
 	}
 }
 
-// TestFrameEnvelopeShapes checks that each payload shape encodes, decodes back to
-// itself, and is told apart from the other.
-//
-// EIP-8250 amends EIP-8141's envelope, so a chain may run either shape and the shape
-// has to be read off the payload rather than assumed.
+// TestFrameEnvelopeShapes checks that both base EIP-8141 and EIP-8141+EIP-8250 encode
+// the 7-field payload (with reserved empty nonce_keys in base EIP-8141), round-trip
+// preserving hash and signature hash, and reject legacy 6-field payloads.
 func TestFrameEnvelopeShapes(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -858,12 +867,14 @@ func TestFrameEnvelopeShapes(t *testing.T) {
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
 	shapes := []struct {
-		name       string
-		extensions FrameExtensions
-		fields     int
+		name           string
+		extensions     FrameExtensions
+		nonceKeys      []*uint256.Int
+		wantExtensions FrameExtensions
 	}{
-		{"8141", 0, 6},
-		{"8141+8250", FrameExtKeyedNonces, 7},
+		{"8141", 0, nil, 0},
+		{"8141+8250-empty", FrameExtKeyedNonces, nil, 0},
+		{"8141+8250-keyed", FrameExtKeyedNonces, []*uint256.Int{uint256.NewInt(5)}, FrameExtKeyedNonces},
 	}
 
 	for _, shape := range shapes {
@@ -875,10 +886,7 @@ func TestFrameEnvelopeShapes(t *testing.T) {
 					SelfVerifyFrame(FrameLimits{Execution: 5_000}),
 					UserOpFrame(&testTarget, nil, nil, FrameLimits{Execution: 30_000}),
 				})
-
-			if tx.Extensions.String() != shape.name {
-				t.Fatalf("extension name = %s, want %s", tx.Extensions, shape.name)
-			}
+			tx.NonceKeys = shape.nonceKeys
 
 			signed, err := SignTx(NewTx(tx), testChainID.ToBig(), key)
 			if err != nil {
@@ -895,14 +903,14 @@ func TestFrameEnvelopeShapes(t *testing.T) {
 				t.Fatalf("failed encoding: %v", err)
 			}
 
-			// The payload must carry exactly the field count the shape implies.
+			// Every EIP-8141 payload carries 7 fields (with nonce_keys at index 1).
 			count, err := countRLPFields(encoded[1:])
 			if err != nil {
 				t.Fatalf("failed counting fields: %v", err)
 			}
 
-			if count != shape.fields {
-				t.Fatalf("payload has %d fields, want %d", count, shape.fields)
+			if count != 7 {
+				t.Fatalf("payload has %d fields, want 7", count)
 			}
 
 			decoded, err := DecodeTx(encoded)
@@ -915,8 +923,8 @@ func TestFrameEnvelopeShapes(t *testing.T) {
 				t.Fatalf("decoded to %T", decoded.Inner())
 			}
 
-			if back.Extensions != shape.extensions {
-				t.Fatalf("extensions changed: %s != %s", back.Extensions, shape.extensions)
+			if back.Extensions != shape.wantExtensions {
+				t.Fatalf("extensions = %s, want %s", back.Extensions, shape.wantExtensions)
 			}
 
 			if decoded.Hash() != signed.Hash() {
@@ -927,15 +935,27 @@ func TestFrameEnvelopeShapes(t *testing.T) {
 				t.Fatalf("nonce did not survive: %d", back.NonceSeq)
 			}
 
-			if back.HasKeyedNonces() != shape.extensions.Has(FrameExtKeyedNonces) {
-				t.Fatal("keyed nonce flag did not survive")
-			}
-
-			// A scalar-nonce transaction must not claim keys, and vice versa.
-			if !shape.extensions.Has(FrameExtKeyedNonces) && len(back.NonceKeys) != 0 {
-				t.Fatal("scalar nonce shape decoded nonce keys")
+			if len(back.NonceKeys) != len(shape.nonceKeys) {
+				t.Fatalf("nonce keys length = %d, want %d", len(back.NonceKeys), len(shape.nonceKeys))
 			}
 		})
+	}
+
+	// Pre-EIPs#12852 6-field payloads (without nonce_keys) must be rejected.
+	legacySixField, err := rlp.EncodeToBytes([]any{
+		testChainID,
+		uint64(7),
+		sender,
+		[]*Frame{Secp256k1ProofFrame(sender), SelfVerifyFrame(FrameLimits{Execution: 5_000})},
+		&frameFeeBudget{MaxFee: uint256.NewInt(1e15), GasTipCap: uint256.NewInt(1)},
+		[]common.Hash{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := DecodeTx(append([]byte{FrameTxType}, legacySixField...)); err == nil {
+		t.Fatal("legacy 6-field payload without nonce_keys was accepted")
 	}
 }
 
@@ -980,6 +1000,13 @@ func TestFrameExtensionMismatch(t *testing.T) {
 
 	if err := withKeys.ValidatePayload(); err == nil {
 		t.Fatal("nonce keys without the EIP-8250 extension should be rejected")
+	}
+
+	atMaxNonce := base()
+	atMaxNonce.NonceSeq = MaxNonceSeq
+
+	if err := atMaxNonce.ValidatePayload(); err == nil {
+		t.Fatal("nonce at 2^64-1 without the EIP-8250 extension should be rejected")
 	}
 }
 

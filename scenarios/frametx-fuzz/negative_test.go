@@ -109,6 +109,33 @@ func TestViolationsProduceInvalidTransactions(t *testing.T) {
 			}
 		})
 	}
+	// Also verify violations marked alwaysInvalid against the base EIP-8141 envelope (Extensions == 0).
+	t.Run("base-8141-non-empty-nonce-keys", func(t *testing.T) {
+		sender := crypto.PubkeyToAddress(testKey.PublicKey)
+		tx := txtypes.NewFrameTxWithExtensions(0, uint256.NewInt(1), sender, 0,
+			txtypes.FrameFees{GasFeeCap: uint256.NewInt(1e9)},
+			[]*txtypes.Frame{
+				txtypes.Secp256k1ProofFrame(sender),
+				txtypes.SelfVerifyFrame(txtypes.FrameLimits{Execution: 5_000}),
+				txtypes.UserOpFrame(nil, nil, nil, txtypes.FrameLimits{Execution: 21_000}),
+			},
+		)
+
+		v := findViolation("non-empty-nonce-keys")
+		if v == nil {
+			t.Fatal("missing non-empty-nonce-keys violation")
+		}
+
+		if err := v.apply(tx); err != nil {
+			t.Fatalf("failed to apply: %v", err)
+		}
+
+		signTestTx(t, tx, testKey)
+
+		if err := tx.ValidatePayload(); err == nil {
+			t.Fatal("non-empty nonce_keys validated under base EIP-8141")
+		}
+	})
 }
 
 // TestByteViolationsChangeTheEncoding checks that the byte-level cases actually alter the

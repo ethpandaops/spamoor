@@ -289,14 +289,25 @@ var violations = []violation{
 		},
 	},
 	{
-		// The single-use sequence needs a non-empty key set.
-		name:          "single-use-without-keys",
+		// Base EIP-8141 reserves nonce_keys as an empty list.
+		name:          "non-empty-nonce-keys",
 		alwaysInvalid: true,
 		apply: func(tx *txtypes.FrameTx) error {
-			if !tx.HasKeyedNonces() {
+			if tx.HasKeyedNonces() {
 				return errViolationNotApplicable
 			}
 
+			tx.NonceKeys = []*uint256.Int{uint256.NewInt(1)}
+
+			return nil
+		},
+	},
+	{
+		// The single-use sequence needs a non-empty key set (and base EIP-8141 requires
+		// nonce < 2^64-1).
+		name:          "single-use-without-keys",
+		alwaysInvalid: true,
+		apply: func(tx *txtypes.FrameTx) error {
 			tx.NonceKeys = nil
 			tx.NonceSeq = txtypes.MaxNonceSeq
 
@@ -361,18 +372,18 @@ var violations = []violation{
 		},
 	},
 	{
-		// A committed PROOF frame must name an explicit non-zero msg.
-		name:          "committed-zero-msg-proof",
+		// PROOF frames must set zero flags (EIPs#12848 removed bit 3, PROOF_COMMIT_FLAG).
+		name:          "proof-with-flags",
 		alwaysInvalid: true,
 		apply: func(tx *txtypes.FrameTx) error {
 			frame := txtypes.ProofFrame(
 				txtypes.Secp256k1Verifier,
 				common.BytesToHash(common.HexToAddress("0xdead").Bytes()),
-				common.Hash{},
+				common.HexToHash("0x01"),
 				bytes.Repeat([]byte{0x11}, txtypes.Secp256k1ProofLength),
 				txtypes.ProtocolVerifierEntryGas+txtypes.Secp256k1VerifierGas,
-				true,
 			)
+			frame.Flags = 0x8
 			tx.Frames = append([]*txtypes.Frame{frame}, tx.Frames...)
 
 			return nil
@@ -389,7 +400,6 @@ var violations = []violation{
 				common.HexToHash("0x01"),
 				bytes.Repeat([]byte{0x11}, txtypes.Secp256k1ProofLength),
 				txtypes.ProtocolVerifierEntryGas+txtypes.Secp256k1VerifierGas,
-				false,
 			)
 			tx.Frames = append([]*txtypes.Frame{frame}, tx.Frames...)
 
