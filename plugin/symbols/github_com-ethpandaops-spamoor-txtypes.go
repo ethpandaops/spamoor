@@ -74,6 +74,7 @@ func init() {
 		"IsTxTypeSupported":          reflect.ValueOf(txtypes.IsTxTypeSupported),
 		"KeyedNonceAccessCost":       reflect.ValueOf(constant.MakeFromLiteral("12100", token.INT, 0)),
 		"KeyedNonceFirstUseStateGas": reflect.ValueOf(constant.MakeFromLiteral("97920", token.INT, 0)),
+		"LeanSphincsProofFrame":      reflect.ValueOf(txtypes.LeanSphincsProofFrame),
 		"LeanSphincsSignatureLength": reflect.ValueOf(constant.MakeFromLiteral("7740", token.INT, 0)),
 		"LeanSphincsVerificationGas": reflect.ValueOf(constant.MakeFromLiteral("3000", token.INT, 0)),
 		"LeanSphincsVerifier":        reflect.ValueOf(&txtypes.LeanSphincsVerifier).Elem(),

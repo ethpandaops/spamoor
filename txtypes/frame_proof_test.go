@@ -12,6 +12,8 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
+
+	"github.com/ethpandaops/spamoor/txtypes/leansphincs"
 )
 
 // proofVectors are PROOF-frame transactions aligned to EIPs#12714@75fa26cc
@@ -316,6 +318,48 @@ func TestSignProofP256(t *testing.T) {
 }
 
 // Signing only an explicit-msg proof still fills in the max_fee the caps buy.
+func TestSignProofLeanSphincs(t *testing.T) {
+	key, err := leansphincs.NewKey(bytes.Repeat([]byte{7}, leansphincs.SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	frame := LeanSphincsProofFrame(common.Hash{1})
+	tx := &FrameTx{
+		ChainID: uint256.NewInt(1), Sender: common.HexToAddress("0x1000"),
+		Fees:   FrameFees{MaxFee: uint256.NewInt(1e15), GasTipCap: uint256.NewInt(1)},
+		Frames: []*Frame{frame, SelfVerifyFrame(FrameLimits{Execution: 20_000})},
+	}
+
+	if err := tx.SignProofLeanSphincs(0, key); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := tx.ValidatePayload(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := tx.VerifyProofs(); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed, _, proof, _ := frame.ProofClaim()
+	if claimed != common.Hash(key.PublicKey()) || len(proof) != LeanSphincsSignatureLength {
+		t.Fatalf("claim key %x with a %d byte proof", claimed, len(proof))
+	}
+
+	if got := frame.Limits.Execution; got != ProtocolVerifierEntryGas+LeanSphincsVerifierGas {
+		t.Fatalf("budget %d", got)
+	}
+
+	// A signature over other content must not pass as this transaction's.
+	tx.NonceSeq++
+
+	if err := tx.VerifyProofs(); err == nil {
+		t.Fatal("VerifyProofs accepts a leanSPHINCS proof over a different signature hash")
+	}
+}
+
 func TestSignProofExplicitMsgDerivesMaxFee(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	if err != nil {
