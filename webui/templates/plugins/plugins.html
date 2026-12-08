@@ -13,7 +13,7 @@
         <div class="card-body px-0 py-3">
           <div class="d-flex justify-content-between align-items-center px-3 mb-2">
             <h2 class="mb-0">Plugins</h2>
-            <button type="button" class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#registerPluginModal">
+            <button type="button" class="btn btn-primary" data-feature="plugins" data-bs-toggle="modal" data-bs-target="#registerPluginModal">
               <i class="fas fa-plus"></i> Register Plugin
             </button>
           </div>
@@ -251,11 +251,11 @@
       } else {
         actionsHtml = '<div class="btn-group" role="group">';
         if (plugin.source_type === 'url' || plugin.source_type === 'local') {
-          actionsHtml += '<button type="button" class="btn btn-sm btn-primary" onclick="reloadPlugin(\'' +
+          actionsHtml += '<button type="button" class="btn btn-sm btn-primary" data-feature="plugins" onclick="reloadPlugin(\'' +
             escapeHtml(plugin.name) + '\')" title="Reload from source" data-bs-toggle="tooltip" data-bs-placement="top">' +
             '<i class="fas fa-sync-alt"></i></button>';
         }
-        actionsHtml += '<button type="button" class="btn btn-sm btn-danger" onclick="confirmDeletePlugin(\'' +
+        actionsHtml += '<button type="button" class="btn btn-sm btn-danger" data-feature="plugins" onclick="confirmDeletePlugin(\'' +
           escapeHtml(plugin.name) + '\', ' + (plugin.running_count || 0) + ')" title="Delete" data-bs-toggle="tooltip" data-bs-placement="top">' +
           '<i class="fas fa-trash"></i></button>';
         actionsHtml += '</div>';

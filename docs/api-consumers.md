@@ -60,7 +60,7 @@ The token's `services` claim must allow `spamoor`. Basic access is read-only: ev
 | `clients` | `PUT /api/client/{index}/group`, `/enabled`, `/name`, `/type` |
 | `pprof` | `/debug/pprof/*` |
 
-Reads need no feature. Most are served without a token (spammer list and details, clients, pending transactions, graphs, library index, plugins, audit log); logs, export and SSE streams need a valid token with basic `spamoor` access. A valid token without the feature gets a `403`. A token without a `services` claim, as issued by an authenticatoor without grants, has every feature.
+Reads need no feature. The spammer list and its event stream, scenarios, version, clients (without RPC hosts), pending transactions (without the raw transaction), the graphs dashboard and stream and the library index are served without a token. Spammer details, effective config, logs and the log stream, scenario configs, export, per-spammer graph time series, the plugin list and the audit log need a valid token with basic `spamoor` access. A valid token without the feature gets a `403`, and the web UI hides the controls of features the login lacks. A token without a `services` claim, as issued by an authenticatoor without grants, has every feature.
 
 ## Spammer Management
 
