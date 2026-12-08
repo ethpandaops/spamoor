@@ -1,0 +1,65 @@
+;;; LeanAccount — EIP-8141 frame account authenticated with a leanSPHINCS signature.
+;;;
+;;; The account never sees a signature. A transaction proves the claim
+;;; (LEANSPHINCS_VERIFIER, public key, signature hash) in a leading PROOF frame, which the
+;;; protocol verifies before any other frame runs, and the VERIFY frame only asks whether
+;;; that claim was proven for the key this account stores:
+;;;
+;;;     frame 0: PROOF   target=0x81a3  data = PK.seed || PK.root || bytes32(0) || signature
+;;;     frame n: VERIFY  target=<this>  data = ""
+;;;     ...                                                      <- user operations
+;;;
+;;; Storage (one slot, forever):
+;;;     slot 0     PK.seed || PK.root
+;;;
+;;; The code holds no key, so every account shares it and EIP-8298 can adopt it. It has no
+;;; SETCODEFROM instruction: an account that runs it keeps it.
+;;;
+;;; A call whose caller is not ENTRY_POINT (0xaa) is a plain call and succeeds, so value
+;;; transfers to the account work. So does a frame that is not a VERIFY frame.
+;;;
+;;; Instructions the assembler does not know are emitted with #bytes:
+;;;   0xaa APPROVE  0xb0 TXPARAM  0xb3 FRAMEPARAM  0xb4 HASCLAIM
+
+	caller
+	push 0xaa
+	eq
+	push @frame
+	jumpi
+	stop
+
+frame:
+	;; mode = FRAMEPARAM(TXPARAM(CURRENT_FRAME_INDEX), MODE)
+	push 0x02
+	push 0x0a
+	#bytes 0xb0
+	#bytes 0xb3
+	push 1                  ; VERIFY
+	eq
+	push @verify
+	jumpi
+	stop
+
+verify:
+	;; HASCLAIM(verifier, key, msg), operands listed from the top of the stack
+	push 0x08               ; TXPARAM_SIG_HASH
+	#bytes 0xb0
+	push 0
+	sload
+	push 0x81a3             ; LEANSPHINCS_VERIFIER
+	#bytes 0xb4
+	push @approve
+	jumpi
+	push 0
+	push 0
+	revert
+
+approve:
+	;; APPROVE(offset, length, scope) with the scope the frame allows
+	push 0x06               ; FRAMEPARAM_ALLOWED_SCOPE
+	push 0x0a
+	#bytes 0xb0
+	#bytes 0xb3
+	push 0
+	push 0
+	#bytes 0xaa

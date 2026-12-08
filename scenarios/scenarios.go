@@ -28,6 +28,7 @@ import (
 	"github.com/ethpandaops/spamoor/scenarios/factorydeploytx"
 	"github.com/ethpandaops/spamoor/scenarios/frametx"
 	frametxfuzz "github.com/ethpandaops/spamoor/scenarios/frametx-fuzz"
+	frametxlean "github.com/ethpandaops/spamoor/scenarios/frametx-lean"
 	"github.com/ethpandaops/spamoor/scenarios/gasburnertx"
 	"github.com/ethpandaops/spamoor/scenarios/geastx"
 	replayeest "github.com/ethpandaops/spamoor/scenarios/replay-eest"
@@ -65,6 +66,7 @@ var nativeScenarioCategories = []*scenario.Category{
 			&eoatx.ScenarioDescriptor,
 			&frametx.ScenarioDescriptor,
 			&frametxfuzz.ScenarioDescriptor,
+			&frametxlean.ScenarioDescriptor,
 			&erc20tx.ScenarioDescriptor,
 			&erc4337.ScenarioDescriptor,
 			&erc721tx.ScenarioDescriptor,
