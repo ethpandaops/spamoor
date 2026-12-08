@@ -35,6 +35,7 @@
     tooltipDict: tooltipDict,
     getAuthToken: getAuthToken,
     isAuthenticated: isAuthenticated,
+    hasFeature: hasFeature,
     authFetch: authFetch,
     authState: authState,
   };
@@ -161,6 +162,12 @@
       }
     });
 
+    // Hide the controls of features this login has no grant for: the
+    // stylesheet hides [data-feature="x"] under body.no-feature-x.
+    FEATURES.forEach(function(feature) {
+      document.body.classList.toggle('no-feature-' + feature, !hasFeature(feature));
+    });
+
     // Dispatch event for other scripts to listen
     window.dispatchEvent(new CustomEvent('authStateChanged', { detail: authState }));
   }
@@ -181,6 +188,25 @@
   function isAuthenticated() {
     if (authState.authDisabled) return true;
     return !!authState.isAuthenticated;
+  }
+
+  // Features of spamoor that need a grant (see webui/handlers/auth).
+  var FEATURES = ['write', 'plugins', 'wallet', 'clients'];
+
+  // Whether the login may use a feature, to decide what the UI shows; the
+  // API enforces it. Mirrors the server: open mode and a token without a
+  // "services" claim have every feature, otherwise the auth client
+  // evaluates the claim. A client from an authenticatoor that predates
+  // grants cannot answer, so the controls stay and the API decides.
+  function hasFeature(feature) {
+    if (isOpenMode()) return true;
+    var client = authClient();
+    if (!client || !authState.isAuthenticated) return false;
+    if (typeof client.hasFeature !== 'function' || typeof client.getClaims !== 'function') return true;
+    var claims = client.getClaims();
+    if (!claims) return false;
+    if (claims.services == null || claims.services === '') return true;
+    return client.hasFeature('spamoor', feature);
   }
 
   // Fetch with a fresh bearer token attached (resolved per request from

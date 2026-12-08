@@ -50,3 +50,11 @@ nav .theme-selector .theme-navicon {
         max-width: 1520px;
     }
 }
+
+/* controls of features the login has no grant for (see spamoor.js) */
+body.no-feature-write [data-feature="write"],
+body.no-feature-plugins [data-feature="plugins"],
+body.no-feature-wallet [data-feature="wallet"],
+body.no-feature-clients [data-feature="clients"] {
+    display: none !important;
+}

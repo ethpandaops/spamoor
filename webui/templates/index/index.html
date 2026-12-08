@@ -26,15 +26,15 @@
               <li><a class="dropdown-item" href="#" onclick="massExport()">
                 <i class="fas fa-download me-2"></i>Export Selected
               </a></li>
-              <li><hr class="dropdown-divider"></li>
-              <li><a class="dropdown-item" href="#" onclick="massStart()">
+              <li data-feature="write"><hr class="dropdown-divider"></li>
+              <li data-feature="write"><a class="dropdown-item" href="#" onclick="massStart()">
                 <i class="fas fa-play me-2"></i>Start Selected
               </a></li>
-              <li><a class="dropdown-item" href="#" onclick="massStop()">
+              <li data-feature="write"><a class="dropdown-item" href="#" onclick="massStop()">
                 <i class="fas fa-stop me-2"></i>Stop Selected
               </a></li>
-              <li><hr class="dropdown-divider"></li>
-              <li><a class="dropdown-item text-danger" href="#" onclick="massDelete()">
+              <li data-feature="write"><hr class="dropdown-divider"></li>
+              <li data-feature="write"><a class="dropdown-item text-danger" href="#" onclick="massDelete()">
                 <i class="fas fa-trash me-2"></i>Delete Selected
               </a></li>
             </ul>
@@ -42,7 +42,7 @@
         </div>
       </div>
 
-      <div class="d-flex gap-2 d-none" data-auth-required>
+      <div class="d-flex gap-2 d-none" data-auth-required data-feature="write">
         <button class="btn btn-outline-primary" onclick="openCreateGroup()">
           <i class="fas fa-layer-group"></i> Create Group
         </button>
@@ -347,7 +347,7 @@
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-          <button type="button" class="btn btn-primary" onclick="submitEditSpammer()">Save Changes</button>
+          <button type="button" class="btn btn-primary" data-feature="write" onclick="submitEditSpammer()">Save Changes</button>
         </div>
       </div>
     </div>
@@ -432,7 +432,7 @@
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-          <button type="button" class="btn btn-primary" id="groupSaveBtn" onclick="submitGroup()">Create Group</button>
+          <button type="button" class="btn btn-primary" id="groupSaveBtn" data-feature="write" onclick="submitGroup()">Create Group</button>
         </div>
       </div>
     </div>
@@ -547,11 +547,11 @@
         </button>
         <div class="btn-group">
           {{ if or (eq .Status 0) (eq .Status 2) (eq .Status 3) }}
-            <button class="btn btn-sm btn-success spammer-toggle-btn" onclick="startSpammer({{ .ID }})" title="Start Spammer" data-bs-toggle="tooltip" data-bs-placement="top">
+            <button class="btn btn-sm btn-success spammer-toggle-btn" data-feature="write" onclick="startSpammer({{ .ID }})" title="Start Spammer" data-bs-toggle="tooltip" data-bs-placement="top">
               <i class="fas fa-play"></i>
             </button>
           {{ else }}
-            <button class="btn btn-sm btn-warning spammer-toggle-btn" onclick="pauseSpammer({{ .ID }})" title="Pause Spammer" data-bs-toggle="tooltip" data-bs-placement="top">
+            <button class="btn btn-sm btn-warning spammer-toggle-btn" data-feature="write" onclick="pauseSpammer({{ .ID }})" title="Pause Spammer" data-bs-toggle="tooltip" data-bs-placement="top">
               <i class="fas fa-pause"></i>
             </button>
           {{ end }}
@@ -559,23 +559,23 @@
             <i class="fas fa-edit"></i>
           </button>
           {{ if gt .GroupID 0 }}
-            <button class="btn btn-sm btn-danger" onclick="deleteSpammer({{ .ID }})" title="Delete Spammer" data-bs-toggle="tooltip" data-bs-placement="top">
+            <button class="btn btn-sm btn-danger" data-feature="write" onclick="deleteSpammer({{ .ID }})" title="Delete Spammer" data-bs-toggle="tooltip" data-bs-placement="top">
               <i class="fas fa-trash"></i>
             </button>
             <ul class="dropdown-menu dropdown-menu-end">
-              <li><a class="dropdown-item member-reclaim-item{{ if eq .Status 1 }} disabled{{ end }}" href="#" onclick="reclaimFunds({{ .ID }}); return false;"><i class="fas fa-money-bill-wave me-2"></i>Reclaim funds</a></li>
+              <li><a class="dropdown-item member-reclaim-item{{ if eq .Status 1 }} disabled{{ end }}" href="#" data-feature="write" onclick="reclaimFunds({{ .ID }}); return false;"><i class="fas fa-money-bill-wave me-2"></i>Reclaim funds</a></li>
               <li><a class="dropdown-item" href="#" onclick="showEffectiveConfig({{ .ID }}); return false;"><i class="fas fa-eye me-2"></i>View effective config</a></li>
-              <li><hr class="dropdown-divider"></li>
-              <li><a class="dropdown-item text-warning" href="#" onclick="removeFromGroup({{ .ID }}); return false;"><i class="fas fa-unlink me-2"></i>Remove from group</a></li>
+              <li data-feature="write"><hr class="dropdown-divider"></li>
+              <li><a class="dropdown-item text-warning" href="#" data-feature="write" onclick="removeFromGroup({{ .ID }}); return false;"><i class="fas fa-unlink me-2"></i>Remove from group</a></li>
             </ul>
             <button type="button" class="btn btn-sm btn-secondary" style="width: 32px;" data-bs-toggle="dropdown" aria-expanded="false" title="More">
               <i class="fas fa-ellipsis-v"></i>
             </button>
           {{ else }}
-            <button class="btn btn-sm btn-info spammer-reclaim-btn" {{ if eq .Status 1 }}disabled="disabled"{{ end }} onclick="reclaimFunds({{ .ID }})" title="Reclaim Funds" data-bs-toggle="tooltip" data-bs-placement="top">
+            <button class="btn btn-sm btn-info spammer-reclaim-btn" {{ if eq .Status 1 }}disabled="disabled"{{ end }} data-feature="write" onclick="reclaimFunds({{ .ID }})" title="Reclaim Funds" data-bs-toggle="tooltip" data-bs-placement="top">
               <i class="fas fa-money-bill-wave"></i>
             </button>
-            <button class="btn btn-sm btn-danger" onclick="deleteSpammer({{ .ID }})" title="Delete Spammer" data-bs-toggle="tooltip" data-bs-placement="top">
+            <button class="btn btn-sm btn-danger" data-feature="write" onclick="deleteSpammer({{ .ID }})" title="Delete Spammer" data-bs-toggle="tooltip" data-bs-placement="top">
               <i class="fas fa-trash"></i>
             </button>
           {{ end }}
@@ -623,24 +623,24 @@
         <span style="display:inline-block; width: 31px;"></span>
         <div class="btn-group">
           {{ if or (eq .Status 0) (eq .Status 2) (eq .Status 3) }}
-            <button class="btn btn-sm btn-success" onclick="startGroup({{ .ID }})" title="Start Group" data-bs-toggle="tooltip" data-bs-placement="top">
+            <button class="btn btn-sm btn-success" data-feature="write" onclick="startGroup({{ .ID }})" title="Start Group" data-bs-toggle="tooltip" data-bs-placement="top">
               <i class="fas fa-play"></i>
             </button>
           {{ else }}
-            <button class="btn btn-sm btn-warning" onclick="pauseGroup({{ .ID }})" title="Pause Group" data-bs-toggle="tooltip" data-bs-placement="top">
+            <button class="btn btn-sm btn-warning" data-feature="write" onclick="pauseGroup({{ .ID }})" title="Pause Group" data-bs-toggle="tooltip" data-bs-placement="top">
               <i class="fas fa-pause"></i>
             </button>
           {{ end }}
-          <button class="btn btn-sm btn-outline-primary" onclick="addMemberToGroup({{ .ID }})" title="Add Member" data-bs-toggle="tooltip" data-bs-placement="top">
+          <button class="btn btn-sm btn-outline-primary" data-feature="write" onclick="addMemberToGroup({{ .ID }})" title="Add Member" data-bs-toggle="tooltip" data-bs-placement="top">
             <i class="fas fa-plus"></i>
           </button>
           <button class="btn btn-sm btn-primary" onclick="editGroup({{ .ID }})" title="Edit Group" data-bs-toggle="tooltip" data-bs-placement="top">
             <i class="fas fa-edit"></i>
           </button>
-          <button class="btn btn-sm btn-info" onclick="reclaimFunds({{ .ID }})" title="Reclaim Group Funds" data-bs-toggle="tooltip" data-bs-placement="top">
+          <button class="btn btn-sm btn-info" data-feature="write" onclick="reclaimFunds({{ .ID }})" title="Reclaim Group Funds" data-bs-toggle="tooltip" data-bs-placement="top">
             <i class="fas fa-money-bill-wave"></i>
           </button>
-          <button class="btn btn-sm btn-danger" onclick="deleteGroup({{ .ID }})" title="Delete Group" data-bs-toggle="tooltip" data-bs-placement="top">
+          <button class="btn btn-sm btn-danger" data-feature="write" onclick="deleteGroup({{ .ID }})" title="Delete Group" data-bs-toggle="tooltip" data-bs-placement="top">
             <i class="fas fa-trash"></i>
           </button>
         </div>
@@ -2393,23 +2393,23 @@ function spammerRowInner(e) {
     ? `<span class="badge bg-secondary ms-1" title="weight">w:${e.weight || 0}</span>${e.enabled === false ? '<span class="badge bg-warning text-dark ms-1">disabled</span>' : ''}`
     : '';
   const toggleBtn = running
-    ? `<button class="btn btn-sm btn-warning spammer-toggle-btn" onclick="pauseSpammer(${e.id})" title="Pause Spammer" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-pause"></i></button>`
-    : `<button class="btn btn-sm btn-success spammer-toggle-btn" onclick="startSpammer(${e.id})" title="Start Spammer" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-play"></i></button>`;
+    ? `<button class="btn btn-sm btn-warning spammer-toggle-btn" data-feature="write" onclick="pauseSpammer(${e.id})" title="Pause Spammer" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-pause"></i></button>`
+    : `<button class="btn btn-sm btn-success spammer-toggle-btn" data-feature="write" onclick="startSpammer(${e.id})" title="Start Spammer" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-play"></i></button>`;
   let tail;
   if (isMember) {
     tail = `
-      <button class="btn btn-sm btn-danger" onclick="deleteSpammer(${e.id})" title="Delete Spammer" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-trash"></i></button>
+      <button class="btn btn-sm btn-danger" data-feature="write" onclick="deleteSpammer(${e.id})" title="Delete Spammer" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-trash"></i></button>
       <ul class="dropdown-menu dropdown-menu-end">
-        <li><a class="dropdown-item member-reclaim-item${running ? ' disabled' : ''}" href="#" onclick="reclaimFunds(${e.id}); return false;"><i class="fas fa-money-bill-wave me-2"></i>Reclaim funds</a></li>
+        <li><a class="dropdown-item member-reclaim-item${running ? ' disabled' : ''}" href="#" data-feature="write" onclick="reclaimFunds(${e.id}); return false;"><i class="fas fa-money-bill-wave me-2"></i>Reclaim funds</a></li>
         <li><a class="dropdown-item" href="#" onclick="showEffectiveConfig(${e.id}); return false;"><i class="fas fa-eye me-2"></i>View effective config</a></li>
-        <li><hr class="dropdown-divider"></li>
-        <li><a class="dropdown-item text-warning" href="#" onclick="removeFromGroup(${e.id}); return false;"><i class="fas fa-unlink me-2"></i>Remove from group</a></li>
+        <li data-feature="write"><hr class="dropdown-divider"></li>
+        <li><a class="dropdown-item text-warning" href="#" data-feature="write" onclick="removeFromGroup(${e.id}); return false;"><i class="fas fa-unlink me-2"></i>Remove from group</a></li>
       </ul>
       <button type="button" class="btn btn-sm btn-secondary" style="width: 32px;" data-bs-toggle="dropdown" aria-expanded="false" title="More"><i class="fas fa-ellipsis-v"></i></button>`;
   } else {
     tail = `
-      <button class="btn btn-sm btn-info spammer-reclaim-btn"${running ? ' disabled="disabled"' : ''} onclick="reclaimFunds(${e.id})" title="Reclaim Funds" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-money-bill-wave"></i></button>
-      <button class="btn btn-sm btn-danger" onclick="deleteSpammer(${e.id})" title="Delete Spammer" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-trash"></i></button>`;
+      <button class="btn btn-sm btn-info spammer-reclaim-btn"${running ? ' disabled="disabled"' : ''} data-feature="write" onclick="reclaimFunds(${e.id})" title="Reclaim Funds" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-money-bill-wave"></i></button>
+      <button class="btn btn-sm btn-danger" data-feature="write" onclick="deleteSpammer(${e.id})" title="Delete Spammer" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-trash"></i></button>`;
   }
   return `
     <td class="auth-required-column"><input type="checkbox" class="form-check-input spammer-checkbox" data-spammer-id="${e.id}" onchange="updateMassActions()"></td>
@@ -2444,8 +2444,8 @@ function groupHeaderInner(e, count) {
   }
   if (e.auto_restart_failed) summary += '<small class="text-muted d-block"><i class="fas fa-redo me-1"></i>auto-restart</small>';
   const toggleBtn = running
-    ? `<button class="btn btn-sm btn-warning" onclick="pauseGroup(${e.id})" title="Pause Group" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-pause"></i></button>`
-    : `<button class="btn btn-sm btn-success" onclick="startGroup(${e.id})" title="Start Group" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-play"></i></button>`;
+    ? `<button class="btn btn-sm btn-warning" data-feature="write" onclick="pauseGroup(${e.id})" title="Pause Group" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-pause"></i></button>`
+    : `<button class="btn btn-sm btn-success" data-feature="write" onclick="startGroup(${e.id})" title="Start Group" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-play"></i></button>`;
   return `
     <td class="auth-required-column"><input type="checkbox" class="form-check-input spammer-checkbox" data-spammer-id="${e.id}" data-is-group="true" onchange="updateMassActions()"></td>
     <td>${e.id}</td>
@@ -2463,10 +2463,10 @@ function groupHeaderInner(e, count) {
         <span style="display:inline-block; width: 31px;"></span>
         <div class="btn-group">
           ${toggleBtn}
-          <button class="btn btn-sm btn-outline-primary" onclick="addMemberToGroup(${e.id})" title="Add Member" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-plus"></i></button>
+          <button class="btn btn-sm btn-outline-primary" data-feature="write" onclick="addMemberToGroup(${e.id})" title="Add Member" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-plus"></i></button>
           <button class="btn btn-sm btn-primary" onclick="editGroup(${e.id})" title="Edit Group" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-edit"></i></button>
-          <button class="btn btn-sm btn-info" onclick="reclaimFunds(${e.id})" title="Reclaim Group Funds" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-money-bill-wave"></i></button>
-          <button class="btn btn-sm btn-danger" onclick="deleteGroup(${e.id})" title="Delete Group" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-trash"></i></button>
+          <button class="btn btn-sm btn-info" data-feature="write" onclick="reclaimFunds(${e.id})" title="Reclaim Group Funds" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-money-bill-wave"></i></button>
+          <button class="btn btn-sm btn-danger" data-feature="write" onclick="deleteGroup(${e.id})" title="Delete Group" data-bs-toggle="tooltip" data-bs-placement="top"><i class="fas fa-trash"></i></button>
         </div>
       </div>
     </td>`;
