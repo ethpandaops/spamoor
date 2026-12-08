@@ -34,6 +34,7 @@ import (
 	replayeest "github.com/ethpandaops/spamoor/scenarios/replay-eest"
 	safemultisig "github.com/ethpandaops/spamoor/scenarios/safe-multisig"
 	seaporttrades "github.com/ethpandaops/spamoor/scenarios/seaport-trades"
+	"github.com/ethpandaops/spamoor/scenarios/selfdelegate"
 	"github.com/ethpandaops/spamoor/scenarios/setcodetx"
 	erc20bloater "github.com/ethpandaops/spamoor/scenarios/statebloat/erc20_bloater"
 	"github.com/ethpandaops/spamoor/scenarios/storagerefundtx"
@@ -75,6 +76,7 @@ var nativeScenarioCategories = []*scenario.Category{
 			&gasburnertx.ScenarioDescriptor,
 			&safemultisig.ScenarioDescriptor,
 			&seaporttrades.ScenarioDescriptor,
+			&selfdelegate.ScenarioDescriptor,
 			&setcodetx.ScenarioDescriptor,
 			&storagerefundtx.ScenarioDescriptor,
 			&txfuzz.ScenarioDescriptor,
