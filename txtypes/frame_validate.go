@@ -145,13 +145,13 @@ func (tx *FrameTx) validateExpiryFrames() error {
 // most MaxNonceKeys strictly increasing keys are allowed, and the single-use sequence
 // needs a non-empty key set.
 func (tx *FrameTx) validateNonce() error {
+	if len(tx.NonceKeys) == 0 && tx.NonceSeq == MaxNonceSeq {
+		return fmt.Errorf("%w: nonce must be below 2^64-1 without nonce keys", ErrInvalidFrameTx)
+	}
+
 	if !tx.HasKeyedNonces() {
 		if len(tx.NonceKeys) > 0 {
 			return fmt.Errorf("%w: nonce keys must be empty without the EIP-8250 extension", ErrInvalidFrameTx)
-		}
-
-		if tx.NonceSeq == MaxNonceSeq {
-			return fmt.Errorf("%w: nonce must be below 2^64-1", ErrInvalidFrameTx)
 		}
 
 		return nil
@@ -169,10 +169,6 @@ func (tx *FrameTx) validateNonce() error {
 		if i > 0 && key.Cmp(tx.NonceKeys[i-1]) <= 0 {
 			return fmt.Errorf("%w: nonce keys must be strictly increasing", ErrInvalidFrameTx)
 		}
-	}
-
-	if len(tx.NonceKeys) == 0 && tx.NonceSeq == MaxNonceSeq {
-		return fmt.Errorf("%w: the single-use nonce sequence needs a non-empty key set", ErrInvalidFrameTx)
 	}
 
 	return nil

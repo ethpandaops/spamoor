@@ -279,16 +279,12 @@ func TestFrameIntrinsicGas(t *testing.T) {
 	want += StandardTokenCost * (1 + 4 + 4 + 1)
 	// The user op carries value to a foreign target.
 	want += TxValueCost
-	// The envelope extension prices its own encoding as transaction data. The default
-	// empty key set encodes as rlp([]) || rlp(0) = c0 80: two non-zero bytes.
-	extensionTokens := uint64(2 * 4)
-	want += StandardTokenCost * extensionTokens
 
 	if got := tx.IntrinsicGas(); got != want {
 		t.Fatalf("intrinsic gas = %d, want %d", got, want)
 	}
 
-	floorTokensTotal := uint64(len(proofFrame.Data)+len(data))*StandardTokenCost + extensionTokens
+	floorTokensTotal := uint64(len(proofFrame.Data)+len(data)) * StandardTokenCost
 	wantFloor := uint64(12_000+3*475) + TxValueCost + TotalCostFloorPerToken*floorTokensTotal
 
 	if got := tx.CalldataFloorGas(); got != wantFloor {
@@ -328,7 +324,7 @@ func TestFrameIntrinsicGas(t *testing.T) {
 func TestFrameKeyedNonceAccessCost(t *testing.T) {
 	sender := common.HexToAddress("0xaaaa000000000000000000000000000000000001")
 	newTx := func() *FrameTx {
-		return NewFrameTx(testChainID, sender, 0,
+		return NewFrameTxWithExtensions(FrameExtKeyedNonces, testChainID, sender, 0,
 			FrameFees{GasFeeCap: uint256.NewInt(1e9)},
 			[]*Frame{
 				Secp256k1ProofFrame(sender),
@@ -938,10 +934,27 @@ func TestFrameEnvelopeShapes(t *testing.T) {
 			if len(back.NonceKeys) != len(shape.nonceKeys) {
 				t.Fatalf("nonce keys length = %d, want %d", len(back.NonceKeys), len(shape.nonceKeys))
 			}
+
+			// Restore chain extensions for gas checks: empty nonce_keys is wire-identical
+			// between base EIP-8141 and EIP-8250, so callers set Extensions from chain
+			// support before computing EIP-8250 gas on an empty-key decoded transaction.
+			back.Extensions = shape.extensions
+
+			if back.IntrinsicGas() != inner.IntrinsicGas() {
+				t.Fatalf("intrinsic gas = %d, want %d", back.IntrinsicGas(), inner.IntrinsicGas())
+			}
+
+			if back.CalldataFloorGas() != inner.CalldataFloorGas() {
+				t.Fatalf("calldata floor gas = %d, want %d", back.CalldataFloorGas(), inner.CalldataFloorGas())
+			}
+
+			if back.MaxGas() != inner.MaxGas() {
+				t.Fatalf("max gas = %d, want %d", back.MaxGas(), inner.MaxGas())
+			}
 		})
 	}
 
-	// Pre-EIPs#12852 6-field payloads (without nonce_keys) must be rejected.
+	// Pre-EIPs#12852 6-field payloads (without nonce_keys) and 8-field payloads must be rejected.
 	legacySixField, err := rlp.EncodeToBytes([]any{
 		testChainID,
 		uint64(7),
@@ -956,6 +969,24 @@ func TestFrameEnvelopeShapes(t *testing.T) {
 
 	if _, err := DecodeTx(append([]byte{FrameTxType}, legacySixField...)); err == nil {
 		t.Fatal("legacy 6-field payload without nonce_keys was accepted")
+	}
+
+	extraEightField, err := rlp.EncodeToBytes([]any{
+		testChainID,
+		[]*uint256.Int{},
+		uint64(7),
+		sender,
+		[]*Frame{Secp256k1ProofFrame(sender), SelfVerifyFrame(FrameLimits{Execution: 5_000})},
+		&frameFeeBudget{MaxFee: uint256.NewInt(1e15), GasTipCap: uint256.NewInt(1)},
+		[]common.Hash{},
+		uint64(0),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := DecodeTx(append([]byte{FrameTxType}, extraEightField...)); err == nil {
+		t.Fatal("8-field payload with trailing element was accepted")
 	}
 }
 

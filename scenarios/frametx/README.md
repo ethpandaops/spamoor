@@ -88,21 +88,17 @@ run. Use `--verify-frames=false` to send load without checking.
 - `--log-txs` - Log all submitted transactions
 - `--timeout` - Scenario timeout, e.g. `1h` or `30m`
 
-## Envelope shapes
+## Protocol extensions
 
-EIP-8141's payload is amended by EIP-8250, so a chain may run either shape and encoding the
-wrong one fails to decode entirely:
+EIP-8141 reserves `nonce_keys` as an empty list in the 7-field payload (`[chain_id, nonce_keys, nonce, sender, frames, fees, blob_versioned_hashes]`), so base EIP-8141 and EIP-8250 share the same wire layout and signature hash. `--envelope` selects which extension rules and gas pricing apply:
 
-| `--envelope` | payload | fields |
+| `--envelope` | extensions | fields |
 |---|---|---|
-| `base` | EIP-8141 alone, scalar nonce | 7 |
-| `keyed` | + EIP-8250 keyed nonces | 8 |
-| `full` | every extension, currently the same as `keyed` | 8 |
+| `base` | EIP-8141 alone (`nonce_keys == []`) | 7 |
+| `keyed` | + EIP-8250 keyed nonces and nonce-calldata pricing | 7 |
+| `full` | every extension, currently the same as `keyed` | 7 |
 
-`auto`, the default, probes the chain at startup and reports which shape it found. Set it
-explicitly to exercise a shape the chain would not otherwise receive. EIP-8272 recent roots do
-not change the envelope: they are verified by an ordinary `VERIFY` frame calling the recent root
-contract, which `frametx-fuzz` exercises.
+`auto`, the default, probes the chain's predeploys at startup and selects the active extension set. EIP-8272 recent roots are verified by an ordinary `VERIFY` frame calling the recent root contract, which `frametx-fuzz` exercises.
 
 ## Gas budgets
 

@@ -107,7 +107,7 @@ const (
 	FrameExtKeyedNonces FrameExtensions = 1 << iota
 )
 
-// FrameExtAll enables every envelope extension, the shape current devnets run.
+// FrameExtAll enables every frame protocol extension.
 const FrameExtAll = FrameExtKeyedNonces
 
 // Has reports whether every extension in want is present.
@@ -205,7 +205,10 @@ type FrameTx struct {
 	BlobHashes []common.Hash
 
 	// Extensions selects active protocol extensions (such as EIP-8250 keyed nonces).
-	// It is not itself encoded.
+	// It is not encoded on the wire. Because base EIP-8141 and EIP-8250 share the same
+	// 7-field layout when NonceKeys is empty, decoding an empty-key payload yields
+	// Extensions == 0 (base EIP-8141); callers computing EIP-8250 gas on a decoded
+	// transaction for an EIP-8250 chain must set Extensions from chain capability.
 	Extensions FrameExtensions `rlp:"-"`
 
 	// Sidecar is wire-only data, excluded from the canonical encoding and the hash.
@@ -260,12 +263,10 @@ func (tx *FrameTx) envelopeWith(frames any) []any {
 
 // decodeEnvelope parses the 7-field EIP-8141 payload. Non-empty nonce_keys mark the
 // transaction as using EIP-8250 keyed nonces; an empty nonce_keys list leaves
-// Extensions cleared (base EIP-8141).
+// Extensions cleared (base EIP-8141), because base EIP-8141 and EIP-8250 produce
+// identical wire bytes when nonce_keys is empty. Callers computing EIP-8250 gas on an
+// empty-key decoded transaction must set Extensions from chain support.
 func (tx *FrameTx) decodeEnvelope(b []byte) error {
-	if err := validateEnvelopeShape(b); err != nil {
-		return err
-	}
-
 	var env frameEnvelope
 	if err := rlp.DecodeBytes(b, &env); err != nil {
 		return err
@@ -306,43 +307,6 @@ func (tx *FrameTx) decodeFees(b []byte) error {
 	}
 
 	tx.Fees = FrameFees{MaxFee: fees.MaxFee, GasTipCap: fees.GasTipCap}
-
-	return nil
-}
-
-// validateEnvelopeShape checks that the payload is a 7-field RLP list whose second
-// element is the nonce_keys list.
-func validateEnvelopeShape(b []byte) error {
-	content, _, err := rlp.SplitList(b)
-	if err != nil {
-		return err
-	}
-
-	count := 0
-	secondKind := rlp.Byte
-	rest := content
-
-	for len(rest) > 0 {
-		kind, _, next, err := rlp.Split(rest)
-		if err != nil {
-			return err
-		}
-
-		if count == 1 {
-			secondKind = kind
-		}
-
-		count++
-		rest = next
-	}
-
-	if count != 7 {
-		return fmt.Errorf("%w: envelope has %d fields, expected 7", ErrInvalidFrameTx, count)
-	}
-
-	if secondKind != rlp.List {
-		return fmt.Errorf("%w: seven-field envelope whose second element is not a nonce key list", ErrInvalidFrameTx)
-	}
 
 	return nil
 }
@@ -603,8 +567,7 @@ func (tx *FrameTx) GetStateGas() uint64 {
 	return total
 }
 
-// EncodePayload writes the canonical payload, without the blob sidecar, in the shape
-// the transaction's extensions select.
+// EncodePayload writes the canonical 7-field payload without the blob sidecar.
 func (tx *FrameTx) EncodePayload(w *bytes.Buffer) error {
 	return rlp.Encode(w, tx.envelope())
 }
@@ -777,9 +740,8 @@ func (tx *FrameTx) keyedNonceAccessCost() uint64 {
 	return saturatingMul(uint64(len(tx.NonceKeys)), KeyedNonceAccessCost)
 }
 
-// extensionCalldata returns the encoding the envelope extension prices as transaction
-// data: EIP-8250's nonce fields, rlp(nonce_keys) || rlp(nonce_seq). The single-use
-// sequence is exempt (EIPs#12534).
+// extensionCalldata returns the encoding EIP-8250 prices as transaction data:
+// rlp(nonce_keys) || rlp(nonce_seq). The single-use sequence is exempt (EIPs#12534).
 func (tx *FrameTx) extensionCalldata() []byte {
 	if !tx.Extensions.Has(FrameExtKeyedNonces) {
 		return nil
@@ -810,8 +772,8 @@ func (tx *FrameTx) CalldataFloorGas() uint64 {
 		tokens = saturatingAdd(tokens, floorTokens(frame.Data))
 	}
 
-	// The envelope extension prices its own encoding alongside the other transaction
-	// data: weighted tokens in the intrinsic cost, flat floor tokens here.
+	// EIP-8250 prices its nonce encoding alongside the other transaction data:
+	// weighted tokens in the intrinsic cost, flat floor tokens here.
 	tokens = saturatingAdd(tokens, floorTokens(tx.extensionCalldata()))
 
 	gas := saturatingAdd(uint64(FrameTxIntrinsicCost), saturatingMul(uint64(len(tx.Frames)), FrameTxPerFrameCost))
@@ -1088,7 +1050,6 @@ func (tx *FrameTx) DecodeJSONTx(fields *JSONTxFields) error {
 // reads back. A frame transaction has no single recipient, so "to" is dropped.
 func (tx *FrameTx) EncodeJSONTx(fields map[string]any) {
 	delete(fields, "to")
-	delete(fields, "nonce")
 
 	fields["sender"] = tx.Sender
 	fields["chainId"] = (*hexutil.Big)(tx.GetChainID())
@@ -1102,12 +1063,6 @@ func (tx *FrameTx) EncodeJSONTx(fields map[string]any) {
 	}
 
 	fields["nonceKeys"] = nonceKeys
-
-	if tx.HasKeyedNonces() {
-		fields["nonceSeq"] = hexutil.Uint64(tx.NonceSeq)
-	} else {
-		fields["nonce"] = hexutil.Uint64(tx.NonceSeq)
-	}
 
 	frames := make([]map[string]any, 0, len(tx.Frames))
 

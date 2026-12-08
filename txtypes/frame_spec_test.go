@@ -20,7 +20,7 @@ func signedKeyedTx(t *testing.T, key *ecdsa.PrivateKey, keys []*uint256.Int, seq
 
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
-	tx := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
+	tx := NewFrameTxWithExtensions(FrameExtKeyedNonces, testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
 		[]*Frame{
 			Secp256k1ProofFrame(sender),
 			SelfVerifyFrame(FrameLimits{Execution: 5_000}),

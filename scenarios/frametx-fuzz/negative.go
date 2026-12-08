@@ -30,6 +30,10 @@ type violation struct {
 	// acceptance is a genuine finding rather than an expected outcome.
 	alwaysInvalid bool
 
+	// skipWhenChainHas skips this violation when the target chain actually supports
+	// the named extensions (even if --envelope pinned a smaller set).
+	skipWhenChainHas txtypes.FrameExtensions
+
 	// apply corrupts the transaction before it is signed.
 	apply func(tx *txtypes.FrameTx) error
 
@@ -289,9 +293,11 @@ var violations = []violation{
 		},
 	},
 	{
-		// Base EIP-8141 reserves nonce_keys as an empty list.
-		name:          "non-empty-nonce-keys",
-		alwaysInvalid: true,
+		// Base EIP-8141 reserves nonce_keys as an empty list. Skip when the chain runs
+		// EIP-8250 (even if --envelope base is pinned), where non-empty keys are valid.
+		name:             "non-empty-nonce-keys",
+		alwaysInvalid:    true,
+		skipWhenChainHas: txtypes.FrameExtKeyedNonces,
 		apply: func(tx *txtypes.FrameTx) error {
 			if tx.HasKeyedNonces() {
 				return errViolationNotApplicable
@@ -373,18 +379,16 @@ var violations = []violation{
 	},
 	{
 		// PROOF frames must set zero flags (EIPs#12848 removed bit 3, PROOF_COMMIT_FLAG).
+		// Mutating frame 0 before signing keeps the sender's signature valid, so only
+		// the flag check can reject the transaction.
 		name:          "proof-with-flags",
 		alwaysInvalid: true,
 		apply: func(tx *txtypes.FrameTx) error {
-			frame := txtypes.ProofFrame(
-				txtypes.Secp256k1Verifier,
-				common.BytesToHash(common.HexToAddress("0xdead").Bytes()),
-				common.HexToHash("0x01"),
-				bytes.Repeat([]byte{0x11}, txtypes.Secp256k1ProofLength),
-				txtypes.ProtocolVerifierEntryGas+txtypes.Secp256k1VerifierGas,
-			)
-			frame.Flags = 0x8
-			tx.Frames = append([]*txtypes.Frame{frame}, tx.Frames...)
+			if tx.ProofCount() == 0 {
+				return errViolationNotApplicable
+			}
+
+			tx.Frames[0].Flags = 0x8
 
 			return nil
 		},
@@ -500,6 +504,10 @@ func (s *Scenario) sendInvalid(ctx context.Context, client *spamoor.Client, resu
 		}
 
 		result.tx.NonceSeq = nonce
+	}
+
+	if violator.skipWhenChainHas != 0 && s.env != nil && s.env.chainExtensions.Has(violator.skipWhenChainHas) {
+		return nil
 	}
 
 	if violator.apply != nil {

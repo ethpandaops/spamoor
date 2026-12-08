@@ -187,17 +187,17 @@ func DefaultCodeVerifyLimits(senderExists bool) FrameLimits {
 	return limits
 }
 
-// NewFrameTx assembles a frame transaction from its parts, filling in the zero values
-// the encoder requires.
+// NewFrameTx assembles a base EIP-8141 frame transaction from its parts, filling in
+// the zero values the encoder requires.
 //
-// It builds the envelope shape current devnets run, with every extension active and
-// the nonce selecting the sender's ordinary account nonce. Use NewFrameTxWithExtensions
-// for a chain running a different combination.
+// It builds the base EIP-8141 transaction (with reserved empty nonce_keys), which
+// round-trips identically through DecodeTx. Use NewFrameTxWithExtensions (or
+// WithNonceKeys) for a chain running EIP-8250 keyed nonces.
 func NewFrameTx(chainID *uint256.Int, sender common.Address, nonce uint64, fees FrameFees, frames []*Frame) *FrameTx {
-	return NewFrameTxWithExtensions(FrameExtAll, chainID, sender, nonce, fees, frames)
+	return NewFrameTxWithExtensions(0, chainID, sender, nonce, fees, frames)
 }
 
-// NewFrameTxWithExtensions assembles a frame transaction in a chosen envelope shape.
+// NewFrameTxWithExtensions assembles a frame transaction with the chosen protocol extensions.
 func NewFrameTxWithExtensions(extensions FrameExtensions, chainID *uint256.Int, sender common.Address, nonce uint64, fees FrameFees, frames []*Frame) *FrameTx {
 	if fees.GasTipCap == nil {
 		fees.GasTipCap = new(uint256.Int)

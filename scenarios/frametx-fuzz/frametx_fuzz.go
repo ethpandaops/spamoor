@@ -143,7 +143,7 @@ func (s *Scenario) Flags(flags *pflag.FlagSet) error {
 	flags.StringVar(&s.options.Recipe, "recipe", ScenarioDefaultOptions.Recipe, "Replay a single recipe, as reported with a finding")
 	flags.StringVar(&s.options.Axes, "axes", ScenarioDefaultOptions.Axes,
 		fmt.Sprintf("Weighted list of dimensions to fuzz, e.g. 'nonces:5,roots:2'. Known axes: %s", strings.Join(axisNamesText(), ", ")))
-	flags.StringVar(&s.options.Envelope, "envelope", ScenarioDefaultOptions.Envelope, "Envelope shape to encode: auto, full, keyed, base")
+	flags.StringVar(&s.options.Envelope, "envelope", ScenarioDefaultOptions.Envelope, "Protocol extension set: auto, full, keyed, base")
 	flags.StringVar(&s.options.AssertFrames, "assert-frames", ScenarioDefaultOptions.AssertFrames, "EIP-7906 ASSERT frames: auto (probe the chain), on, off")
 	flags.Uint64Var(&s.options.MaxFrames, "max-frames", ScenarioDefaultOptions.MaxFrames, "Maximum number of body frames per transaction")
 	flags.Float64Var(&s.options.InvalidRatio, "invalid-ratio", ScenarioDefaultOptions.InvalidRatio,
@@ -293,8 +293,8 @@ func (s *Scenario) setWalletCount() {
 	s.walletPool.SetWalletCount(count)
 }
 
-// parseEnvelope resolves the --envelope option, which pins the payload shape instead of
-// taking the one the chain's predeploys imply.
+// parseEnvelope resolves the --envelope option, which pins the protocol extension set
+// instead of taking the one the chain's predeploys imply.
 func (s *Scenario) parseEnvelope() error {
 	choices := map[string]txtypes.FrameExtensions{
 		"base":  0,
