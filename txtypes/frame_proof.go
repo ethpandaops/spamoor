@@ -12,6 +12,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
+
+	"github.com/ethpandaops/spamoor/txtypes/leansphincs"
 )
 
 // EIP-8141 PROOF frames, as of EIPs#12714@75fa26cc (bogota-devnet-3).
@@ -113,6 +115,15 @@ func ProtocolProofFrame(verifier common.Address, key, msg common.Hash, commit bo
 // tests for.
 func Secp256k1ProofFrame(signer common.Address) *Frame {
 	frame, _ := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(signer.Bytes()), common.Hash{}, false)
+
+	return frame
+}
+
+// LeanSphincsProofFrame builds the unsigned proof frame of a leanSPHINCS signature over
+// the canonical signature hash under publicKey, which an account tests for with
+// HASCLAIM. Sign it with SignProofLeanSphincs.
+func LeanSphincsProofFrame(publicKey common.Hash) *Frame {
+	frame, _ := ProtocolProofFrame(LeanSphincsVerifier, publicKey, common.Hash{}, false)
 
 	return frame
 }
@@ -294,7 +305,7 @@ func proofSigned(frame *Frame) bool {
 
 // SignProofWith fills in the proof of the proof frame at index with sign's signature of
 // the frame's message. It is the hook for schemes this package does not sign itself,
-// such as leanSPHINCS: sign must return a proof of the placeholder's length.
+// such as a contract verifier's: sign must return a proof of the placeholder's length.
 func (tx *FrameTx) SignProofWith(index int, sign func(msg common.Hash) ([]byte, error)) error {
 	digest, err := tx.proofDigest(index)
 	if err != nil {
@@ -365,6 +376,21 @@ func (tx *FrameTx) SignProofP256(index int, key *ecdsa.PrivateKey) error {
 	})
 }
 
+// SignProofLeanSphincs signs the leanSPHINCS proof frame at index with key. It first sets
+// the frame's key to the public key, which the signature hash covers.
+func (tx *FrameTx) SignProofLeanSphincs(index int, key *leansphincs.Key) error {
+	if index < 0 || index >= len(tx.Frames) || !tx.Frames[index].IsProof() || len(tx.Frames[index].Data) < ProofClaimLength {
+		return fmt.Errorf("frame %d is not a proof frame with a claim", index)
+	}
+
+	publicKey := key.PublicKey()
+	copy(tx.Frames[index].Data[:32], publicKey[:])
+
+	return tx.SignProofWith(index, func(msg common.Hash) ([]byte, error) {
+		return key.Sign(msg[:])
+	})
+}
+
 // signProofFrames signs every unsigned secp256k1 proof frame whose key is key's address:
 // explicit-msg frames first, since committed ones change the signature hash.
 func (tx *FrameTx) signProofFrames(key *ecdsa.PrivateKey) error {
@@ -397,9 +423,8 @@ func (tx *FrameTx) signProofFrames(key *ecdsa.PrivateKey) error {
 	return nil
 }
 
-// VerifyProofs checks the claim of every proof frame whose verifier is the secp256k1 or
-// P256 protocol verifier, as a client evaluates them natively. leanSPHINCS proofs and
-// contract verifiers are not checked.
+// VerifyProofs checks the claim of every proof frame whose verifier is a protocol
+// verifier, as a client evaluates them natively. Contract verifiers are not checked.
 func (tx *FrameTx) VerifyProofs() error {
 	sigHash, err := tx.SigHash()
 	if err != nil {
@@ -421,6 +446,10 @@ func (tx *FrameTx) VerifyProofs() error {
 			err = verifySecp256k1Proof(key, msg, proof)
 		case P256Verifier:
 			err = verifyP256Proof(key, msg, proof)
+		case LeanSphincsVerifier:
+			if !leansphincs.Verify(key[:], msg[:], proof) {
+				err = errors.New("leanSPHINCS signature does not verify under the claimed key")
+			}
 		default:
 			continue
 		}
