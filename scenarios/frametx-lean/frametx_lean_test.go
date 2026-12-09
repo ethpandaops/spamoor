@@ -1,13 +1,16 @@
 package frametxlean
 
 import (
+	"bytes"
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/sirupsen/logrus"
 
+	"github.com/ethpandaops/spamoor/scenario"
 	"github.com/ethpandaops/spamoor/scenarios/frametx"
 	"github.com/ethpandaops/spamoor/spamoor"
 	"github.com/ethpandaops/spamoor/txtypes"
@@ -87,5 +90,45 @@ func TestBuildTx(t *testing.T) {
 		if gas := frameTx.MaxGas(); gas < 64*txtypes.LeanSphincsSignatureLength {
 			t.Fatalf("%s: max gas %d is below the floor of the proof", shape.Name, gas)
 		}
+	}
+}
+
+func TestAccountModeRejectsAdopt(t *testing.T) {
+	s := &Scenario{
+		options: ScenarioDefaultOptions,
+		logger:  logrus.NewEntry(logrus.New()),
+	}
+	s.options.AccountMode = "adopt"
+
+	err := s.Init(&scenario.Options{})
+	if err == nil || !strings.Contains(err.Error(), "want deploy or migrate") {
+		t.Fatalf("expected Init to reject dropped adopt mode, got: %v", err)
+	}
+}
+
+func TestExpectedAccountCode(t *testing.T) {
+	template := common.HexToAddress("0x00000000000000000000000000000000000a11ce")
+	runtime, err := accountRuntimeCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sDeploy := &Scenario{options: ScenarioOptions{AccountMode: AccountModeDeploy}, template: template}
+	gotDeploy, err := sDeploy.expectedAccountCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotDeploy, runtime) {
+		t.Fatalf("deploy mode expected runtime code, got %x", gotDeploy)
+	}
+
+	sMigrate := &Scenario{options: ScenarioOptions{AccountMode: AccountModeMigrate}, template: template}
+	gotMigrate, err := sMigrate.expectedAccountCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMigrate := append([]byte{0xef, 0x01, 0x01}, template.Bytes()...)
+	if !bytes.Equal(gotMigrate, wantMigrate) {
+		t.Fatalf("migrate mode expected EIP-7851 indicator %x, got %x", wantMigrate, gotMigrate)
 	}
 }

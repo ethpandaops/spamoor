@@ -18,6 +18,18 @@ var migratorSource string
 // keySlot is the storage slot of an account's leanSPHINCS public key.
 var keySlot = common.Hash{}
 
+// ecdsaDisabledPrefix is the EIP-7851 ECDSA-disabled delegation indicator prefix.
+var ecdsaDisabledPrefix = []byte{0xef, 0x01, 0x01}
+
+// ecdsaDisabledDelegation builds the 23-byte EIP-7851 ECDSA-disabled delegation
+// indicator (0xef0101 || target).
+func ecdsaDisabledDelegation(target common.Address) []byte {
+	code := make([]byte, 0, len(ecdsaDisabledPrefix)+common.AddressLength)
+	code = append(code, ecdsaDisabledPrefix...)
+
+	return append(code, target.Bytes()...)
+}
+
 // constructorSource returns the code that follows it, the standard constructor of a
 // contract without constructor arguments.
 const constructorSource = `
@@ -40,26 +52,6 @@ const deployKeySource = `
 	push 0
 	sstore
 ` + constructorSource
-
-// adoptSource stores the public key and adopts the code of the account template with
-// SETCODEFROM (0xa7). It returns nothing: a creation that adopts code must not return
-// code of its own.
-const adoptSource = `
-	push %s
-	push 0
-	sstore
-
-	push %s
-	#bytes 0xa7
-	push @adopted
-	jumpi
-	push 0
-	push 0
-	revert
-
-adopted:
-	stop
-`
 
 var (
 	compileOnce    sync.Once
@@ -104,8 +96,8 @@ func withConstructor(name, constructor string, runtime []byte) ([]byte, error) {
 	return append(prefix, runtime...), nil
 }
 
-// templateInitcode deploys the account code without a key: the template whose code
-// accounts adopt.
+// templateInitcode deploys the account code without a key: the delegate target
+// migrated EOAs point to via EIP-7851 SETSELFDELEGATE.
 func templateInitcode() ([]byte, error) {
 	runtime, err := accountRuntimeCode()
 	if err != nil {
@@ -134,11 +126,6 @@ func deployInitcode(publicKey common.Hash) ([]byte, error) {
 	}
 
 	return withConstructor("the account constructor", fmt.Sprintf(deployKeySource, publicKey.Hex()), runtime)
-}
-
-// adoptInitcode deploys an account that adopts the template's code (EIP-8298).
-func adoptInitcode(publicKey common.Hash, template common.Address) ([]byte, error) {
-	return compile("the adopting account constructor", fmt.Sprintf(adoptSource, publicKey.Hex(), template.Hex()))
 }
 
 // migrateCalldata is the calldata of an EOA's call to itself while delegated to the

@@ -12,8 +12,8 @@
 ;;; Storage (one slot, forever):
 ;;;     slot 0     PK.seed || PK.root
 ;;;
-;;; The code holds no key, so every account shares it and EIP-8298 can adopt it. It has no
-;;; SETCODEFROM instruction: an account that runs it keeps it.
+;;; The code holds no key, so every migrated EOA can delegate to it via EIP-7851. It has no
+;;; SETSELFDELEGATE instruction: an account that runs it keeps its delegation.
 ;;;
 ;;; A call whose caller is not ENTRY_POINT (0xaa) is a plain call and succeeds, so value
 ;;; transfers to the account work. So does a frame that is not a VERIFY frame.
