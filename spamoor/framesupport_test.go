@@ -59,9 +59,9 @@ func (n *frameSupportNode) GetTransactionCount(_ common.Address, _ string) (hexu
 }
 
 // TestFrameSupportPartialDeployReprobesMissingExtensions checks that seeing
-// EXPIRY_VERIFIER alone does not freeze the cache: RECENT_ROOT_ADDRESS deployed later
-// is picked up on a subsequent probe, and once both are observed the result is cached
-// permanently without further RPC traffic.
+// EXPIRY_VERIFIER alone does not freeze the cache: NONCE_MANAGER and
+// RECENT_ROOT_ADDRESS deployed later are picked up on subsequent probes, and once all
+// three are observed the result is cached permanently without further RPC traffic.
 func TestFrameSupportPartialDeployReprobesMissingExtensions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		node := newFrameSupportNode()
@@ -87,8 +87,8 @@ func TestFrameSupportPartialDeployReprobesMissingExtensions(t *testing.T) {
 			t.Fatalf("initial probe failed: %v", err)
 		}
 
-		if got.Active || got.RecentRoots {
-			t.Fatalf("initial support = %+v, want all false", got)
+		if got.Active || got.Extensions != 0 || got.RecentRoots {
+			t.Fatalf("initial support = %+v, want all false/zero", got)
 		}
 
 		// Step 2: deploy EXPIRY_VERIFIER only.
@@ -104,7 +104,7 @@ func TestFrameSupportPartialDeployReprobesMissingExtensions(t *testing.T) {
 			t.Fatalf("expected cached inactive result inside retry interval, got %+v", got)
 		}
 
-		// After the retry interval, EXPIRY_VERIFIER is discovered; RECENT_ROOT_ADDRESS is not yet deployed.
+		// After the retry interval, EXPIRY_VERIFIER is discovered; extensions are still empty.
 		time.Sleep(frameSupportRetryInterval)
 
 		got, err = pool.GetFrameSupportWithInit(ctx)
@@ -112,17 +112,36 @@ func TestFrameSupportPartialDeployReprobesMissingExtensions(t *testing.T) {
 			t.Fatalf("partial deploy probe failed: %v", err)
 		}
 
-		if !got.Active || got.RecentRoots {
-			t.Fatalf("after EXPIRY_VERIFIER deploy: got %+v, want Active=true RecentRoots=false", got)
+		if !got.Active || got.Extensions != 0 || got.RecentRoots {
+			t.Fatalf("after EXPIRY_VERIFIER deploy: got %+v, want Active=true Extensions=0 RecentRoots=false", got)
+		}
+
+		expiryQueriesAfterActive := node.queryCount(txtypes.ExpiryVerifier)
+
+		// Step 3: deploy NONCE_MANAGER later.
+		node.deploy(txtypes.NonceManager)
+		time.Sleep(frameSupportRetryInterval)
+
+		got, err = pool.GetFrameSupportWithInit(ctx)
+		if err != nil {
+			t.Fatalf("nonce manager re-probe failed: %v", err)
+		}
+
+		if !got.Active || !got.Extensions.Has(txtypes.FrameExtKeyedNonces) || got.RecentRoots {
+			t.Fatalf("after NONCE_MANAGER deploy: got %+v, want Active=true Extensions=8141+8250 RecentRoots=false", got)
 		}
 
 		if gotCached := pool.GetFrameSupport(); gotCached != got {
 			t.Fatalf("GetFrameSupport() = %+v, want %+v", gotCached, got)
 		}
 
-		expiryQueriesAfterActive := node.queryCount(txtypes.ExpiryVerifier)
+		if node.queryCount(txtypes.ExpiryVerifier) != expiryQueriesAfterActive {
+			t.Fatalf("EXPIRY_VERIFIER was re-queried after already being detected")
+		}
 
-		// Step 3: deploy RECENT_ROOT_ADDRESS later.
+		nonceManagerQueriesAfterDetected := node.queryCount(txtypes.NonceManager)
+
+		// Step 4: deploy RECENT_ROOT_ADDRESS last.
 		node.deploy(txtypes.RecentRootAddress)
 		time.Sleep(frameSupportRetryInterval)
 
@@ -131,15 +150,15 @@ func TestFrameSupportPartialDeployReprobesMissingExtensions(t *testing.T) {
 			t.Fatalf("recent root re-probe failed: %v", err)
 		}
 
-		if !got.Active || !got.RecentRoots {
+		if !got.Active || !got.Extensions.Has(txtypes.FrameExtKeyedNonces) || !got.RecentRoots {
 			t.Fatalf("after RECENT_ROOT_ADDRESS deploy: got %+v, want all active", got)
 		}
 
-		if node.queryCount(txtypes.ExpiryVerifier) != expiryQueriesAfterActive {
-			t.Fatalf("EXPIRY_VERIFIER was re-queried after already being detected")
+		if node.queryCount(txtypes.NonceManager) != nonceManagerQueriesAfterDetected {
+			t.Fatalf("NONCE_MANAGER was re-queried after already being detected")
 		}
 
-		// Step 4: once both contracts are observed, cache is permanent even after retry interval.
+		// Step 5: once all three contracts are observed, cache is permanent even after retry interval.
 		recentRootQueriesAfterComplete := node.queryCount(txtypes.RecentRootAddress)
 		time.Sleep(2 * frameSupportRetryInterval)
 
@@ -148,11 +167,12 @@ func TestFrameSupportPartialDeployReprobesMissingExtensions(t *testing.T) {
 			t.Fatalf("complete cached probe failed: %v", err)
 		}
 
-		if !got.Active || !got.RecentRoots {
+		if !got.Active || !got.Extensions.Has(txtypes.FrameExtKeyedNonces) || !got.RecentRoots {
 			t.Fatalf("complete cached support = %+v, want all active", got)
 		}
 
 		if node.queryCount(txtypes.ExpiryVerifier) != expiryQueriesAfterActive ||
+			node.queryCount(txtypes.NonceManager) != nonceManagerQueriesAfterDetected ||
 			node.queryCount(txtypes.RecentRootAddress) != recentRootQueriesAfterComplete {
 			t.Fatalf("complete cache triggered unexpected RPC queries")
 		}

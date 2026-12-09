@@ -13,22 +13,31 @@ import (
 )
 
 // frameSupportRetryInterval bounds how often an inactive or partially deployed chain is
-// re-probed. Predeploys only ever turn on, so once both contracts are observed the
+// re-probed. Predeploys only ever turn on, so once all three contracts are observed the
 // result is final; until then, missing contracts are re-probed after this interval.
 const frameSupportRetryInterval = 30 * time.Second
 
 // FrameSupport describes a chain's EIP-8141 frame transaction capability, derived from
-// the contracts the EIPs deploy with keyless deployment transactions:
+// the contracts the three EIPs deploy with keyless deployment transactions:
 //
 //	EIP-8141  EXPIRY_VERIFIER      0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf
+//	EIP-8250  NONCE_MANAGER        0x8250968C12e01A19d6F667b9B2F3b3A4d0e51cB7
 //	EIP-8272  RECENT_ROOT_ADDRESS  0x8272D9679689Ea2f307140CdF9002D27dC00Ffff
 //
 // These are ordinary contracts and may be in state before the fork activates (devnet
-// genesis files carry them from block 0), so their presence settles which predeploys
-// are installed but not whether the chain accepts frame transactions yet.
+// genesis files carry them from block 0), so their presence settles which protocol
+// extensions are enabled but not whether the chain accepts frame transactions yet.
+//
+// Base EIP-8141 and EIP-8250 share the same 7-field wire layout (with nonce_keys
+// reserved empty in base EIP-8141); the extension set determines whether EIP-8250
+// keyed-nonce rules and nonce-calldata pricing apply. EIP-8272 is reported separately
+// because its verifier is an ordinary VERIFY frame.
 type FrameSupport struct {
 	// Active reports whether the chain implements frame transactions.
 	Active bool
+
+	// Extensions are the protocol extensions the chain activates.
+	Extensions txtypes.FrameExtensions
 
 	// RecentRoots reports whether the EIP-8272 recent root contract is installed, so a
 	// transaction may carry a recent root verifier frame.
@@ -55,16 +64,16 @@ func (pool *TxPool) GetFrameSupport() FrameSupport {
 // complete reports whether every predeploy this probe tracks has been observed, making
 // further re-probing unnecessary.
 func (s FrameSupport) complete() bool {
-	return s.Active && s.RecentRoots
+	return s.Active && s.Extensions.Has(txtypes.FrameExtAll) && s.RecentRoots
 }
 
 // GetFrameSupportWithInit returns the chain's frame transaction capability, probing it on
 // first use.
 //
-// A result is cached for the process lifetime only once both predeploys are present;
-// while the chain is inactive or still missing RECENT_ROOT_ADDRESS, missing contracts
-// are re-probed after frameSupportRetryInterval so a spammer started during staggered
-// deployment picks them up as they land.
+// A result is cached for the process lifetime only once all three predeploys are present;
+// while the chain is inactive or still missing extension predeploys (NONCE_MANAGER or
+// RECENT_ROOT_ADDRESS), missing contracts are re-probed after frameSupportRetryInterval
+// so a spammer started during staggered deployment picks up extensions as they land.
 func (pool *TxPool) GetFrameSupportWithInit(ctx context.Context) (FrameSupport, error) {
 	pool.frameSupport.mutex.Lock()
 	defer pool.frameSupport.mutex.Unlock()
@@ -96,7 +105,7 @@ func (pool *TxPool) GetFrameSupportWithInit(ctx context.Context) (FrameSupport, 
 		if prev.Active {
 			if support != prev {
 				pool.frameSupport.support = support
-				logrus.Infof("detected frame transaction support: recent roots %v", support.RecentRoots)
+				logrus.Infof("detected frame transaction support: extensions %s, recent roots %v", support.Extensions, support.RecentRoots)
 			}
 
 			pool.frameSupport.lastProbe = time.Now()
@@ -111,7 +120,7 @@ func (pool *TxPool) GetFrameSupportWithInit(ctx context.Context) (FrameSupport, 
 	pool.frameSupport.lastProbe = time.Now()
 
 	if support.Active && support != prev {
-		logrus.Infof("detected frame transaction support: recent roots %v", support.RecentRoots)
+		logrus.Infof("detected frame transaction support: extensions %s, recent roots %v", support.Extensions, support.RecentRoots)
 	}
 
 	return support, nil
@@ -134,6 +143,17 @@ func probeFrameSupport(ctx context.Context, client *Client, prev FrameSupport) (
 		}
 
 		support.Active = true
+	}
+
+	if !support.Extensions.Has(txtypes.FrameExtKeyedNonces) {
+		keyed, err := predeployActive(ctx, client, txtypes.NonceManager)
+		if err != nil {
+			return support, fmt.Errorf("failed reading the EIP-8250 nonce manager predeploy: %w", err)
+		}
+
+		if keyed {
+			support.Extensions |= txtypes.FrameExtKeyedNonces
+		}
 	}
 
 	if !support.RecentRoots {

@@ -60,6 +60,7 @@ type ScenarioOptions struct {
 	Sweep         bool    `yaml:"sweep"`
 
 	Shapes        string `yaml:"shapes"`
+	Envelope      string `yaml:"envelope"`
 	FramesPerTx   uint64 `yaml:"frames_per_tx"`
 	UserOpGas     uint64 `yaml:"user_op_gas"`
 	VerifyGas     uint64 `yaml:"verify_gas"`
@@ -78,8 +79,10 @@ type Scenario struct {
 	logger     *logrus.Entry
 	walletPool *spamoor.WalletPool
 
-	shapes   *frametx.ShapeSet
-	callData []byte
+	shapes     *frametx.ShapeSet
+	extensions txtypes.FrameExtensions
+	autoDetect bool
+	callData   []byte
 
 	accountFundWei   *big.Int
 	accountRefillWei *big.Int
@@ -115,6 +118,7 @@ var ScenarioDefaultOptions = ScenarioOptions{
 	Sweep:         true,
 
 	Shapes:       "self-verify,transfer",
+	Envelope:     "auto",
 	FramesPerTx:  4,
 	UserOpGas:    30000,
 	VerifyGas:    25000,
@@ -159,6 +163,7 @@ func (s *Scenario) Flags(flags *pflag.FlagSet) error {
 	flags.BoolVar(&s.options.Sweep, "sweep", ScenarioDefaultOptions.Sweep, "Return the accounts' balances to their owner wallets when the scenario ends")
 
 	flags.StringVar(&s.options.Shapes, "shapes", ScenarioDefaultOptions.Shapes, "Weighted list of frame shapes to send, as in the frametx scenario (e.g. 'self-verify:10,atomic:2' or 'all')")
+	flags.StringVar(&s.options.Envelope, "envelope", ScenarioDefaultOptions.Envelope, "Protocol extension set: auto, full, keyed or base, as in the frametx scenario")
 	flags.Uint64Var(&s.options.FramesPerTx, "frames-per-tx", ScenarioDefaultOptions.FramesPerTx, "Number of user operation frames for the batch shape")
 	flags.Uint64Var(&s.options.UserOpGas, "user-op-gas", ScenarioDefaultOptions.UserOpGas, "Execution gas limit per user operation frame")
 	flags.Uint64Var(&s.options.VerifyGas, "verify-gas", ScenarioDefaultOptions.VerifyGas, "Execution gas limit for the account's validation frame")
@@ -196,6 +201,10 @@ func (s *Scenario) Init(options *scenario.Options) error {
 	}
 
 	s.shapes = shapes
+
+	if s.extensions, s.autoDetect, err = frametx.ParseEnvelope(s.options.Envelope); err != nil {
+		return err
+	}
 
 	if s.options.Data != "" {
 		callData, err := txbuilder.ParseBlobRefsBytes(strings.Split(s.options.Data, ","), nil)
@@ -331,7 +340,8 @@ func (s *Scenario) Run(ctx context.Context) error {
 	return err
 }
 
-// checkFrameTxSupport waits for the chain to implement EIP-8141.
+// checkFrameTxSupport waits for the chain to implement EIP-8141 and adopts its active
+// protocol extensions.
 func (s *Scenario) checkFrameTxSupport(ctx context.Context) error {
 	txpool := s.walletPool.GetTxPool()
 
@@ -339,9 +349,17 @@ func (s *Scenario) checkFrameTxSupport(ctx context.Context) error {
 		return fmt.Errorf("frame transactions need the Amsterdam (EIP-8037) gas model, but --pre-amsterdam-fee-model is set")
 	}
 
-	if _, err := txpool.AwaitFrameSupport(ctx, s.logger); err != nil {
+	support, err := txpool.AwaitFrameSupport(ctx, s.logger)
+	if err != nil {
 		return err
 	}
+
+	extensions, err := frametx.ResolveExtensions(s.extensions, s.autoDetect, support.Extensions, s.logger)
+	if err != nil {
+		return err
+	}
+
+	s.extensions = extensions
 
 	return nil
 }
@@ -548,7 +566,7 @@ func (s *Scenario) forEachAccount(ctx context.Context, workers int, fn func(idx 
 func (s *Scenario) buildTx(acct *account, frames []*txtypes.Frame, feeCap, tipCap *big.Int) (*txtypes.Transaction, error) {
 	frames = append([]*txtypes.Frame{txtypes.LeanSphincsProofFrame(acct.publicKey())}, frames...)
 
-	frameTx := txtypes.NewFrameTx(nil, acct.address, 0,
+	frameTx := txtypes.NewFrameTxWithExtensions(s.extensions, nil, acct.address, 0,
 		txtypes.FrameFees{
 			GasTipCap: uint256.MustFromBig(tipCap),
 			GasFeeCap: uint256.MustFromBig(feeCap),

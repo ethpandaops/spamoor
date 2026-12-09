@@ -1,6 +1,7 @@
 package txtypes
 
 import (
+	"crypto/ecdsa"
 	"math"
 	"testing"
 
@@ -9,12 +10,113 @@ import (
 	"github.com/holiman/uint256"
 )
 
-// Tests for EIP-8141 reserved empty nonce_keys encoding, EIP-7906's ASSERT
+// Tests for EIP-8250's empty legacy key set and single-use form, EIP-7906's ASSERT
 // batch rules, EIP-8272's verification gas, and static validation rules.
 
-// TestFrameEmptyNonceKeysRoundTrip checks that the reserved empty nonce_keys field
-// round-trips cleanly through binary and JSON encoding.
-func TestFrameEmptyNonceKeysRoundTrip(t *testing.T) {
+// signedKeyedTx builds a self-relayed transaction with the given key set and sequence,
+// signed by key.
+func signedKeyedTx(t *testing.T, key *ecdsa.PrivateKey, keys []*uint256.Int, seq uint64) *FrameTx {
+	t.Helper()
+
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+
+	tx := NewFrameTxWithExtensions(FrameExtKeyedNonces, testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
+		[]*Frame{
+			Secp256k1ProofFrame(sender),
+			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
+			UserOpFrame(&testTarget, nil, nil, FrameLimits{Execution: 30_000}),
+		})
+
+	tx.NonceKeys = keys
+	tx.NonceSeq = seq
+
+	if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
+		t.Fatalf("failed signing: %v", err)
+	}
+
+	return tx
+}
+
+func keys(values ...uint64) []*uint256.Int {
+	out := make([]*uint256.Int, 0, len(values))
+	for _, v := range values {
+		out = append(out, uint256.NewInt(v))
+	}
+
+	return out
+}
+
+// TestFrameNonceForms checks EIP-8250's key set rules: which forms are valid, which
+// select the account nonce, and what each one pays.
+func TestFrameNonceForms(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed generating key: %v", err)
+	}
+
+	sixteen := make([]*uint256.Int, 0, MaxNonceKeys)
+	for i := 0; i < MaxNonceKeys; i++ {
+		sixteen = append(sixteen, uint256.NewInt(uint64(i)))
+	}
+
+	seventeen := append(append([]*uint256.Int{}, sixteen...), uint256.NewInt(MaxNonceKeys))
+
+	cases := []struct {
+		name       string
+		keys       []*uint256.Int
+		seq        uint64
+		valid      bool
+		legacy     bool
+		singleUse  bool
+		accessCost uint64
+	}{
+		{"empty set is the account nonce", nil, 3, true, true, false, 0},
+		{"key zero is an ordinary key", keys(0), 3, true, false, false, 12_100},
+		{"key zero combines with others", keys(0, 5), 3, true, false, false, 2 * 12_100},
+		{"sixteen keys", sixteen, 0, true, false, false, 16 * 12_100},
+		{"seventeen keys", seventeen, 0, false, false, false, 17 * 12_100},
+		{"unsorted keys", keys(9, 7), 0, false, false, false, 2 * 12_100},
+		{"duplicate keys", keys(7, 7), 0, false, false, false, 2 * 12_100},
+		{"single use", keys(7), MaxNonceSeq, true, false, true, 12_100},
+		{"single use without keys", nil, MaxNonceSeq, false, true, false, 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := signedKeyedTx(t, key, tc.keys, tc.seq)
+
+			err := tx.ValidatePayload()
+			if tc.valid && err != nil {
+				t.Fatalf("rejected: %v", err)
+			}
+
+			if !tc.valid && err == nil {
+				t.Fatal("accepted")
+			}
+
+			if got := tx.UsesLegacyNonce(); got != tc.legacy {
+				t.Errorf("UsesLegacyNonce = %v, want %v", got, tc.legacy)
+			}
+
+			if got := tx.UsesSingleUseNonce(); got != tc.singleUse {
+				t.Errorf("UsesSingleUseNonce = %v, want %v", got, tc.singleUse)
+			}
+
+			if got := tx.keyedNonceAccessCostFor(tx.Extensions); got != tc.accessCost {
+				t.Errorf("access cost = %d, want %d", got, tc.accessCost)
+			}
+		})
+	}
+
+	single := signedKeyedTx(t, key, nil, 0).WithSingleUseNonceKeys(keys(7, 9))
+	if !single.UsesSingleUseNonce() || single.NonceSeq != MaxNonceSeq {
+		t.Fatal("WithSingleUseNonceKeys did not select the single-use form")
+	}
+}
+
+// TestFrameLegacyNonceEncoding checks that the empty legacy key set round-trips
+// cleanly through binary and JSON encoding and that WithLegacyNonce clears keys.
+func TestFrameLegacyNonceEncoding(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatalf("failed generating key: %v", err)
@@ -28,7 +130,7 @@ func TestFrameEmptyNonceKeysRoundTrip(t *testing.T) {
 		t.Fatalf("failed signing: %v", err)
 	}
 
-	if len(tx.NonceKeys) != 0 {
+	if len(tx.NonceKeys) != 0 || !tx.UsesLegacyNonce() {
 		t.Fatalf("built keys %v", tx.NonceKeys)
 	}
 
@@ -43,8 +145,8 @@ func TestFrameEmptyNonceKeysRoundTrip(t *testing.T) {
 	}
 
 	back, _ := decoded.Inner().(*FrameTx)
-	if len(back.NonceKeys) != 0 {
-		t.Fatalf("decoded keys=%v, want empty", back.NonceKeys)
+	if len(back.NonceKeys) != 0 || back.HasKeyedNonces() || !back.UsesLegacyNonce() {
+		t.Fatalf("decoded keys=%v keyed=%v legacy=%v", back.NonceKeys, back.HasKeyedNonces(), back.UsesLegacyNonce())
 	}
 
 	if decoded.Hash() != NewTx(tx).Hash() {
@@ -63,6 +165,40 @@ func TestFrameEmptyNonceKeysRoundTrip(t *testing.T) {
 
 	if fromJSON.Hash() != NewTx(tx).Hash() {
 		t.Fatal("hash changed across JSON")
+	}
+
+	relabelled := tx.CopyTx().(*FrameTx).WithNonceKeys(keys(7), 1).WithLegacyNonce()
+	if len(relabelled.NonceKeys) != 0 || !relabelled.UsesLegacyNonce() {
+		t.Fatalf("WithLegacyNonce gave %v", relabelled.NonceKeys)
+	}
+}
+
+// TestFrameNonceFloorTokensAreFlat checks that the nonce encoding is priced with weighted
+// tokens in the intrinsic cost but flat ones in the calldata floor, as EIP-8250 does.
+func TestFrameNonceFloorTokensAreFlat(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed generating key: %v", err)
+	}
+
+	legacy := signedKeyedTx(t, key, nil, 0)
+
+	// rlp([0x0100]) || rlp(0) = c3 82 01 00 80: one zero byte among five.
+	keyed := signedKeyedTx(t, key, keys(0x0100), 0)
+
+	legacyExt, keyedExt := legacy.extensionCalldataFor(legacy.Extensions), keyed.extensionCalldataFor(keyed.Extensions)
+	if len(legacyExt) != 2 || len(keyedExt) != 5 {
+		t.Fatalf("extension calldata lengths %d and %d", len(legacyExt), len(keyedExt))
+	}
+
+	wantIntrinsic := legacy.IntrinsicGas() + StandardTokenCost*(17-8) + KeyedNonceAccessCost
+	if got := keyed.IntrinsicGas(); got != wantIntrinsic {
+		t.Fatalf("intrinsic gas = %d, want %d", got, wantIntrinsic)
+	}
+
+	wantFloor := legacy.CalldataFloorGas() + TotalCostFloorPerToken*StandardTokenCost*(5-2) + KeyedNonceAccessCost
+	if got := keyed.CalldataFloorGas(); got != wantFloor {
+		t.Fatalf("calldata floor gas = %d, want %d", got, wantFloor)
 	}
 }
 

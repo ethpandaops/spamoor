@@ -332,8 +332,8 @@ func (wallet *Wallet) confirmTx(tx *txtypes.Transaction, txFees *utils.TxFees) {
 	totalAmount = new(big.Int).Add(totalAmount, &txFees.BlobFeeAmount)
 	wallet.SubBalance(totalAmount)
 
-	// The nonce of a transaction outside the account nonce sequence says nothing about
-	// the account nonce.
+	// The nonce of a transaction outside the account nonce sequence (EIP-8250 keyed
+	// nonces) says nothing about the account nonce.
 	if !tx.UsesAccountNonce() {
 		return
 	}
@@ -518,8 +518,13 @@ func (wallet *Wallet) BuildSetCodeTx(txData *txtypes.SetCodeTx) (*txtypes.Transa
 }
 
 // BuildFrameTx builds and signs an EIP-8141 frame transaction.
-// It assigns the sender, chain id and next available account nonce, then signs every
+// It assigns the sender, chain id and next available nonce, then signs every
 // unsigned secp256k1 PROOF frame belonging to this wallet.
+//
+// The nonce is assigned to the sequence of the EIP-8250 key set the caller selected.
+// A transaction left with the legacy key set uses the wallet's account nonce, so it
+// stays in the pool's ordinary nonce tracking; other key sets are sequenced
+// independently and the caller owns their numbering.
 func (wallet *Wallet) BuildFrameTx(txData *txtypes.FrameTx) (*txtypes.Transaction, error) {
 	return wallet.BuildFrameTxWithSigners(txData)
 }
@@ -550,7 +555,10 @@ func (wallet *Wallet) PrepareFrameTx(txData *txtypes.FrameTx) error {
 
 	txData.ChainID = uint256.MustFromBig(wallet.chainid)
 	txData.Sender = wallet.address
-	txData.NonceSeq = wallet.GetNextNonce()
+
+	if txData.UsesLegacyNonce() {
+		txData.NonceSeq = wallet.GetNextNonce()
+	}
 
 	return nil
 }
@@ -562,8 +570,12 @@ func (wallet *Wallet) SignFrameTx(txData *txtypes.FrameTx, signers ...*Wallet) (
 		return nil, errors.New("wallet has no private key")
 	}
 
+	usesAccountNonce := txData.UsesLegacyNonce()
+
 	fail := func(err error) (*txtypes.Transaction, error) {
-		wallet.MarkSkippedNonce(txData.NonceSeq)
+		if usesAccountNonce {
+			wallet.MarkSkippedNonce(txData.NonceSeq)
+		}
 
 		return nil, err
 	}
@@ -846,24 +858,30 @@ func (wallet *Wallet) GetPendingTx(tx *txtypes.Transaction) *PendingTx {
 		return nil
 	}
 
-	seq := tx.Nonce()
+	keys, seq := txLanePosition(tx)
 	txHash := tx.Hash()
 
 	sender.mu.Lock()
 	defer sender.mu.Unlock()
 
-	idx, found := sender.account.find(seq)
-	if !found {
-		return nil
-	}
+	var pendingTx *PendingTx
 
-	for _, t := range sender.account.slots[idx].txs {
-		if t.hash == txHash {
-			return &t.PendingTx
+	sender.lanes(keys, false, func(lane *txLane) {
+		idx, found := lane.find(seq)
+		if !found || pendingTx != nil {
+			return
 		}
-	}
 
-	return nil
+		for _, t := range lane.slots[idx].txs {
+			if t.hash == txHash {
+				pendingTx = &t.PendingTx
+
+				return
+			}
+		}
+	})
+
+	return pendingTx
 }
 
 // GetPendingTxs returns the pending transactions of this wallet, those sequenced by the

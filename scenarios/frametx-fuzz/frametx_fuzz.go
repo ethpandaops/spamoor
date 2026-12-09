@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/ethpandaops/spamoor/scenario"
+	"github.com/ethpandaops/spamoor/scenarios/frametx"
 	"github.com/ethpandaops/spamoor/spamoor"
 	"github.com/ethpandaops/spamoor/txbuilder"
 	"github.com/ethpandaops/spamoor/txtypes"
@@ -42,6 +43,7 @@ type ScenarioOptions struct {
 	TxIdOffset   uint64  `yaml:"tx_id_offset"`
 	Recipe       string  `yaml:"recipe"`
 	Axes         string  `yaml:"axes"`
+	Envelope     string  `yaml:"envelope"`
 	AssertFrames string  `yaml:"assert_frames"`
 	MaxFrames    uint64  `yaml:"max_frames"`
 	InvalidRatio float64 `yaml:"invalid_ratio"`
@@ -66,9 +68,11 @@ type Scenario struct {
 	// seed is the effective payload seed, generated once when none was configured.
 	seed string
 
-	axes     axisWeights
-	replay   *Recipe
-	callData []byte
+	axes       axisWeights
+	extensions txtypes.FrameExtensions
+	autoDetect bool
+	replay     *Recipe
+	callData   []byte
 
 	env      *environment
 	coverage *coverage
@@ -92,6 +96,7 @@ var ScenarioDefaultOptions = ScenarioOptions{
 	PayloadSeed:  "",
 	TxIdOffset:   0,
 	Axes:         "all",
+	Envelope:     "auto",
 	AssertFrames: "auto",
 	MaxFrames:    6,
 	InvalidRatio: 0.05,
@@ -139,7 +144,8 @@ func (s *Scenario) Flags(flags *pflag.FlagSet) error {
 	flags.Uint64Var(&s.options.TxIdOffset, "tx-id-offset", ScenarioDefaultOptions.TxIdOffset, "Start generating from a specific transaction id")
 	flags.StringVar(&s.options.Recipe, "recipe", ScenarioDefaultOptions.Recipe, "Replay a single recipe, as reported with a finding")
 	flags.StringVar(&s.options.Axes, "axes", ScenarioDefaultOptions.Axes,
-		fmt.Sprintf("Weighted list of dimensions to fuzz, e.g. 'batches:5,roots:2'. Known axes: %s", strings.Join(axisNamesText(), ", ")))
+		fmt.Sprintf("Weighted list of dimensions to fuzz, e.g. 'nonces:5,roots:2'. Known axes: %s", strings.Join(axisNamesText(), ", ")))
+	flags.StringVar(&s.options.Envelope, "envelope", ScenarioDefaultOptions.Envelope, "Protocol extension set: auto, full, keyed, base")
 	flags.StringVar(&s.options.AssertFrames, "assert-frames", ScenarioDefaultOptions.AssertFrames, "EIP-7906 ASSERT frames: auto (probe the chain), on, off")
 	flags.Uint64Var(&s.options.MaxFrames, "max-frames", ScenarioDefaultOptions.MaxFrames, "Maximum number of body frames per transaction")
 	flags.Float64Var(&s.options.InvalidRatio, "invalid-ratio", ScenarioDefaultOptions.InvalidRatio,
@@ -173,6 +179,10 @@ func (s *Scenario) Init(options *scenario.Options) error {
 	}
 
 	s.axes = axes
+
+	if s.extensions, s.autoDetect, err = frametx.ParseEnvelope(s.options.Envelope); err != nil {
+		return err
+	}
 
 	switch s.options.AssertFrames {
 	case "auto", "on", "off":
@@ -386,10 +396,12 @@ func (s *Scenario) recipeFor(txIdx uint64) *Recipe {
 		AllowAssert:   s.env.allowAssert,
 		AllowContract: s.env.contractCount > 0,
 		AllowRoots:    s.env.roots != nil,
+		AllowKeyed:    s.env.nonces != nil,
 		AllowProbe:    s.env.probe != nil,
 
-		AllowCode:          s.env.factory != (common.Address{}),
-		AllowFuzzedAccount: s.env.accounts.available(),
+		AllowSingleUseNonce: s.env.nonces != nil,
+		AllowCode:           s.env.factory != (common.Address{}),
+		AllowFuzzedAccount:  s.env.accounts.available(),
 
 		AllowDeploySender:    s.axes.enabled(axisDeploy) && s.env.factory != (common.Address{}) && s.env.pending.available(),
 		AllowDeployPaymaster: s.axes.enabled(axisDeploy) && s.env.factory != (common.Address{}) && s.env.probe != nil,
@@ -416,7 +428,7 @@ func (s *Scenario) sendTx(ctx context.Context, txIdx uint64) (scenario.ReceiptCh
 
 	recipe := s.recipeFor(txIdx)
 
-	result, err := s.buildRecipe(s.env, recipe, feeCap, tipCap)
+	result, err := s.buildRecipe(ctx, client, s.env, recipe, feeCap, tipCap)
 	if err != nil {
 		return nil, nil, client, err
 	}
@@ -433,10 +445,16 @@ func (s *Scenario) sendTx(ctx context.Context, txIdx uint64) (scenario.ReceiptCh
 	}
 
 	if err := result.sender.ResetNoncesIfNeeded(ctx, client); err != nil {
+		s.releaseKeys(result)
+
 		return nil, result, client, err
 	}
 
 	if recipe.Invalid != "" {
+		// An invalid transaction is not expected to land, so whatever keys it drew go
+		// back to the ledger as soon as it has been sent.
+		defer s.releaseKeys(result)
+
 		if err := result.sender.PrepareFrameTx(result.tx); err != nil {
 			return nil, result, client, err
 		}
@@ -445,6 +463,8 @@ func (s *Scenario) sendTx(ctx context.Context, txIdx uint64) (scenario.ReceiptCh
 	}
 
 	if err := result.sender.PrepareFrameTx(result.tx); err != nil {
+		s.releaseKeys(result)
+
 		return nil, result, client, err
 	}
 
@@ -482,6 +502,12 @@ func (s *Scenario) sendTx(ctx context.Context, txIdx uint64) (scenario.ReceiptCh
 		ClientGroup: s.options.ClientGroup,
 		Rebroadcast: s.options.Rebroadcast > 0,
 		OnComplete: func(tx *txtypes.Transaction, receipt *txtypes.Receipt, err error) {
+			if receipt == nil {
+				// The transaction was dropped or replaced without landing, so its
+				// keys are free again.
+				s.releaseKeys(result)
+			}
+
 			receiptChan <- receipt
 		},
 		OnConfirm: func(tx *txtypes.Transaction, receipt *txtypes.Receipt) {
@@ -501,10 +527,25 @@ func (s *Scenario) sendTx(ctx context.Context, txIdx uint64) (scenario.ReceiptCh
 	return receiptChan, result, client, nil
 }
 
-// abandon returns a prepared transaction's account nonce when it is dropped before
-// submission.
+// releaseKeys returns a built transaction's keyed nonce selection to the ledger when the
+// transaction will not land.
+func (s *Scenario) releaseKeys(result *build) {
+	if result.nonces != nil {
+		s.env.nonces.release(result.senderAddr, result.nonces)
+	}
+}
+
+// abandon gives back everything a prepared transaction holds when it is dropped before
+// submission: its keyed nonce selection, and its account nonce. Only a legacy nonce is
+// the wallet's account nonce; a keyed nonce is an EIP-8250 sequence in its own domain,
+// which the wallet must not record as a skipped account nonce or a later legacy-nonce
+// transaction would reuse it.
 func (s *Scenario) abandon(result *build) {
-	result.sender.MarkSkippedNonce(result.tx.NonceSeq)
+	s.releaseKeys(result)
+
+	if result.tx.UsesLegacyNonce() {
+		result.sender.MarkSkippedNonce(result.tx.NonceSeq)
+	}
 }
 
 // keylessWatchTimeout bounds how long a contract sender's transaction is watched for
@@ -523,12 +564,14 @@ func (s *Scenario) sendKeyless(ctx context.Context, client *spamoor.Client, resu
 
 	raw, err := tx.MarshalNetwork()
 	if err != nil {
+		s.releaseKeys(result)
 		s.returnPendingAccount(result)
 
 		return err
 	}
 
 	if err := client.SendRawTransaction(ctx, raw); err != nil {
+		s.releaseKeys(result)
 		s.returnPendingAccount(result)
 		s.coverage.refusedOne(result.recipe, err.Error())
 
@@ -564,6 +607,11 @@ func (s *Scenario) returnPendingAccount(result *build) {
 // onConfirm records what a landed transaction produced. The per-frame result is logged,
 // not judged.
 func (s *Scenario) onConfirm(result *build, tx *txtypes.FrameTx, receipt *txtypes.Receipt) {
+	// senderAddr covers both a wallet and a keyless contract sender, which has no wallet.
+	if result.nonces != nil {
+		s.env.nonces.consumed(result.senderAddr, result.nonces)
+	}
+
 	s.coverage.confirmedOne()
 	s.env.rememberContracts(result.deployed)
 	s.env.accounts.remember(result.accounts)

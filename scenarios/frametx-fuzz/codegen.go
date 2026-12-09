@@ -51,8 +51,9 @@ func frameOpcodeDefinitions(rng *utils.DeterministicRNG) []*evmfuzz.OpcodeInfo {
 			Name: "TXPARAM", Opcode: opcodeTxParam, StackInput: 0, StackOutput: 1, GasCost: 2,
 			Probability: 1.5,
 			Template: func() []byte {
-				// 0x00-0x0b spans EIP-8141's indices, plus one past the end.
-				return concat(push1(byte(rng.Intn(0x0d))), []byte{opcodeTxParam})
+				// 0x00-0x0f spans EIP-8141's indices and those EIP-8250 adds, plus
+				// one past the end.
+				return concat(push1(byte(rng.Intn(0x11))), []byte{opcodeTxParam})
 			},
 		},
 		{

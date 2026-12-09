@@ -3,11 +3,13 @@ package frametx
 import (
 	"encoding/binary"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/holiman/uint256"
+	"github.com/sirupsen/logrus"
 
 	"github.com/ethpandaops/spamoor/txtypes"
 )
@@ -363,4 +365,74 @@ func (w *weightedShapes) requiresAssert() bool {
 	}
 
 	return false
+}
+
+// envelopeChoices maps the --envelope option to a set of protocol extensions.
+//
+// The zero-extension "base" mode is EIP-8141 on its own; "keyed" adds EIP-8250 keyed
+// nonces. "full" is kept as the name for every extension there is, which is currently
+// the same thing. EIP-8272 is not selected here: its verifier is an ordinary frame.
+var envelopeChoices = map[string]txtypes.FrameExtensions{
+	"base":  0,
+	"keyed": txtypes.FrameExtKeyedNonces,
+	"full":  txtypes.FrameExtAll,
+}
+
+// parseEnvelope resolves the --envelope option. An empty value or "auto" defers to
+// runtime detection, reported by the second return value.
+func parseEnvelope(spec string) (txtypes.FrameExtensions, bool, error) {
+	spec = strings.ToLower(strings.TrimSpace(spec))
+	if spec == "" || spec == "auto" {
+		return txtypes.FrameExtAll, true, nil
+	}
+
+	extensions, ok := envelopeChoices[spec]
+	if !ok {
+		names := make([]string, 0, len(envelopeChoices)+1)
+		names = append(names, "auto")
+
+		for name := range envelopeChoices {
+			names = append(names, name)
+		}
+
+		sort.Strings(names)
+
+		return 0, false, fmt.Errorf("unknown envelope %q, known: %s", spec, strings.Join(names, ", "))
+	}
+
+	return extensions, false, nil
+}
+
+// resolveExtensions reconciles a parsed --envelope choice with the chain's detected
+// extensions. When autoDetect is true, detected is returned. When pinned explicitly,
+// requesting extensions the chain did not advertise returns an error, and pinning base
+// EIP-8141 on a chain with NONCE_MANAGER logs a warning about EIP-8250's 32/128 gas
+// delta on empty nonce_keys.
+func resolveExtensions(pinned txtypes.FrameExtensions, autoDetect bool, detected txtypes.FrameExtensions, logger logrus.FieldLogger) (txtypes.FrameExtensions, error) {
+	if autoDetect {
+		if logger != nil {
+			logger.Infof("detected frame transaction extensions: %s", detected)
+		}
+
+		return detected, nil
+	}
+
+	if missing := pinned &^ detected; missing != 0 {
+		return 0, fmt.Errorf("pinned --envelope requires extensions %s, but chain only advertises %s", pinned, detected)
+	}
+
+	if !pinned.Has(txtypes.FrameExtKeyedNonces) && detected.Has(txtypes.FrameExtKeyedNonces) && logger != nil {
+		logger.Warnf(
+			"pinning --envelope base on a chain with EIP-8250 NONCE_MANAGER (%s): "+
+				"EIP-8250 still prices empty nonce_keys and nonce as calldata (+32 intrinsic / +128 floor gas), "+
+				"so derived max_fee may be too low when base fee is close to the fee cap",
+			detected,
+		)
+	}
+
+	if logger != nil {
+		logger.Infof("using pinned frame transaction extensions: %s", pinned)
+	}
+
+	return pinned, nil
 }

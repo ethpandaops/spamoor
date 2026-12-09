@@ -219,6 +219,53 @@ func TestInclusionConfirmsAndReplaces(t *testing.T) {
 	}
 }
 
+// Keyed transactions compete per nonce key: an included one retires every transaction
+// of its sender that shares a key at or below its sequence number.
+func TestInclusionRetiresKeyedCompetitors(t *testing.T) {
+	ctx := context.Background()
+	pool := newTrackingTestPool(ctx)
+	wallet := NewWallet(nil, common.HexToAddress("0xa1"))
+
+	keyed := func(seq uint64, salt uint64, keys ...uint64) *txtypes.Transaction {
+		nonceKeys := make([]*uint256.Int, len(keys))
+		for i, key := range keys {
+			nonceKeys[i] = uint256.NewInt(key)
+		}
+
+		return txtypes.NewTx((&txtypes.FrameTx{Sender: wallet.GetAddress(), ChainID: uint256.NewInt(salt)}).WithNonceKeys(nonceKeys, seq))
+	}
+
+	included := keyed(0, 1, 5, 6)
+	includedResult := trackTestTx(t, pool, ctx, wallet, included)
+	sameKeys := trackTestTx(t, pool, ctx, wallet, keyed(0, 2, 5, 6))
+	oneSharedKey := trackTestTx(t, pool, ctx, wallet, keyed(0, 3, 6, 7))
+	nextSeq := trackTestTx(t, pool, ctx, wallet, keyed(1, 4, 5))
+	otherKey := trackTestTx(t, pool, ctx, wallet, keyed(0, 5, 8))
+	singleUse := trackTestTx(t, pool, ctx, wallet, txtypes.NewTx((&txtypes.FrameTx{Sender: wallet.GetAddress()}).WithSingleUseNonceKeys([]*uint256.Int{uint256.NewInt(9)})))
+	accountNonce := trackTestTx(t, pool, ctx, wallet, txtypes.NewTx(&txtypes.LegacyTx{Nonce: 0}))
+
+	receipt := includeTestTx(pool, wallet.GetAddress(), included)
+
+	expectTxResult(t, "included", includedResult, receipt)
+	expectTxResult(t, "same keys", sameKeys, nil)
+	expectTxResult(t, "one shared key", oneSharedKey, nil)
+	expectTxPending(t, "next sequence", nextSeq)
+	expectTxPending(t, "other key", otherKey)
+	expectTxPending(t, "single use", singleUse)
+	expectTxPending(t, "account nonce", accountNonce)
+
+	// a single-use transaction exhausts its keys, whatever else waits on them
+	includeTestTx(pool, wallet.GetAddress(), txtypes.NewTx((&txtypes.FrameTx{Sender: wallet.GetAddress(), ChainID: uint256.NewInt(9)}).WithSingleUseNonceKeys([]*uint256.Int{uint256.NewInt(5), uint256.NewInt(9)})))
+
+	expectTxResult(t, "next sequence", nextSeq, nil)
+	expectTxResult(t, "single use", singleUse, nil)
+	expectTxPending(t, "other key", otherKey)
+
+	if txs, _ := pool.tracker.count(); txs != 2 {
+		t.Fatalf("expected 2 tracked transactions, got %d", txs)
+	}
+}
+
 // A cancelled or rejected transaction completes once and leaves nothing behind.
 func TestCancelledAndRejectedTxsAreDropped(t *testing.T) {
 	pool := newTrackingTestPool(context.Background())
@@ -592,6 +639,24 @@ func TestAwaitTransactionIsNotAttributed(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("AwaitTransaction did not return")
 	}
+}
+
+// A sequenced transaction that uses a key ends every single-use transaction waiting on
+// that key: it needs the key unused.
+func TestSequencedInclusionRetiresSingleUse(t *testing.T) {
+	ctx := context.Background()
+	pool := newTrackingTestPool(ctx)
+	wallet := NewWallet(nil, common.HexToAddress("0xa1"))
+
+	key := func(n uint64) []*uint256.Int { return []*uint256.Int{uint256.NewInt(n)} }
+
+	singleUse := trackTestTx(t, pool, ctx, wallet, txtypes.NewTx((&txtypes.FrameTx{Sender: wallet.GetAddress()}).WithSingleUseNonceKeys(key(5))))
+	otherKey := trackTestTx(t, pool, ctx, wallet, txtypes.NewTx((&txtypes.FrameTx{Sender: wallet.GetAddress()}).WithSingleUseNonceKeys(key(6))))
+
+	includeTestTx(pool, wallet.GetAddress(), txtypes.NewTx((&txtypes.FrameTx{Sender: wallet.GetAddress()}).WithNonceKeys(key(5), 0)))
+
+	expectTxResult(t, "single use on the used key", singleUse, nil)
+	expectTxPending(t, "single use on another key", otherKey)
 }
 
 // An authorization that was applied is taken back when its block is reorged out.

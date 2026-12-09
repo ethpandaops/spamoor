@@ -40,6 +40,15 @@ type Recipe struct {
 	// entry's and counts against the same validation prefix cap.
 	P256 bool `json:"p256"`
 
+	// NonceKeys is how many EIP-8250 keys the transaction selects. Zero means the
+	// legacy account nonce.
+	NonceKeys int `json:"nonceKeys"`
+
+	// SingleUseNonce selects EIP-8250's single-use form for the drawn keys: fresh keys
+	// at nonce_seq MAX_NONCE_SEQ, which approval exhausts for good. Only meaningful
+	// with NonceKeys above zero, and only under the current revision of the EIP.
+	SingleUseNonce bool `json:"singleUseNonce,omitempty"`
+
 	// RecentRoots is how many references the transaction's EIP-8272 recent root
 	// verifier frame carries. Zero means no such frame.
 	RecentRoots int `json:"recentRoots"`
@@ -253,6 +262,7 @@ const (
 	axisBatches   axis = "batches"
 	axisFailures  axis = "failures"
 	axisSignature axis = "signatures"
+	axisNonces    axis = "nonces"
 	axisRoots     axis = "roots"
 	axisAssert    axis = "assert"
 	axisProbe     axis = "probe"
@@ -263,7 +273,7 @@ const (
 // axisNames lists the axes in a stable order for help text and validation.
 var axisNames = []axis{
 	axisPrefix, axisBatches, axisFailures, axisSignature,
-	axisRoots, axisAssert, axisProbe, axisCode, axisDeploy,
+	axisNonces, axisRoots, axisAssert, axisProbe, axisCode, axisDeploy,
 }
 
 // axisWeights is a validated axis selection.
@@ -273,8 +283,8 @@ type axisWeights map[axis]uint64
 func (w axisWeights) enabled(name axis) bool { return w[name] > 0 }
 
 // chance returns the probability an axis contributes to a transaction, normalised
-// against the highest weight in the selection so that "roots:2,batches:1" means roots
-// twice as often as batches rather than a fixed rate.
+// against the highest weight in the selection so that "roots:2,nonces:1" means roots
+// twice as often as nonces rather than a fixed rate.
 func (w axisWeights) chance(name axis) float64 {
 	weight := w[name]
 	if weight == 0 {
@@ -303,14 +313,19 @@ func (w axisWeights) draws(rng *utils.DeterministicRNG, name axis) bool {
 
 // DrawOptions bounds what a draw may produce.
 type DrawOptions struct {
-	Axes               axisWeights
-	MaxBodyFrames      int
-	AllowAssert        bool
-	AllowContract      bool
-	AllowRoots         bool
-	AllowProbe         bool
-	AllowCode          bool
-	AllowFuzzedAccount bool
+	Axes          axisWeights
+	MaxBodyFrames int
+	AllowAssert   bool
+	AllowContract bool
+	AllowRoots    bool
+	AllowKeyed    bool
+
+	// AllowSingleUseNonce reports whether the chain's EIP-8250 revision has the
+	// single-use form, which the key-zero revision does not.
+	AllowSingleUseNonce bool
+	AllowProbe          bool
+	AllowCode           bool
+	AllowFuzzedAccount  bool
 
 	// AllowDeploySender reports whether a funded, undeployed account is waiting, which
 	// is what the self-paying deploy prefix needs.
@@ -342,6 +357,10 @@ func Draw(rng *utils.DeterministicRNG, index uint64, opts DrawOptions) *Recipe {
 	witnessDraw := rng.Float64()
 	p256Draw := rng.Float64()
 	assertDraw := rng.Float64()
+
+	nonceKeyDraw := rng.Intn(4) + 1
+	nonceDraw := rng.Float64()
+	singleUseDraw := rng.Float64()
 
 	rootCountDraw := rng.Intn(3) + 1
 	rootEdgePick := rng.Intn(len(recentRootEdgeNames))
@@ -396,6 +415,14 @@ func Draw(rng *utils.DeterministicRNG, index uint64, opts DrawOptions) *Recipe {
 
 	recipe.Witness = opts.Axes.enabled(axisSignature) && witnessDraw < 0.4*opts.Axes.chance(axisSignature)
 	recipe.P256 = opts.Axes.enabled(axisSignature) && p256Draw < 0.2*opts.Axes.chance(axisSignature)
+
+	if opts.AllowKeyed && opts.Axes.draws(rng, axisNonces) && nonceDraw < 0.6 {
+		recipe.NonceKeys = nonceKeyDraw
+
+		// The single-use form is the nullifier case EIP-8250 was written for; one in
+		// four keyed transactions takes it when the chain's revision has it.
+		recipe.SingleUseNonce = opts.AllowSingleUseNonce && singleUseDraw < 0.25
+	}
 
 	if opts.AllowRoots && opts.Axes.draws(rng, axisRoots) && rootDraw < 0.6 {
 		recipe.RecentRoots = rootCountDraw

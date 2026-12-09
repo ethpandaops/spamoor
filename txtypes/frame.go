@@ -32,8 +32,8 @@ const (
 	MaxVerifyGas      = 100_000
 	MaxVerifyStateGas = 500_000
 
-	// MaxNonceSeq is EIP-8141's exclusive upper bound on nonce (nonce < 2^64-1).
-	MaxNonceSeq = uint64(1<<64 - 1)
+	// EIP-8250 keyed nonces.
+	MaxNonceKeys = 16
 
 	// EIP-8272 recent root verifier frames: each tuple in the frame's data is
 	// source_id || uint64 slot || root, and a frame carries at most this many.
@@ -63,6 +63,9 @@ var (
 	// ExpiryVerifier is the built-in deadline verifier predeploy.
 	ExpiryVerifier = common.HexToAddress("0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf")
 
+	// NonceManager stores the keyed nonce sequences of EIP-8250.
+	NonceManager = common.HexToAddress("0x8250968C12e01A19d6F667b9B2F3b3A4d0e51cB7")
+
 	// RecentRootAddress stores the recent roots of EIP-8272.
 	RecentRootAddress = common.HexToAddress("0x8272D9679689Ea2f307140CdF9002D27dC00Ffff")
 )
@@ -86,6 +89,41 @@ const (
 	// code and its data declares dependencies the block's recursive STARK must prove.
 	FrameModeDepVerify FrameMode = 5
 )
+
+// FrameExtensions records which protocol extensions a frame transaction uses.
+//
+// EIP-8141 reserves nonce_keys as an empty list in the 7-field payload, so EIP-8250
+// shares the same wire layout and signature hash. FrameExtKeyedNonces controls whether
+// EIP-8250's keyed nonce rules (non-empty nonce_keys, single-use MaxNonceSeq) and
+// keyed-nonce gas accounting apply.
+//
+// EIP-8272 is not a payload extension: it verifies recent roots through a canonical
+// VERIFY frame, so a chain running it changes nothing about the payload layout.
+type FrameExtensions uint8
+
+// Protocol extensions.
+const (
+	// FrameExtKeyedNonces enables EIP-8250 keyed nonces and their gas pricing.
+	FrameExtKeyedNonces FrameExtensions = 1 << iota
+)
+
+// FrameExtAll enables every frame protocol extension.
+const FrameExtAll = FrameExtKeyedNonces
+
+// Has reports whether every extension in want is present.
+func (e FrameExtensions) Has(want FrameExtensions) bool { return e&want == want }
+
+// String names the active extensions.
+func (e FrameExtensions) String() string {
+	switch e {
+	case 0:
+		return "8141"
+	case FrameExtKeyedNonces:
+		return "8141+8250"
+	default:
+		return fmt.Sprintf("8141+unknown(0x%02x)", uint8(e))
+	}
+}
 
 // Frame flags. Bits 0-1 are the approval scope, bit 2 marks an atomic batch.
 const (
@@ -145,17 +183,18 @@ type frameFeeBudget struct {
 	GasTipCap *uint256.Int
 }
 
-// FrameTx is an EIP-8141 frame transaction.
+// FrameTx is an EIP-8141 frame transaction, with optional EIP-8250 keyed nonces.
 //
 // Its sender is an explicit field rather than something recovered from a signature,
 // and leading PROOF frames carry signatures and cryptographic claims verified before
 // validation frames execute.
 //
-// The canonical 7-field RLP payload is:
+// The 7-field payload always carries nonce_keys before nonce:
 // [chain_id, nonce_keys, nonce, sender, frames, fees, blob_versioned_hashes].
-// nonce_keys is reserved and must be empty ([]) on the wire; NonceKeys is retained on
-// the struct so DecodePayload preserves non-empty wire values for ValidatePayload to
-// reject and negative tests can construct malformed payloads.
+// In base EIP-8141, nonce_keys is reserved and must be empty ([]), and nonce is the
+// sender's account nonce. Under EIP-8250 (FrameExtKeyedNonces), non-empty nonce_keys
+// select independent sequences in NONCE_MANAGER, and NonceSeq == MaxNonceSeq with a
+// non-empty key set is the single-use form.
 type FrameTx struct {
 	ChainID    *uint256.Int
 	NonceKeys  []*uint256.Int
@@ -165,17 +204,25 @@ type FrameTx struct {
 	Fees       FrameFees
 	BlobHashes []common.Hash
 
+	// Extensions selects active protocol extensions (see FrameExtensions). It is
+	// chain-fork context and not encoded on the wire: generic DecodeTx and
+	// UnmarshalJSONTx infer FrameExtKeyedNonces when NonceKeys is non-empty and leave
+	// it 0 otherwise. Use DecodeFrameTxWithExtensions, WithExtensions, or the *For
+	// methods when evaluating under a known chain fork.
+	Extensions FrameExtensions `rlp:"-"`
+
 	// Sidecar is wire-only data, excluded from the canonical encoding and the hash.
 	Sidecar *BlobSidecar `rlp:"-"`
 }
 
 var (
-	_ TxData           = (*FrameTx)(nil)
-	_ ExplicitSenderTx = (*FrameTx)(nil)
-	_ NetworkEncodedTx = (*FrameTx)(nil)
-	_ BlobTxData       = (*FrameTx)(nil)
-	_ StateGasTxData   = (*FrameTx)(nil)
-	_ IdentifiedTx     = (*FrameTx)(nil)
+	_ TxData             = (*FrameTx)(nil)
+	_ ExplicitSenderTx   = (*FrameTx)(nil)
+	_ NetworkEncodedTx   = (*FrameTx)(nil)
+	_ BlobTxData         = (*FrameTx)(nil)
+	_ StateGasTxData     = (*FrameTx)(nil)
+	_ IndependentNonceTx = (*FrameTx)(nil)
+	_ IdentifiedTx       = (*FrameTx)(nil)
 )
 
 // frameTxWithSidecar is the EIP-7594 wrapper used for blob-carrying frame
@@ -214,7 +261,8 @@ func (tx *FrameTx) envelopeWith(frames any) []any {
 	return []any{tx.ChainID, tx.NonceKeys, tx.NonceSeq, tx.Sender, frames, fees, tx.BlobHashes}
 }
 
-// decodeEnvelope parses the 7-field EIP-8141 payload.
+// decodeEnvelope parses the 7-field EIP-8141 payload, inferring FrameExtKeyedNonces
+// when nonce_keys is non-empty and leaving Extensions cleared otherwise.
 func (tx *FrameTx) decodeEnvelope(b []byte) error {
 	var env frameEnvelope
 	if err := rlp.DecodeBytes(b, &env); err != nil {
@@ -224,6 +272,12 @@ func (tx *FrameTx) decodeEnvelope(b []byte) error {
 	tx.ChainID, tx.NonceKeys, tx.NonceSeq = env.ChainID, env.NonceKeys, env.NonceSeq
 	tx.Sender, tx.Frames = env.Sender, env.Frames
 	tx.BlobHashes = env.BlobHashes
+
+	if len(env.NonceKeys) > 0 {
+		tx.Extensions = FrameExtKeyedNonces
+	} else {
+		tx.Extensions = 0
+	}
 
 	return tx.decodeFees(env.Fees)
 }
@@ -351,6 +405,7 @@ func (tx *FrameTx) CopyTx() TxData {
 		NonceKeys:  make([]*uint256.Int, len(tx.NonceKeys)),
 		Frames:     make([]*Frame, len(tx.Frames)),
 		BlobHashes: make([]common.Hash, len(tx.BlobHashes)),
+		Extensions: tx.Extensions,
 		Sidecar:    tx.Sidecar,
 		ChainID:    new(uint256.Int),
 		Fees: FrameFees{
@@ -385,8 +440,40 @@ func (tx *FrameTx) CopyTx() TxData {
 // GetChainID returns the destination chain id.
 func (tx *FrameTx) GetChainID() *big.Int { return u256ToBig(tx.ChainID) }
 
-// GetNonce returns the sender's account nonce.
+// GetNonce returns the nonce sequence number. For the legacy key set this is the
+// sender's account nonce, which is what the engine tracks.
 func (tx *FrameTx) GetNonce() uint64 { return tx.NonceSeq }
+
+// HasKeyedNonces reports whether EIP-8250 keyed nonces are enabled on the transaction,
+// as opposed to base EIP-8141 where nonce_keys is reserved empty.
+func (tx *FrameTx) HasKeyedNonces() bool {
+	return tx.Extensions.Has(FrameExtKeyedNonces)
+}
+
+// WithExtensions binds the chain's active protocol extensions to the transaction and
+// returns it. Use this after generic DecodeTx or UnmarshalJSONTx when evaluating gas
+// or static validity under a specific fork's rules.
+func (tx *FrameTx) WithExtensions(ext FrameExtensions) *FrameTx {
+	tx.Extensions = ext
+
+	return tx
+}
+
+// UsesLegacyNonce reports whether NonceSeq addresses the sender's ordinary account
+// nonce, which is whenever NonceKeys is empty.
+func (tx *FrameTx) UsesLegacyNonce() bool {
+	return len(tx.NonceKeys) == 0
+}
+
+// UsesSingleUseNonce reports whether the transaction is in EIP-8250's single-use form:
+// a non-empty key set with NonceSeq at MaxNonceSeq, which approval exhausts for good.
+func (tx *FrameTx) UsesSingleUseNonce() bool {
+	return tx.HasKeyedNonces() && len(tx.NonceKeys) > 0 && tx.NonceSeq == MaxNonceSeq
+}
+
+// UsesAccountNonce reports whether NonceSeq addresses the sender's account nonce, which
+// implements IndependentNonceTx for the engine's nonce tracking.
+func (tx *FrameTx) UsesAccountNonce() bool { return tx.UsesLegacyNonce() }
 
 // GetGas returns the maximum gas the transaction can consume, which is the budget the
 // payer is charged against.
@@ -557,6 +644,35 @@ func (tx *FrameTx) DecodePayload(b []byte) error {
 	return nil
 }
 
+// DecodeFrameTxWithExtensions parses a canonical or network-encoded EIP-8141 frame
+// transaction and binds ext explicitly (see FrameExtensions), keeping gas accounting
+// and static validation consistent with the target chain fork.
+func DecodeFrameTxWithExtensions(b []byte, ext FrameExtensions) (*Transaction, error) {
+	if len(b) == 0 {
+		return nil, errEmptyTypedTx
+	}
+
+	if b[0] != FrameTxType {
+		return nil, fmt.Errorf("%w: expected type 0x%02x, got 0x%02x", ErrInvalidFrameTx, FrameTxType, b[0])
+	}
+
+	if len(b) <= 1 {
+		return nil, errShortTypedTx
+	}
+
+	inner := &FrameTx{}
+	if err := inner.DecodePayload(b[1:]); err != nil {
+		return nil, err
+	}
+
+	inner.Extensions = ext
+
+	tx := &Transaction{}
+	tx.setDecoded(inner)
+
+	return tx, nil
+}
+
 // SigHash returns the canonical signature hash.
 //
 // Each leading PROOF frame's data is replaced by [claim, len(proof)]. An unset max_fee
@@ -632,9 +748,17 @@ func P256Signer(qx, qy *big.Int) common.Address {
 	return common.BytesToAddress(crypto.Keccak256(buf)[12:])
 }
 
-// IntrinsicGas returns the transaction's intrinsic cost, which is derivable from the
-// transaction fields alone and charged entirely in the execution dimension.
+// IntrinsicGas returns the transaction's intrinsic cost under tx.Extensions, which is
+// derivable from the transaction fields alone and charged entirely in the execution
+// dimension.
 func (tx *FrameTx) IntrinsicGas() uint64 {
+	return tx.IntrinsicGasFor(tx.Extensions)
+}
+
+// IntrinsicGasFor returns the transaction's intrinsic cost under the given protocol
+// extensions. Use this when pricing a decoded transaction for a known chain fork
+// without mutating tx.Extensions.
+func (tx *FrameTx) IntrinsicGasFor(ext FrameExtensions) uint64 {
 	gas := saturatingAdd(uint64(FrameTxIntrinsicCost), saturatingMul(uint64(len(tx.Frames)), FrameTxPerFrameCost))
 
 	for _, frame := range tx.Frames {
@@ -642,18 +766,70 @@ func (tx *FrameTx) IntrinsicGas() uint64 {
 		gas = saturatingAdd(gas, tx.valueCost(frame))
 	}
 
-	return saturatingAdd(gas, tx.DependencyProofGas())
+	gas = saturatingAdd(gas, calldataCost(tx.extensionCalldataFor(ext)))
+	gas = saturatingAdd(gas, tx.DependencyProofGas())
+
+	return saturatingAdd(gas, tx.keyedNonceAccessCostFor(ext))
 }
 
-// CalldataFloorGas returns the EIP-7976 floor cost of the transaction's data.
+// keyedNonceAccessCostFor returns EIP-8250's keyed_nonce_access_cost, charged in both
+// the intrinsic cost and the calldata floor: KeyedNonceAccessCost per selected key.
+// The account nonce (empty key set) and base EIP-8141 pay nothing.
+func (tx *FrameTx) keyedNonceAccessCostFor(ext FrameExtensions) uint64 {
+	if !ext.Has(FrameExtKeyedNonces) || len(tx.NonceKeys) == 0 {
+		return 0
+	}
+
+	return saturatingMul(uint64(len(tx.NonceKeys)), KeyedNonceAccessCost)
+}
+
+// extensionCalldataFor returns the encoding EIP-8250 prices as transaction data:
+// rlp(nonce_keys) || rlp(nonce_seq) (including when nonce_keys is empty). The keyed
+// single-use sequence (len(nonce_keys) > 0 && nonce_seq == MaxNonceSeq) is exempt
+// (EIPs#12534). Base EIP-8141 does not price nonce_keys or nonce as calldata.
+func (tx *FrameTx) extensionCalldataFor(ext FrameExtensions) []byte {
+	if !ext.Has(FrameExtKeyedNonces) {
+		return nil
+	}
+
+	var buf bytes.Buffer
+
+	if err := rlp.Encode(&buf, tx.NonceKeys); err != nil {
+		return nil
+	}
+
+	if len(tx.NonceKeys) > 0 && tx.NonceSeq == MaxNonceSeq {
+		return buf.Bytes()
+	}
+
+	if err := rlp.Encode(&buf, tx.NonceSeq); err != nil {
+		return nil
+	}
+
+	return buf.Bytes()
+}
+
+// CalldataFloorGas returns the EIP-7976 floor cost of the transaction's data under
+// tx.Extensions.
 func (tx *FrameTx) CalldataFloorGas() uint64 {
+	return tx.CalldataFloorGasFor(tx.Extensions)
+}
+
+// CalldataFloorGasFor returns the EIP-7976 floor cost of the transaction's data under
+// the given protocol extensions.
+func (tx *FrameTx) CalldataFloorGasFor(ext FrameExtensions) uint64 {
 	tokens := uint64(0)
 
 	for _, frame := range tx.Frames {
 		tokens = saturatingAdd(tokens, floorTokens(frame.Data))
 	}
 
+	// EIP-8250 prices its nonce encoding alongside the other transaction data:
+	// weighted tokens in the intrinsic cost, flat floor tokens here.
+	tokens = saturatingAdd(tokens, floorTokens(tx.extensionCalldataFor(ext)))
+
 	gas := saturatingAdd(uint64(FrameTxIntrinsicCost), saturatingMul(uint64(len(tx.Frames)), FrameTxPerFrameCost))
+	gas = saturatingAdd(gas, tx.keyedNonceAccessCostFor(ext))
 	gas = saturatingAdd(gas, tx.DependencyProofGas())
 
 	for _, frame := range tx.Frames {
@@ -663,25 +839,39 @@ func (tx *FrameTx) CalldataFloorGas() uint64 {
 	return saturatingAdd(gas, saturatingMul(TotalCostFloorPerToken, tokens))
 }
 
-// ExecutionGas returns the intrinsic cost plus the declared frame execution budgets,
-// which is the transaction's reservation against the block execution gas dimension.
+// ExecutionGas returns the intrinsic cost plus the declared frame execution budgets
+// under tx.Extensions, which is the transaction's reservation against the block
+// execution gas dimension.
 func (tx *FrameTx) ExecutionGas() uint64 {
-	gas := tx.IntrinsicGas()
+	return tx.ExecutionGasFor(tx.Extensions)
+}
+
+// ExecutionGasFor returns the transaction's execution gas reservation under the given
+// protocol extensions.
+func (tx *FrameTx) ExecutionGasFor(ext FrameExtensions) uint64 {
+	gas := tx.IntrinsicGasFor(ext)
 
 	for _, frame := range tx.Frames {
 		gas = saturatingAdd(gas, frame.Limits.Execution)
 	}
 
-	if floor := tx.CalldataFloorGas(); floor > gas {
+	if floor := tx.CalldataFloorGasFor(ext); floor > gas {
 		return floor
 	}
 
 	return gas
 }
 
-// MaxGas returns the maximum gas the transaction can consume across both dimensions.
+// MaxGas returns the maximum gas the transaction can consume across both dimensions
+// under tx.Extensions.
 func (tx *FrameTx) MaxGas() uint64 {
-	standard := tx.IntrinsicGas()
+	return tx.MaxGasFor(tx.Extensions)
+}
+
+// MaxGasFor returns the maximum gas the transaction can consume across both dimensions
+// under the given protocol extensions.
+func (tx *FrameTx) MaxGasFor(ext FrameExtensions) uint64 {
+	standard := tx.IntrinsicGasFor(ext)
 	stateGas := tx.GetStateGas()
 
 	for _, frame := range tx.Frames {
@@ -690,7 +880,7 @@ func (tx *FrameTx) MaxGas() uint64 {
 
 	standard = saturatingAdd(standard, stateGas)
 
-	if floor := saturatingAdd(tx.CalldataFloorGas(), stateGas); floor > standard {
+	if floor := saturatingAdd(tx.CalldataFloorGasFor(ext), stateGas); floor > standard {
 		return floor
 	}
 
@@ -888,11 +1078,13 @@ func (tx *FrameTx) DecodeJSONTx(fields *JSONTxFields) error {
 	}
 
 	if len(dec.NonceKeys) > 0 {
+		tx.Extensions = FrameExtKeyedNonces
 		tx.NonceKeys = make([]*uint256.Int, 0, len(dec.NonceKeys))
 		for _, key := range dec.NonceKeys {
 			tx.NonceKeys = append(tx.NonceKeys, jsonU256(key))
 		}
 	} else {
+		tx.Extensions = 0
 		tx.NonceKeys = nil
 	}
 

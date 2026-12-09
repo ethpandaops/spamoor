@@ -1,7 +1,8 @@
 # Frame Transaction Fuzzer (`frametx-fuzz`)
 
 Fuzzes [EIP-8141](https://eips.ethereum.org/EIPS/eip-8141) frame transactions and everything
-stacked on them — [EIP-8272](https://eips.ethereum.org/EIPS/eip-8272) recent roots and
+stacked on them — [EIP-8250](https://eips.ethereum.org/EIPS/eip-8250) keyed nonces,
+[EIP-8272](https://eips.ethereum.org/EIPS/eip-8272) recent roots and
 [EIP-7906](https://eips.ethereum.org/EIPS/eip-7906) ASSERT frames — by generating transactions
 across every dimension they define and reporting what was reached.
 
@@ -29,7 +30,7 @@ actionable result — it means the generator never got there.
 ```
 frametx-fuzz coverage: 20 generated, 10 confirmed, 10 refused, 3 invalid sent (0 accepted),
 covered [arbitrary-witness=6 batch=10 contract-sender=4 expiry-frame=3 frame:probe=13
-introspection-reads=6 p256-signature=4
+introspection-reads=6 keyed-nonce-first-use=10 keyed-nonces=11 p256-signature=4
 prefix:only_verify+pay=7 recent-roots=8 root-edge:same_slot=2 starved-frame=6 …]
 ```
 
@@ -56,7 +57,7 @@ A finding therefore reports both:
 
 ## Dimensions
 
-`--axes` takes a weighted list, e.g. `--axes batches:5,roots:2`. The default, `all`, enables every
+`--axes` takes a weighted list, e.g. `--axes nonces:5,roots:2`. The default, `all`, enables every
 axis with equal weight. An axis whose EIP the chain does not run is disabled automatically.
 
 | Axis | What it varies |
@@ -65,6 +66,7 @@ axis with equal weight. An axis whose EIP the chain does not run is disabled aut
 | `batches` | Atomic batch runs, holding and unrolling |
 | `failures` | Frames built to fail: a revert, or a budget too small for the frame-entry charge |
 | `signatures` | Explicit-message proofs and P256 `PROOF` frames alongside the sender's own |
+| `nonces` | EIP-8250 keyed nonce domains, including how many see their first use, and the single-use form |
 | `roots` | EIP-8272 recent root verifier frames, including the window edges and the cases that must be refused |
 | `assert` | EIP-7906 `ASSERT` frames, and the `TXTRACE`/`EVENTDATACOPY` sweep that only exists inside them |
 | `probe` | Calls into the fixed probe contract, including the introspection sweep |
@@ -180,7 +182,7 @@ its reproduction line, because what a client must reject is part of what is stil
 
 The same applies to the awkward-but-legal cases the generator reaches on its own: recent root
 verifier frames naming roots at the window edges, a slot that was never written, or the same root
-twice.
+twice, and key sets whose sequences have to be read from chain state before they can be used.
 
 ## Usage
 
@@ -206,6 +208,7 @@ spamoor frametx-fuzz -p "<PRIVKEY>" -h http://rpc-host:8545 -t 10
   account code a deploy-led prefix creates)
 
 ### Frame settings
+- `--envelope` — Pin the protocol extension set: `auto` (default), `base`, `keyed`, `full`
 - `--assert-frames` — EIP-7906 `ASSERT` frames: `auto` (probe the chain), `on`, `off`
 - `--user-op-gas`, `--verify-gas`, `--state-gas`, `--amount`, `--expiry-offset`, `--data`
 
@@ -223,9 +226,9 @@ ordinary scenario's starves the generator at a few transactions per block whatev
 ## Requirements
 
 The chain must have an account at the EIP-8141 expiry verifier (`0x81413f0c…FfFf`). On a chain without
-it the scenario warns and re-probes every 30 seconds instead of failing. EIP-8272 recent roots are
-read from their contract the same way, and `--pre-amsterdam-fee-model` is incompatible: frame
-transactions need the EIP-8037 gas model.
+it the scenario warns and re-probes every 30 seconds instead of failing. The active protocol extensions
+(EIP-8250 keyed nonces and EIP-8272 recent roots) are read from their contracts the same way, and
+`--pre-amsterdam-fee-model` is incompatible: frame transactions need the EIP-8037 gas model.
 
 The contracts are ordinary contracts and devnet genesis files carry them from block 0, before the fork
 activates, so finding them does not mean frame transactions are accepted yet. Before probing

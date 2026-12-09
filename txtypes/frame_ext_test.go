@@ -23,6 +23,47 @@ func keccakHex(t *testing.T, s string) common.Hash {
 	return crypto.Keccak256Hash(raw)
 }
 
+func TestNonceManagerSlot(t *testing.T) {
+	sender := common.HexToAddress("0x8943545177806ed17b9f23f0a21ee5948ecaa776")
+
+	// keccak256(pad32(sender) || pad32(key)), with both operands written out.
+	want := keccakHex(t,
+		"0000000000000000000000008943545177806ed17b9f23f0a21ee5948ecaa776"+
+			"0000000000000000000000000000000000000000000000000000000000000007")
+
+	if got := NonceManagerSlot(sender, uint256.NewInt(7)); got != want {
+		t.Errorf("slot for key 7 = %s, want %s", got, want)
+	}
+
+	// Distinct keys and distinct senders must not collide.
+	other := NonceManagerSlot(sender, uint256.NewInt(9))
+	if other == want {
+		t.Error("keys 7 and 9 map to the same slot")
+	}
+
+	if NonceManagerSlot(common.Address{}, uint256.NewInt(7)) == want {
+		t.Error("different senders map to the same slot")
+	}
+}
+
+func TestNonceKeysHash(t *testing.T) {
+	// keccak256(uint256(len) || uint256(k) for k in keys)
+	want := keccakHex(t,
+		"0000000000000000000000000000000000000000000000000000000000000002"+
+			"0000000000000000000000000000000000000000000000000000000000000007"+
+			"0000000000000000000000000000000000000000000000000000000000000009")
+
+	got := NonceKeysHash([]*uint256.Int{uint256.NewInt(7), uint256.NewInt(9)})
+	if got != want {
+		t.Errorf("nonce keys hash = %s, want %s", got, want)
+	}
+
+	// The hash must distinguish key sets, not just their length.
+	if NonceKeysHash([]*uint256.Int{uint256.NewInt(9), uint256.NewInt(7)}) == want {
+		t.Error("key order does not affect the hash")
+	}
+}
+
 func TestRecentRootDerivations(t *testing.T) {
 	source := common.HexToAddress("0x8943545177806ed17b9f23f0a21ee5948ecaa776")
 	salt := common.HexToHash("0x01")
@@ -149,7 +190,7 @@ func TestRecentRootVerifierFrame(t *testing.T) {
 	build := func(frames ...*Frame) *FrameTx {
 		all := append([]*Frame{Secp256k1ProofFrame(sender)}, frames...)
 
-		return NewFrameTx(uint256.NewInt(1), sender, 0,
+		return NewFrameTxWithExtensions(0, uint256.NewInt(1), sender, 0,
 			FrameFees{GasFeeCap: uint256.NewInt(1)}, all)
 	}
 
@@ -207,5 +248,54 @@ func TestRecentRootReferenceUsable(t *testing.T) {
 		if got := RecentRootReferenceUsable(current, tc.slot); got != tc.want {
 			t.Errorf("%s: usable = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestFrameTxUsesAccountNonce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tx   *FrameTx
+		want bool
+	}{
+		{
+			name: "base 8141 empty nonce_keys",
+			tx:   &FrameTx{},
+			want: true,
+		},
+		{
+			name: "empty key set is the account nonce",
+			tx:   (&FrameTx{}).WithNonceKeys(nil, 3),
+			want: true,
+		},
+		{
+			name: "key zero is an independent domain",
+			tx:   (&FrameTx{}).WithNonceKeys([]*uint256.Int{uint256.NewInt(0)}, 3),
+			want: false,
+		},
+		{
+			name: "non-zero key is an independent domain",
+			tx:   (&FrameTx{}).WithNonceKeys([]*uint256.Int{uint256.NewInt(7)}, 3),
+			want: false,
+		},
+		{
+			name: "multiple keys are an independent domain",
+			tx:   (&FrameTx{}).WithNonceKeys([]*uint256.Int{uint256.NewInt(7), uint256.NewInt(9)}, 3),
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.tx.UsesAccountNonce(); got != tc.want {
+				t.Errorf("UsesAccountNonce = %v, want %v", got, tc.want)
+			}
+
+			if got := NewTx(tc.tx).UsesAccountNonce(); got != tc.want {
+				t.Errorf("Transaction.UsesAccountNonce = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// Every other type is sequenced by the account nonce.
+	if !NewTx(&DynamicFeeTx{}).UsesAccountNonce() {
+		t.Error("dynamic fee transactions must use the account nonce")
 	}
 }

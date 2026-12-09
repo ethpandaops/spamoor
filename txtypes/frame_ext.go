@@ -6,10 +6,32 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/holiman/uint256"
 )
 
-// Protocol state derivations for EIP-8272 recent roots. Reading the resulting slots is
-// the caller's business.
+// Protocol state derivations for the two EIPs stacked on the frame transaction:
+// EIP-8250 keyed nonces and EIP-8272 recent roots. Reading the resulting slots is the
+// caller's business.
+
+// EIP-8250 keyed nonce constants.
+const (
+	// KeyedNonceFirstUseStateGas is the state gas a never-before-used nonce key costs:
+	// one fresh storage slot under NONCE_MANAGER. It is charged from the limits.state
+	// of the frame executing the payment-scoped APPROVE and attributed to that frame's
+	// receipt. It does not count toward MaxVerifyGas, but the prefix's summed state
+	// budgets stay under MaxVerifyStateGas, which is what bounds how many fresh keys a
+	// mempool-legal transaction may open.
+	KeyedNonceFirstUseStateGas = StateBytesPerStorageSet * CostPerStateByte
+
+	// KeyedNonceAccessCost is the execution gas each key of a non-empty key set pays in
+	// both the intrinsic cost and the calldata floor: COLD_STORAGE_ACCESS + STORAGE_WRITE
+	// (EIP-8038) for the protocol's cold read and write of its NONCE_MANAGER slot.
+	KeyedNonceAccessCost = 2_100 + 10_000
+
+	// MaxNonceSeq is EIP-8250's inclusive bound on nonce_seq; with a non-empty key set
+	// it marks the single-use form, which exhausts every selected key.
+	MaxNonceSeq = uint64(1<<64 - 1)
+)
 
 // EIP-8272 recent root constants.
 const (
@@ -32,6 +54,75 @@ var (
 	// RecentRootStorageDomain separates storage keys from committed entry hashes.
 	RecentRootStorageDomain = crypto.Keccak256Hash([]byte("RECENT_ROOT_STORAGE"))
 )
+
+// NonceManagerSlot returns the NonceManager storage slot holding the sequence of one
+// keyed nonce domain, keccak256(pad32(sender) || pad32(key)).
+//
+// The slot is only meaningful for a keyed domain; the account nonce lives in the
+// account itself. A slot at MaxNonceSeq is an exhausted key.
+func NonceManagerSlot(sender common.Address, key *uint256.Int) common.Hash {
+	var buf [64]byte
+
+	copy(buf[12:32], sender.Bytes())
+
+	if key != nil {
+		key.WriteToSlice(buf[32:64])
+	}
+
+	return crypto.Keccak256Hash(buf[:])
+}
+
+// NonceKeysHash returns EIP-8250's nonce_keys_hash, the value TXPARAM 0x0E reports.
+//
+// Valid key sets are strictly increasing, so the hash has one canonical form per
+// selected key set.
+func NonceKeysHash(keys []*uint256.Int) common.Hash {
+	buf := make([]byte, 0, 32*(len(keys)+1))
+
+	var word [32]byte
+
+	binary.BigEndian.PutUint64(word[24:], uint64(len(keys)))
+	buf = append(buf, word[:]...)
+
+	for _, key := range keys {
+		word = [32]byte{}
+		if key != nil {
+			key.WriteToSlice(word[:])
+		}
+
+		buf = append(buf, word[:]...)
+	}
+
+	return crypto.Keccak256Hash(buf)
+}
+
+// WithNonceKeys selects an EIP-8250 key set and its shared sequence number.
+//
+// Every selected key must currently sit at seq, and a successful payment approval moves
+// all of them to seq+1 together. Keys must be strictly increasing. An empty key set
+// selects the account nonce (see WithLegacyNonce), a seq of MaxNonceSeq the single-use
+// form (see WithSingleUseNonceKeys).
+func (tx *FrameTx) WithNonceKeys(keys []*uint256.Int, seq uint64) *FrameTx {
+	tx.Extensions |= FrameExtKeyedNonces
+	tx.NonceKeys = keys
+	tx.NonceSeq = seq
+
+	return tx
+}
+
+// WithSingleUseNonceKeys selects a non-empty EIP-8250 key set in its single-use form:
+// every key must be unused, and a successful payment approval exhausts all of them.
+func (tx *FrameTx) WithSingleUseNonceKeys(keys []*uint256.Int) *FrameTx {
+	return tx.WithNonceKeys(keys, MaxNonceSeq)
+}
+
+// WithLegacyNonce clears NonceKeys so the transaction uses the sender's account nonce
+// (empty nonce_keys). NonceSeq and Extensions are left unchanged.
+func (tx *FrameTx) WithLegacyNonce() *FrameTx {
+	tx.NonceKeys = nil
+
+	return tx
+}
 
 // RecentRootReference is one tuple of an EIP-8272 recent root verifier frame: a root a
 // source committed during a slot.

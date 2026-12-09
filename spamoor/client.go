@@ -501,8 +501,9 @@ func (client *Client) GetCodeAt(ctx context.Context, address common.Address) ([]
 
 // GetStorageAt returns the value of a contract storage slot at the latest block.
 //
-// Protocol-managed storage is how EIP-8272 exposes committed roots under
-// RecentRootAddress without a read call.
+// Protocol-managed storage is how the extension EIPs expose their state: EIP-8250 keeps
+// keyed nonce sequences under NonceManager and EIP-8272 keeps committed roots under
+// RecentRootAddress, and neither contract exposes a read call.
 func (client *Client) GetStorageAt(ctx context.Context, address common.Address, key common.Hash) (common.Hash, error) {
 	var result hexutil.Bytes
 	if err := client.callRPC(ctx, false, &result, "eth_getStorageAt", address, key, "latest"); err != nil {

@@ -56,6 +56,7 @@ run. Use `--verify-frames=false` to send load without checking.
 
 ### Frame Settings
 - `--shapes` - Weighted list of frame shapes to send (default: `all`)
+- `--envelope` - Protocol extension set: `auto` (default), `full`, `keyed`, `base`
 - `--frames-per-tx` - Number of user operation frames for the `batch` shape (default: 4)
 - `--user-op-gas` - Execution gas limit per user operation frame (default: 30000)
 - `--verify-gas` - Execution gas limit for validation frames (default: 5000)
@@ -86,6 +87,18 @@ run. Use `--verify-frames=false` to send load without checking.
 - `-v, --verbose` - Enable verbose output
 - `--log-txs` - Log all submitted transactions
 - `--timeout` - Scenario timeout, e.g. `1h` or `30m`
+
+## Protocol extensions
+
+EIP-8141 reserves `nonce_keys` as an empty list in the 7-field payload (`[chain_id, nonce_keys, nonce, sender, frames, fees, blob_versioned_hashes]`), so base EIP-8141 and EIP-8250 share the same wire layout and signature hash. `--envelope` selects which extension rules and gas pricing apply:
+
+| `--envelope` | extensions |
+|---|---|
+| `base` | EIP-8141 alone (`nonce_keys == []`) |
+| `keyed` | + EIP-8250 keyed nonces and nonce-calldata pricing |
+| `full` | every extension, currently the same as `keyed` |
+
+`auto`, the default, probes the chain's predeploys at startup and selects the active extension set. EIP-8272 recent roots are verified by an ordinary `VERIFY` frame calling the recent root contract, which `frametx-fuzz` exercises.
 
 ## Gas budgets
 

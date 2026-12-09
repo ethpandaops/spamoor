@@ -318,6 +318,47 @@ func TestFrameIntrinsicGas(t *testing.T) {
 	}
 }
 
+// TestFrameKeyedNonceAccessCost checks that each nonce key adds EIP-8250's
+// KEYED_NONCE_ACCESS_COST to both the intrinsic cost and the calldata floor, and that
+// the empty legacy key set adds nothing.
+func TestFrameKeyedNonceAccessCost(t *testing.T) {
+	sender := common.HexToAddress("0xaaaa000000000000000000000000000000000001")
+	newTx := func() *FrameTx {
+		return NewFrameTxWithExtensions(FrameExtKeyedNonces, testChainID, sender, 0,
+			FrameFees{GasFeeCap: uint256.NewInt(1e9)},
+			[]*Frame{
+				Secp256k1ProofFrame(sender),
+				SelfVerifyFrame(FrameLimits{Execution: 5_000}),
+			},
+		)
+	}
+
+	legacy := newTx()
+	keyed := newTx().WithNonceKeys([]*uint256.Int{uint256.NewInt(7), uint256.NewInt(9)}, 3)
+
+	if got := legacy.keyedNonceAccessCostFor(legacy.Extensions); got != 0 {
+		t.Fatalf("legacy key set access cost = %d, want 0", got)
+	}
+
+	if got := keyed.keyedNonceAccessCostFor(keyed.Extensions); got != 2*12_100 {
+		t.Fatalf("two-key access cost = %d, want %d", got, 2*12_100)
+	}
+
+	// Only the nonce encoding and the access cost differ between the two.
+	legacyExt, keyedExt := legacy.extensionCalldataFor(legacy.Extensions), keyed.extensionCalldataFor(keyed.Extensions)
+
+	wantIntrinsic := legacy.IntrinsicGas() - calldataCost(legacyExt) + calldataCost(keyedExt) + 2*12_100
+	if got := keyed.IntrinsicGas(); got != wantIntrinsic {
+		t.Fatalf("intrinsic gas = %d, want %d", got, wantIntrinsic)
+	}
+
+	wantFloor := legacy.CalldataFloorGas() +
+		TotalCostFloorPerToken*(weightedTokens(keyedExt)-weightedTokens(legacyExt)) + 2*12_100
+	if got := keyed.CalldataFloorGas(); got != wantFloor {
+		t.Fatalf("calldata floor gas = %d, want %d", got, wantFloor)
+	}
+}
+
 // TestFrameValidatePayload checks the static validity rules.
 func TestFrameValidatePayload(t *testing.T) {
 	key, err := crypto.GenerateKey()
@@ -810,9 +851,9 @@ func TestFrameProofBytesValidation(t *testing.T) {
 	}
 }
 
-// TestFrameEnvelopeShapes checks that EIP-8141 encodes the canonical 7-field payload
-// (with reserved empty nonce_keys), round-trips through binary and JSON preserving hash
-// and gas math, and rejects legacy 6-field and 8-field payloads.
+// TestFrameEnvelopeShapes checks that both base EIP-8141 and EIP-8141+EIP-8250 encode
+// the 7-field payload (with reserved empty nonce_keys in base EIP-8141), round-trip
+// preserving hash and signature hash, and reject legacy 6-field payloads.
 func TestFrameEnvelopeShapes(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -821,84 +862,200 @@ func TestFrameEnvelopeShapes(t *testing.T) {
 
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
-	tx := NewFrameTx(testChainID, sender, 7,
-		FrameFees{GasTipCap: uint256.NewInt(1e9), GasFeeCap: uint256.NewInt(20e9)},
-		[]*Frame{
-			Secp256k1ProofFrame(sender),
-			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
-			UserOpFrame(&testTarget, nil, nil, FrameLimits{Execution: 30_000}),
+	shapes := []struct {
+		name           string
+		extensions     FrameExtensions
+		nonceKeys      []*uint256.Int
+		wantExtensions FrameExtensions
+	}{
+		{"8141", 0, nil, 0},
+		{"8141+8250-empty", FrameExtKeyedNonces, nil, 0},
+		{"8141+8250-keyed", FrameExtKeyedNonces, []*uint256.Int{uint256.NewInt(5)}, FrameExtKeyedNonces},
+	}
+
+	for _, shape := range shapes {
+		t.Run(shape.name, func(t *testing.T) {
+			tx := NewFrameTxWithExtensions(shape.extensions, testChainID, sender, 7,
+				FrameFees{GasTipCap: uint256.NewInt(1e9), GasFeeCap: uint256.NewInt(20e9)},
+				[]*Frame{
+					Secp256k1ProofFrame(sender),
+					SelfVerifyFrame(FrameLimits{Execution: 5_000}),
+					UserOpFrame(&testTarget, nil, nil, FrameLimits{Execution: 30_000}),
+				})
+			tx.NonceKeys = shape.nonceKeys
+
+			signed, err := SignTx(NewTx(tx), testChainID.ToBig(), key)
+			if err != nil {
+				t.Fatalf("failed signing: %v", err)
+			}
+
+			inner, _ := signed.Inner().(*FrameTx)
+			if err := inner.ValidatePayload(); err != nil {
+				t.Fatalf("payload should be valid: %v", err)
+			}
+
+			encoded, err := signed.MarshalBinary()
+			if err != nil {
+				t.Fatalf("failed encoding: %v", err)
+			}
+
+			// Every EIP-8141 payload carries 7 fields (with nonce_keys at index 1).
+			count, err := countRLPFields(encoded[1:])
+			if err != nil {
+				t.Fatalf("failed counting fields: %v", err)
+			}
+
+			if count != 7 {
+				t.Fatalf("payload has %d fields, want 7", count)
+			}
+
+			decoded, err := DecodeTx(encoded)
+			if err != nil {
+				t.Fatalf("failed decoding: %v", err)
+			}
+
+			back, ok := decoded.Inner().(*FrameTx)
+			if !ok {
+				t.Fatalf("decoded to %T", decoded.Inner())
+			}
+
+			if back.Extensions != shape.wantExtensions {
+				t.Fatalf("extensions = %s, want %s", back.Extensions, shape.wantExtensions)
+			}
+
+			if decoded.Hash() != signed.Hash() {
+				t.Fatalf("hash changed: %s != %s", decoded.Hash(), signed.Hash())
+			}
+
+			if back.NonceSeq != 7 {
+				t.Fatalf("nonce did not survive: %d", back.NonceSeq)
+			}
+
+			if len(back.NonceKeys) != len(shape.nonceKeys) {
+				t.Fatalf("nonce keys length = %d, want %d", len(back.NonceKeys), len(shape.nonceKeys))
+			}
+
+			// Fork-parameterized helpers compute exact gas and validation without mutating back.
+			if got := back.IntrinsicGasFor(shape.extensions); got != inner.IntrinsicGas() {
+				t.Fatalf("IntrinsicGasFor(%s) = %d, want %d", shape.extensions, got, inner.IntrinsicGas())
+			}
+
+			if got := back.CalldataFloorGasFor(shape.extensions); got != inner.CalldataFloorGas() {
+				t.Fatalf("CalldataFloorGasFor(%s) = %d, want %d", shape.extensions, got, inner.CalldataFloorGas())
+			}
+
+			if got := back.ExecutionGasFor(shape.extensions); got != inner.ExecutionGas() {
+				t.Fatalf("ExecutionGasFor(%s) = %d, want %d", shape.extensions, got, inner.ExecutionGas())
+			}
+
+			if got := back.MaxGasFor(shape.extensions); got != inner.MaxGas() {
+				t.Fatalf("MaxGasFor(%s) = %d, want %d", shape.extensions, got, inner.MaxGas())
+			}
+
+			if err := back.ValidatePayloadFor(shape.extensions); err != nil {
+				t.Fatalf("ValidatePayloadFor(%s) rejected valid payload: %v", shape.extensions, err)
+			}
+
+			// DecodeFrameTxWithExtensions binds the chain's active extensions at decode time,
+			// so gas and validation match the build path directly without manual mutation.
+			decodedExt, err := DecodeFrameTxWithExtensions(encoded, shape.extensions)
+			if err != nil {
+				t.Fatalf("DecodeFrameTxWithExtensions failed: %v", err)
+			}
+
+			backExt, ok := decodedExt.Inner().(*FrameTx)
+			if !ok {
+				t.Fatalf("decoded to %T", decodedExt.Inner())
+			}
+
+			if backExt.Extensions != shape.extensions {
+				t.Fatalf("decoded extensions = %s, want %s", backExt.Extensions, shape.extensions)
+			}
+
+			if decodedExt.Hash() != signed.Hash() {
+				t.Fatalf("hash changed: %s != %s", decodedExt.Hash(), signed.Hash())
+			}
+
+			if backExt.IntrinsicGas() != inner.IntrinsicGas() {
+				t.Fatalf("intrinsic gas = %d, want %d", backExt.IntrinsicGas(), inner.IntrinsicGas())
+			}
+
+			if backExt.CalldataFloorGas() != inner.CalldataFloorGas() {
+				t.Fatalf("calldata floor gas = %d, want %d", backExt.CalldataFloorGas(), inner.CalldataFloorGas())
+			}
+
+			if backExt.MaxGas() != inner.MaxGas() {
+				t.Fatalf("max gas = %d, want %d", backExt.MaxGas(), inner.MaxGas())
+			}
+
+			if err := backExt.ValidatePayload(); err != nil {
+				t.Fatalf("ValidatePayload after DecodeFrameTxWithExtensions: %v", err)
+			}
+
+			// WithExtensions on a JSON-decoded tx yields identical gas math too.
+			asJSON, err := signed.MarshalJSON()
+			if err != nil {
+				t.Fatalf("MarshalJSON failed: %v", err)
+			}
+
+			fromJSON, err := UnmarshalJSONTx(asJSON)
+			if err != nil {
+				t.Fatalf("UnmarshalJSONTx failed: %v", err)
+			}
+
+			jsonInner := fromJSON.Inner().(*FrameTx).WithExtensions(shape.extensions)
+			if jsonInner.IntrinsicGas() != inner.IntrinsicGas() || jsonInner.CalldataFloorGas() != inner.CalldataFloorGas() {
+				t.Fatalf("JSON decoded gas mismatch: intrinsic=%d/%d floor=%d/%d",
+					jsonInner.IntrinsicGas(), inner.IntrinsicGas(),
+					jsonInner.CalldataFloorGas(), inner.CalldataFloorGas())
+			}
+
+			// Under base EIP-8141, non-empty nonce_keys must be rejected even though generic
+			// DecodeTx inferred FrameExtKeyedNonces from the wire.
+			if len(shape.nonceKeys) > 0 {
+				if err := back.ValidatePayloadFor(0); err == nil {
+					t.Fatal("ValidatePayloadFor(0) accepted non-empty nonce_keys")
+				}
+
+				baseDecoded, err := DecodeFrameTxWithExtensions(encoded, 0)
+				if err != nil {
+					t.Fatalf("DecodeFrameTxWithExtensions(0) failed: %v", err)
+				}
+
+				baseInner := baseDecoded.Inner().(*FrameTx)
+				if baseInner.UsesLegacyNonce() || baseInner.UsesAccountNonce() {
+					t.Fatal("DecodeFrameTxWithExtensions(0) on non-empty nonce_keys must not report legacy/account nonce")
+				}
+
+				if err := baseInner.ValidatePayload(); err == nil {
+					t.Fatal("ValidatePayload after DecodeFrameTxWithExtensions(0) accepted non-empty nonce_keys")
+				}
+			}
+
+			// On EIP-8250 with empty nonce_keys, rlp([]) || rlp(7) = 0xc0 0x07 (2 non-zero bytes)
+			// adds 32 execution gas to intrinsic and 128 gas to calldata floor compared to base 8141.
+			if shape.extensions.Has(FrameExtKeyedNonces) && len(shape.nonceKeys) == 0 {
+				if diff := back.IntrinsicGasFor(FrameExtKeyedNonces) - back.IntrinsicGasFor(0); diff != 32 {
+					t.Fatalf("EIP-8250 empty-key intrinsic delta = %d, want 32", diff)
+				}
+
+				if diff := back.CalldataFloorGasFor(FrameExtKeyedNonces) - back.CalldataFloorGasFor(0); diff != 128 {
+					t.Fatalf("EIP-8250 empty-key floor delta = %d, want 128", diff)
+				}
+			}
 		})
-
-	signed, err := SignTx(NewTx(tx), testChainID.ToBig(), key)
-	if err != nil {
-		t.Fatalf("failed signing: %v", err)
 	}
 
-	inner, _ := signed.Inner().(*FrameTx)
-	if err := inner.ValidatePayload(); err != nil {
-		t.Fatalf("payload should be valid: %v", err)
+	if _, err := DecodeFrameTxWithExtensions(nil, 0); err == nil {
+		t.Fatal("DecodeFrameTxWithExtensions accepted empty input")
 	}
 
-	encoded, err := signed.MarshalBinary()
-	if err != nil {
-		t.Fatalf("failed encoding: %v", err)
+	if _, err := DecodeFrameTxWithExtensions([]byte{FrameTxType}, 0); err == nil {
+		t.Fatal("DecodeFrameTxWithExtensions accepted type-only input")
 	}
 
-	// Every EIP-8141 payload carries 7 fields (with empty nonce_keys at index 1).
-	count, err := countRLPFields(encoded[1:])
-	if err != nil {
-		t.Fatalf("failed counting fields: %v", err)
-	}
-
-	if count != 7 {
-		t.Fatalf("payload has %d fields, want 7", count)
-	}
-
-	decoded, err := DecodeTx(encoded)
-	if err != nil {
-		t.Fatalf("failed decoding: %v", err)
-	}
-
-	back, ok := decoded.Inner().(*FrameTx)
-	if !ok {
-		t.Fatalf("decoded to %T", decoded.Inner())
-	}
-
-	if decoded.Hash() != signed.Hash() {
-		t.Fatalf("hash changed: %s != %s", decoded.Hash(), signed.Hash())
-	}
-
-	if back.NonceSeq != 7 {
-		t.Fatalf("nonce did not survive: %d", back.NonceSeq)
-	}
-
-	if len(back.NonceKeys) != 0 {
-		t.Fatalf("nonce keys length = %d, want 0", len(back.NonceKeys))
-	}
-
-	if back.IntrinsicGas() != inner.IntrinsicGas() || back.CalldataFloorGas() != inner.CalldataFloorGas() || back.MaxGas() != inner.MaxGas() {
-		t.Fatalf("decoded gas mismatch")
-	}
-
-	if err := back.ValidatePayload(); err != nil {
-		t.Fatalf("ValidatePayload rejected decoded payload: %v", err)
-	}
-
-	asJSON, err := signed.MarshalJSON()
-	if err != nil {
-		t.Fatalf("MarshalJSON failed: %v", err)
-	}
-
-	fromJSON, err := UnmarshalJSONTx(asJSON)
-	if err != nil {
-		t.Fatalf("UnmarshalJSONTx failed: %v", err)
-	}
-
-	jsonInner := fromJSON.Inner().(*FrameTx)
-	if jsonInner.IntrinsicGas() != inner.IntrinsicGas() || jsonInner.CalldataFloorGas() != inner.CalldataFloorGas() {
-		t.Fatalf("JSON decoded gas mismatch: intrinsic=%d/%d floor=%d/%d",
-			jsonInner.IntrinsicGas(), inner.IntrinsicGas(),
-			jsonInner.CalldataFloorGas(), inner.CalldataFloorGas())
+	if _, err := DecodeFrameTxWithExtensions([]byte{DynamicFeeTxType, 0xc0}, 0); err == nil {
+		t.Fatal("DecodeFrameTxWithExtensions accepted non-frame tx type")
 	}
 
 	// Pre-EIPs#12852 6-field payloads (without nonce_keys) and 8-field payloads must be rejected.
@@ -938,8 +1095,8 @@ func TestFrameEnvelopeShapes(t *testing.T) {
 }
 
 // TestFrameWireNonceKeysAndMaxNonceSeqValidation checks wire-level rejection of
-// non-canonical nonce keys at decode time, non-empty nonce_keys at static validation,
-// and nonce == 2^64-1 (MaxNonceSeq).
+// non-canonical nonce keys (leading zero bytes, >32-byte key), wire-decoded duplicate
+// nonce keys, and FrameExtKeyedNonces + empty keys + MaxNonceSeq via ValidatePayloadFor.
 func TestFrameWireNonceKeysAndMaxNonceSeqValidation(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -993,32 +1150,44 @@ func TestFrameWireNonceKeysAndMaxNonceSeqValidation(t *testing.T) {
 			if _, err := DecodeTx(raw); err == nil {
 				t.Fatalf("DecodeTx accepted non-canonical nonce keys (%s)", tc.name)
 			}
+
+			if _, err := DecodeFrameTxWithExtensions(raw, FrameExtKeyedNonces); err == nil {
+				t.Fatalf("DecodeFrameTxWithExtensions accepted non-canonical nonce keys (%s)", tc.name)
+			}
 		})
 	}
 
-	// Wire-decoded non-empty nonce_keys must always be rejected by ValidatePayload.
-	t.Run("wire non-empty nonce keys", func(t *testing.T) {
-		rawNonEmpty, err := rlp.EncodeToBytes([]*uint256.Int{uint256.NewInt(1)})
+	// Wire-decoded duplicate nonce keys must be rejected by static validation.
+	t.Run("wire duplicate nonce keys", func(t *testing.T) {
+		rawDupList, err := rlp.EncodeToBytes([]*uint256.Int{uint256.NewInt(7), uint256.NewInt(7)})
 		if err != nil {
-			t.Fatalf("failed encoding nonce key list: %v", err)
+			t.Fatalf("failed encoding duplicate key list: %v", err)
 		}
 
-		raw := encodeWithRawNonceKeys(rlp.RawValue(rawNonEmpty), 0)
+		raw := encodeWithRawNonceKeys(rlp.RawValue(rawDupList), 0)
 
-		decoded, err := DecodeTx(raw)
+		decoded, err := DecodeFrameTxWithExtensions(raw, FrameExtKeyedNonces)
 		if err != nil {
-			t.Fatalf("DecodeTx failed: %v", err)
+			t.Fatalf("DecodeFrameTxWithExtensions failed: %v", err)
 		}
 
 		inner := decoded.Inner().(*FrameTx)
 		if err := inner.ValidatePayload(); err == nil {
-			t.Fatal("ValidatePayload accepted wire-decoded non-empty nonce_keys")
+			t.Fatal("ValidatePayload accepted wire-decoded duplicate nonce keys")
+		}
+
+		if err := inner.ValidatePayloadFor(FrameExtKeyedNonces); err == nil {
+			t.Fatal("ValidatePayloadFor(FrameExtKeyedNonces) accepted wire-decoded duplicate nonce keys")
+		}
+
+		if err := inner.ValidatePayloadFor(0); err == nil {
+			t.Fatal("ValidatePayloadFor(0) accepted wire-decoded duplicate nonce keys")
 		}
 	})
 
-	// MaxNonceSeq (2^64-1) must always be rejected by ValidatePayload.
-	t.Run("MaxNonceSeq rejected", func(t *testing.T) {
-		tx := NewFrameTx(testChainID, sender, MaxNonceSeq,
+	// Empty nonce_keys with MaxNonceSeq must be rejected under ValidatePayloadFor(FrameExtKeyedNonces).
+	t.Run("empty nonce keys with MaxNonceSeq under ValidatePayloadFor", func(t *testing.T) {
+		tx := NewFrameTxWithExtensions(FrameExtKeyedNonces, testChainID, sender, MaxNonceSeq,
 			FrameFees{GasTipCap: uint256.NewInt(1e9), GasFeeCap: uint256.NewInt(20e9)},
 			[]*Frame{
 				Secp256k1ProofFrame(sender),
@@ -1029,8 +1198,12 @@ func TestFrameWireNonceKeysAndMaxNonceSeqValidation(t *testing.T) {
 			t.Fatalf("failed signing: %v", err)
 		}
 
-		if err := tx.ValidatePayload(); err == nil {
-			t.Fatal("ValidatePayload accepted MaxNonceSeq")
+		if err := tx.ValidatePayloadFor(FrameExtKeyedNonces); err == nil {
+			t.Fatal("ValidatePayloadFor(FrameExtKeyedNonces) accepted empty nonce_keys with MaxNonceSeq")
+		}
+
+		if err := tx.ValidatePayloadFor(0); err == nil {
+			t.Fatal("ValidatePayloadFor(0) accepted empty nonce_keys with MaxNonceSeq")
 		}
 
 		encoded, err := NewTx(tx).MarshalBinary()
@@ -1038,13 +1211,13 @@ func TestFrameWireNonceKeysAndMaxNonceSeqValidation(t *testing.T) {
 			t.Fatalf("MarshalBinary failed: %v", err)
 		}
 
-		decoded, err := DecodeTx(encoded)
+		decoded, err := DecodeFrameTxWithExtensions(encoded, FrameExtKeyedNonces)
 		if err != nil {
-			t.Fatalf("DecodeTx failed: %v", err)
+			t.Fatalf("DecodeFrameTxWithExtensions failed: %v", err)
 		}
 
-		if err := decoded.Inner().(*FrameTx).ValidatePayload(); err == nil {
-			t.Fatal("wire-decoded tx with MaxNonceSeq passed ValidatePayload")
+		if err := decoded.Inner().(*FrameTx).ValidatePayloadFor(FrameExtKeyedNonces); err == nil {
+			t.Fatal("wire-decoded tx with empty nonce_keys and MaxNonceSeq passed ValidatePayloadFor(FrameExtKeyedNonces)")
 		}
 	})
 }
@@ -1071,13 +1244,13 @@ func countRLPFields(payload []byte) (int, error) {
 	return count, nil
 }
 
-// TestFrameReservedNonceConstraints checks that non-empty nonce_keys and nonce == 2^64-1
-// are always rejected by ValidatePayload under EIP-8141.
-func TestFrameReservedNonceConstraints(t *testing.T) {
+// TestFrameExtensionMismatch checks that fields belonging to an inactive extension are
+// rejected rather than silently dropped at encoding time.
+func TestFrameExtensionMismatch(t *testing.T) {
 	sender := common.HexToAddress("0xaaaa000000000000000000000000000000000001")
 
 	base := func() *FrameTx {
-		return NewFrameTx(testChainID, sender, 1,
+		return NewFrameTxWithExtensions(0, testChainID, sender, 1,
 			FrameFees{GasFeeCap: uint256.NewInt(1e9)},
 			[]*Frame{
 				Secp256k1ProofFrame(sender),
@@ -1089,14 +1262,14 @@ func TestFrameReservedNonceConstraints(t *testing.T) {
 	withKeys.NonceKeys = []*uint256.Int{new(uint256.Int)}
 
 	if err := withKeys.ValidatePayload(); err == nil {
-		t.Fatal("non-empty nonce_keys should be rejected")
+		t.Fatal("nonce keys without the EIP-8250 extension should be rejected")
 	}
 
 	atMaxNonce := base()
 	atMaxNonce.NonceSeq = MaxNonceSeq
 
 	if err := atMaxNonce.ValidatePayload(); err == nil {
-		t.Fatal("nonce at 2^64-1 should be rejected")
+		t.Fatal("nonce at 2^64-1 without the EIP-8250 extension should be rejected")
 	}
 }
 

@@ -7,12 +7,13 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/holiman/uint256"
 
 	"github.com/ethpandaops/spamoor/txtypes"
 )
 
 // trackedTx is one submitted transaction the pool follows until it completes: confirmed,
-// replaced by another transaction on its sender's nonce lane, rejected or cancelled.
+// replaced by another transaction on one of its nonce lanes, rejected or cancelled.
 type trackedTx struct {
 	PendingTx
 
@@ -21,8 +22,10 @@ type trackedTx struct {
 	sender     *txSender
 	walletPool *WalletPool
 
-	// seq locates the transaction on its sender's account nonce lane.
+	// seq and keys locate the transaction on its sender's nonce lanes. keys is nil for
+	// the account nonce lane, else the EIP-8250 key set.
 	seq   uint64
+	keys  []uint256.Int
 	laned bool
 
 	// reincluded marks a transaction tracked again after it was reorged out.
@@ -132,18 +135,33 @@ func (lane *txLane) retire(seq uint64, retired []*trackedTx) []*trackedTx {
 	return retired
 }
 
+// retireAt removes and returns the transactions at exactly seq.
+func (lane *txLane) retireAt(seq uint64, retired []*trackedTx) []*trackedTx {
+	idx, found := lane.find(seq)
+	if !found {
+		return retired
+	}
+
+	retired = append(retired, lane.slots[idx].txs...)
+	lane.slots[idx].txs = nil
+	lane.trim()
+
+	return retired
+}
+
 func (lane *txLane) empty() bool {
 	return len(lane.slots) == 0
 }
 
-// txSender is the tracking state of one sender address on its account nonce lane. It
-// exists while the sender has tracked transactions.
+// txSender is the tracking state of one sender address: its account nonce lane and its
+// EIP-8250 keyed lanes. It exists while the sender has tracked transactions.
 type txSender struct {
 	mu      sync.Mutex
 	address common.Address
 	wallet  *Wallet
 
 	account txLane
+	keyed   map[uint256.Int]*txLane
 	pending int
 	removed bool
 
@@ -154,13 +172,72 @@ type txSender struct {
 	suspect      bool
 }
 
-// retire removes every transaction a transaction included at seq makes impossible, the
-// included one among them. Must hold sender.mu.
-func (sender *txSender) retire(seq uint64) []*trackedTx {
-	return sender.account.retire(seq, nil)
+// lanes calls fn for each lane a transaction with the given keys occupies.
+func (sender *txSender) lanes(keys []uint256.Int, create bool, fn func(lane *txLane)) {
+	if keys == nil {
+		fn(&sender.account)
+
+		return
+	}
+
+	for _, key := range keys {
+		lane := sender.keyed[key]
+		if lane == nil {
+			if !create {
+				continue
+			}
+
+			if sender.keyed == nil {
+				sender.keyed = make(map[uint256.Int]*txLane, len(keys))
+			}
+
+			lane = &txLane{}
+			sender.keyed[key] = lane
+		}
+
+		fn(lane)
+
+		if lane.empty() {
+			delete(sender.keyed, key)
+		}
+	}
 }
 
-// pendingTxs returns the tracked transactions in nonce order.
+// retire removes every transaction a transaction included with the given keys and
+// sequence number makes impossible, the included one among them. Must hold sender.mu.
+func (sender *txSender) retire(keys []uint256.Int, seq uint64) []*trackedTx {
+	var retired []*trackedTx
+
+	sender.lanes(keys, false, func(lane *txLane) {
+		retired = lane.retire(seq, retired)
+
+		// a key that was used is not unused anymore, which is what a single-use
+		// transaction waiting on it needs
+		if keys != nil && seq != txtypes.MaxNonceSeq {
+			retired = lane.retireAt(txtypes.MaxNonceSeq, retired)
+		}
+	})
+
+	if len(keys) < 2 {
+		return retired
+	}
+
+	// A transaction on several lanes can be retired from more than one of them.
+	seen := make(map[*trackedTx]struct{}, len(retired))
+	unique := retired[:0]
+
+	for _, t := range retired {
+		if _, ok := seen[t]; !ok {
+			seen[t] = struct{}{}
+			unique = append(unique, t)
+		}
+	}
+
+	return unique
+}
+
+// pendingTxs returns the tracked transactions in lane order: the account lane by nonce,
+// then the keyed lanes.
 func (sender *txSender) pendingTxs() []*PendingTx {
 	sender.mu.Lock()
 	defer sender.mu.Unlock()
@@ -173,7 +250,47 @@ func (sender *txSender) pendingTxs() []*PendingTx {
 		}
 	}
 
+	if len(sender.keyed) == 0 {
+		return txs
+	}
+
+	seen := make(map[*trackedTx]struct{}, len(sender.keyed))
+
+	for _, lane := range sender.keyed {
+		for _, slot := range lane.slots {
+			for _, t := range slot.txs {
+				if _, ok := seen[t]; !ok {
+					seen[t] = struct{}{}
+					txs = append(txs, &t.PendingTx)
+				}
+			}
+		}
+	}
+
 	return txs
+}
+
+// txLanePosition returns the lanes and sequence number a transaction occupies. keys is
+// nil for the account nonce.
+func txLanePosition(tx *txtypes.Transaction) ([]uint256.Int, uint64) {
+	if tx.UsesAccountNonce() {
+		return nil, tx.Nonce()
+	}
+
+	frameTx, ok := tx.Inner().(*txtypes.FrameTx)
+	if !ok {
+		return []uint256.Int{}, tx.Nonce()
+	}
+
+	keys := make([]uint256.Int, 0, len(frameTx.NonceKeys))
+
+	for _, key := range frameTx.NonceKeys {
+		if key != nil {
+			keys = append(keys, *key)
+		}
+	}
+
+	return keys, frameTx.NonceSeq
 }
 
 // txTracker indexes the tracked transactions by hash and by sender.
@@ -242,7 +359,7 @@ func (tracker *txTracker) add(t *trackedTx, lane bool, block uint64) {
 		sender.pending++
 
 		if lane {
-			sender.account.add(t.seq, t)
+			sender.lanes(t.keys, true, func(l *txLane) { l.add(t.seq, t) })
 		}
 		sender.mu.Unlock()
 
@@ -293,7 +410,7 @@ func (tracker *txTracker) unlane(t *trackedTx) {
 
 	sender.mu.Lock()
 	if t.laned {
-		sender.account.remove(t.seq, t)
+		sender.lanes(t.keys, false, func(l *txLane) { l.remove(t.seq, t) })
 		t.laned = false
 	}
 	sender.mu.Unlock()
@@ -310,7 +427,7 @@ func (tracker *txTracker) remove(t *trackedTx) {
 
 	sender.mu.Lock()
 	if t.laned {
-		sender.account.remove(t.seq, t)
+		sender.lanes(t.keys, false, func(l *txLane) { l.remove(t.seq, t) })
 	}
 
 	sender.pending--
@@ -334,6 +451,7 @@ func (tracker *txTracker) dropIdle(sender *txSender) {
 	if sender.pending == 0 && !sender.removed {
 		sender.removed = true
 		sender.account = txLane{}
+		sender.keyed = nil
 		delete(tracker.senders, sender.address)
 	}
 	sender.mu.Unlock()
@@ -364,8 +482,8 @@ func newTrackedTx(wallet *Wallet, tx *txtypes.Transaction, options *SendTransact
 		},
 		hash:   tx.Hash(),
 		wallet: wallet,
-		seq:    tx.Nonce(),
 	}
+	t.keys, t.seq = txLanePosition(tx)
 
 	return t
 }
