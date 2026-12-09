@@ -15,7 +15,6 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/ethpandaops/spamoor/scenario"
-	"github.com/ethpandaops/spamoor/scenarios/frametx"
 	"github.com/ethpandaops/spamoor/spamoor"
 	"github.com/ethpandaops/spamoor/txtypes"
 )
@@ -27,16 +26,7 @@ type environment struct {
 	walletPool  *spamoor.WalletPool
 	clientGroup string
 
-	// extensions is the active protocol extension set (probed or pinned via --envelope).
-	extensions txtypes.FrameExtensions
-
-	// chainExtensions is what the chain's predeploys actually advertise, kept even when
-	// --envelope pins a smaller extension set so negative cases do not misclassify valid
-	// chain behavior as a client bug.
-	chainExtensions txtypes.FrameExtensions
-
-	// recentRoots reports whether the chain runs EIP-8272, whose verifier is a frame
-	// rather than an envelope field.
+	// recentRoots reports whether the chain runs EIP-8272.
 	recentRoots bool
 
 	// probe is the deployed probe contract, or nil when probe axes are disabled.
@@ -55,9 +45,6 @@ type environment struct {
 	// accounts are the generated account contracts this run has deployed, which play
 	// the sender and paymaster roles.
 	accounts *accountBuffer
-
-	// nonces tracks the EIP-8250 keyed nonce sequences this run has consumed.
-	nonces *nonceLedger
 
 	// roots tracks the EIP-8272 roots this run has committed.
 	roots *rootRing
@@ -194,18 +181,11 @@ func (s *Scenario) setupEnvironment(ctx context.Context) (*environment, error) {
 		return nil, err
 	}
 
-	extensions, err := frametx.ResolveExtensions(s.extensions, s.autoDetect, support.Extensions, s.logger)
-	if err != nil {
-		return nil, err
-	}
-
 	env := &environment{
-		logger:          s.logger,
-		walletPool:      s.walletPool,
-		clientGroup:     s.options.ClientGroup,
-		extensions:      extensions,
-		chainExtensions: support.Extensions,
-		recentRoots:     support.RecentRoots,
+		logger:      s.logger,
+		walletPool:  s.walletPool,
+		clientGroup: s.options.ClientGroup,
+		recentRoots: support.RecentRoots,
 	}
 
 	total := int(s.walletPool.GetWalletCount())
@@ -237,10 +217,6 @@ func (s *Scenario) setupEnvironment(ctx context.Context) (*environment, error) {
 		if err != nil {
 			s.logger.Warnf("generated contract and deploy-prefix axes disabled: %v", err)
 		}
-	}
-
-	if env.extensions.Has(txtypes.FrameExtKeyedNonces) && s.axes.enabled(axisNonces) {
-		env.nonces = newNonceLedger()
 	}
 
 	if env.recentRoots && s.axes.enabled(axisRoots) {
@@ -441,7 +417,7 @@ func (s *Scenario) sendProbeTx(ctx context.Context, client *spamoor.Client, wall
 	allFrames = append(allFrames, txtypes.Secp256k1ProofFrame(wallet.GetAddress()))
 	allFrames = append(allFrames, frames...)
 
-	frameTx := txtypes.NewFrameTxWithExtensions(env.extensions, nil, wallet.GetAddress(), 0,
+	frameTx := txtypes.NewFrameTx(nil, wallet.GetAddress(), 0,
 		txtypes.FrameFees{
 			GasTipCap: uint256.MustFromBig(tipCap),
 			GasFeeCap: uint256.MustFromBig(feeCap),

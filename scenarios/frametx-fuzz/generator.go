@@ -1,7 +1,6 @@
 package frametxfuzz
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"encoding/binary"
 	"fmt"
@@ -68,9 +67,6 @@ type build struct {
 	// prefixLen is how many leading frames make up the validation prefix.
 	prefixLen int
 
-	// nonces is the keyed nonce selection this transaction consumes on success.
-	nonces *selection
-
 	// coverage names the dimensions this transaction exercises, which is what the run
 	// reports: the point is to trigger combinations, not to predict their outcome.
 	coverage []string
@@ -109,7 +105,7 @@ type build struct {
 }
 
 // buildRecipe assembles the transaction a recipe describes.
-func (s *Scenario) buildRecipe(ctx context.Context, client *spamoor.Client, env *environment, recipe *Recipe, feeCap, tipCap *big.Int) (*build, error) {
+func (s *Scenario) buildRecipe(env *environment, recipe *Recipe, feeCap, tipCap *big.Int) (*build, error) {
 	result := &build{recipe: recipe, feeCap: feeCap, senderNonce: senderNonce}
 
 	if recipe.Prefix.deploys() && recipe.Invalid == "" {
@@ -153,17 +149,13 @@ func (s *Scenario) buildRecipe(ctx context.Context, client *spamoor.Client, env 
 		return nil, err
 	}
 
-	result.tx = txtypes.NewFrameTxWithExtensions(env.extensions, nil, result.senderAddr, 0,
+	result.tx = txtypes.NewFrameTx(nil, result.senderAddr, 0,
 		txtypes.FrameFees{
 			GasTipCap: uint256.MustFromBig(tipCap),
 			GasFeeCap: uint256.MustFromBig(feeCap),
 		},
 		result.frames,
 	)
-
-	if err := s.applyNonceKeys(ctx, client, env, recipe, result); err != nil {
-		return nil, err
-	}
 
 	return result, nil
 }
@@ -825,81 +817,6 @@ func (s *Scenario) appendProofFrames(recipe *Recipe, result *build) error {
 	}
 
 	return nil
-}
-
-// applyNonceKeys selects an EIP-8250 key set for the transaction.
-func (s *Scenario) applyNonceKeys(ctx context.Context, client *spamoor.Client, env *environment, recipe *Recipe, result *build) error {
-	if recipe.NonceKeys == 0 || env.nonces == nil || !env.extensions.Has(txtypes.FrameExtKeyedNonces) {
-		return nil
-	}
-
-	// A key's first use is charged out of the frame executing APPROVE, and that frame
-	// is inside the validation prefix, so what fits depends on what the rest of the
-	// prefix already costs. Deriving the headroom rather than assuming a fixed budget
-	// is what keeps a transaction that also carries a P256 entry or a sponsored prefix
-	// from tipping over the cap.
-	var (
-		sel *selection
-		err error
-	)
-
-	if recipe.SingleUseNonce {
-		// Single-use keys are fresh by definition, so every one is a first use and
-		// the headroom bounds how many the prefix can afford.
-		sel, err = env.nonces.selectSingleUseKeys(ctx, client, result.senderAddr, recipe.Index,
-			recipe.NonceKeys, s.firstUseHeadroom(result))
-	} else {
-		sel, err = env.nonces.selectKeys(ctx, client, result.senderAddr, recipe.NonceKeys,
-			s.firstUseHeadroom(result))
-	}
-
-	if err != nil {
-		return err
-	}
-
-	if sel == nil || len(sel.keys) == 0 {
-		return nil
-	}
-
-	result.nonces = sel
-	result.tx.WithNonceKeys(sel.keys, sel.sequence)
-	result.cover("keyed-nonces")
-
-	if sel.sequence == txtypes.MaxNonceSeq {
-		result.cover("keyed-nonce-single-use")
-	}
-
-	if sel.firstUses > 0 {
-		result.cover("keyed-nonce-first-use")
-	}
-
-	// A key's first use creates its slot under NONCE_MANAGER, which is state gas drawn
-	// from the pool of the frame executing the payment-scoped APPROVE. Without the
-	// budget the approval halts and, being a VERIFY frame, invalidates the transaction.
-	if sel.firstUses > 0 {
-		result.frames[result.prefixLen-1].Limits.State += uint64(sel.firstUses) * txtypes.KeyedNonceFirstUseStateGas
-	}
-
-	return nil
-}
-
-// firstUseHeadroom returns how many never-before-used nonce keys still fit inside the
-// public mempool's validation prefix, given the state gas the prefix already budgets.
-//
-// The first-use charge is state gas, so it counts against MaxVerifyStateGas rather than
-// the execution cap the signature list and the prefix frames share.
-func (s *Scenario) firstUseHeadroom(result *build) int {
-	used := uint64(0)
-
-	for i := 0; i < result.prefixLen && i < len(result.frames); i++ {
-		used += result.frames[i].Limits.State
-	}
-
-	if used >= txtypes.MaxVerifyStateGas {
-		return 0
-	}
-
-	return int((txtypes.MaxVerifyStateGas - used) / txtypes.KeyedNonceFirstUseStateGas)
 }
 
 // appendRecentRootFrame adds the EIP-8272 recent root verifier frame a recipe asks for.

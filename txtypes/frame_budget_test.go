@@ -12,8 +12,7 @@ import (
 	"github.com/holiman/uint256"
 )
 
-// Tests for the max_fee budget, proof elision/pricing in the signature hash, and
-// EIP-8250's single-use pricing exemption.
+// Tests for the max_fee budget and proof elision/pricing in the signature hash.
 
 // feeListLength returns the number of fields in an encoded payload's fee list.
 func feeListLength(t *testing.T, tx *FrameTx) int {
@@ -200,23 +199,6 @@ func TestFrameMaxCost(t *testing.T) {
 		if (got == nil) != (tc.want == nil) || (got != nil && got.Cmp(tc.want) != 0) {
 			t.Fatalf("base fee %d: max cost %v, want %v", tc.baseFee, got, tc.want)
 		}
-	}
-}
-
-// TestFrameSingleUseNonceSeqUnpriced checks EIPs#12534: the single-use sequence is not
-// priced as transaction data, while the keys still are.
-func TestFrameSingleUseNonceSeqUnpriced(t *testing.T) {
-	key := mustKey(t)
-	sequential := signedKeyedTx(t, key, keys(7), 0)
-	singleUse := signedKeyedTx(t, key, keys(7), MaxNonceSeq)
-
-	if got := singleUse.extensionCalldataFor(singleUse.Extensions); !bytes.Equal(got, []byte{0xc1, 0x07}) {
-		t.Fatalf("single-use nonce calldata = %x, want rlp([7])", got)
-	}
-
-	// rlp(0) = 0x80 is one non-zero byte.
-	if got, want := singleUse.IntrinsicGas(), sequential.IntrinsicGas()-StandardTokenCost*4; got != want {
-		t.Fatalf("single-use intrinsic gas = %d, want %d", got, want)
 	}
 }
 

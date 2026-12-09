@@ -72,7 +72,6 @@ block.
 
 ### Frame Settings
 - `--shapes` - Weighted list of frame shapes, as in `frametx` (default: `self-verify,transfer`)
-- `--envelope` - Protocol extension set: `auto` (default), `full`, `keyed`, `base`
 - `--frames-per-tx` - Number of user operation frames for the `batch` shape (default: 4)
 - `--user-op-gas` - Execution gas limit per user operation frame (default: 30000)
 - `--verify-gas` - Execution gas limit for the account's validation frame (default: 25000)

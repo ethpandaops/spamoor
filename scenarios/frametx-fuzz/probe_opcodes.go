@@ -55,21 +55,6 @@ const (
 	TxParamStateGasLeft  = 0x0b
 )
 
-// TXPARAM parameter indices added by EIP-8250, allocated directly above EIP-8141's range.
-const (
-	// TxParamLegacyNonce is EIP-8250's pre-state sender account nonce.
-	TxParamLegacyNonce = 0x0c
-
-	// TxParamNonceKeyCount is EIP-8250's len(nonce_keys).
-	TxParamNonceKeyCount = 0x0d
-
-	// TxParamNonceKeysHash is EIP-8250's nonce_keys_hash.
-	TxParamNonceKeysHash = 0x0e
-
-	// TxParamNonceKey0 is EIP-8250's nonce_keys[0].
-	TxParamNonceKey0 = 0x0f
-)
-
 // FRAMEPARAM parameter indices (EIP-8141).
 const (
 	FrameParamTarget         = 0x00

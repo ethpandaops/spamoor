@@ -118,8 +118,8 @@ type StateGasTxData interface {
 }
 
 // IndependentNonceTx is implemented by transaction types whose nonce does not address the
-// sender's account nonce sequence, such as a frame transaction on a non-zero EIP-8250 key
-// set. Anything tracking transactions by account nonce has to ask before assuming.
+// sender's account nonce sequence. Anything tracking transactions by account nonce has to
+// ask before assuming.
 type IndependentNonceTx interface {
 	// UsesAccountNonce reports whether GetNonce addresses the sender's account nonce.
 	UsesAccountNonce() bool

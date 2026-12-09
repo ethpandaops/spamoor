@@ -1181,18 +1181,15 @@ func (pool *TxPool) trackTransaction(ctx context.Context, wallet *Wallet, tx *tx
 
 	// A transaction whose account nonce is already used cannot be confirmed through
 	// its lane anymore; its receipt is looked up instead.
-	laned := true
-	if tracked.keys == nil {
-		wallet.txNonceMutex.Lock()
-		laned = wallet.confirmedTxCount <= tracked.seq
-		wallet.txNonceMutex.Unlock()
-	}
+	wallet.txNonceMutex.Lock()
+	laned := wallet.confirmedTxCount <= tracked.seq
+	wallet.txNonceMutex.Unlock()
 
 	pool.tracker.add(tracked, laned, pool.lastBlockNumber)
 
 	// The nonce may have been confirmed while the transaction was being added, after
 	// the lane was retired up to it. It would then wait on the lane for nothing.
-	if laned && tracked.keys == nil {
+	if laned {
 		wallet.txNonceMutex.Lock()
 		laned = wallet.confirmedTxCount <= tracked.seq
 		wallet.txNonceMutex.Unlock()
@@ -1356,18 +1353,13 @@ func (pool *TxPool) completeTx(tracked *trackedTx, receipt *txtypes.Receipt, err
 	}
 }
 
-// retireTxs finishes the transactions an included transaction retired from their lanes.
+// retireTxs finishes the transactions an included transaction retired from their lane.
 // The included one is confirmed. One at the same sequence number was replaced by it.
 // One at a lower sequence number had its turn in a block that was not processed, so
-// only its receipt can tell whether it was included. A single-use nonce is the
-// exception: it needs its keys unused, so nothing else on them was ever included.
+// only its receipt can tell whether it was included.
 func (pool *TxPool) retireTxs(retired []*trackedTx, txHash common.Hash, seq uint64, receipt *txtypes.Receipt, completions []txCompletion) []txCompletion {
 	for _, tracked := range retired {
-		passedUnseen := tracked.hash != txHash && tracked.seq != seq && seq != txtypes.MaxNonceSeq
-		if passedUnseen && tracked.keys != nil && tracked.seq == txtypes.MaxNonceSeq {
-			// a single-use transaction on a key that was used: it was never valid since
-			passedUnseen = false
-		}
+		passedUnseen := tracked.hash != txHash && tracked.seq != seq
 
 		if passedUnseen {
 			pool.resolveTx(tracked)
@@ -1415,10 +1407,10 @@ func (pool *TxPool) processTransactionInclusion(blockNumber uint64, txFrom commo
 	confirmed := pool.tracker.byHash(txHash)
 
 	if sender := pool.tracker.getSender(txFrom); sender != nil {
-		keys, seq := txLanePosition(tx)
+		seq := tx.Nonce()
 
 		sender.mu.Lock()
-		retired := sender.retire(keys, seq)
+		retired := sender.retire(seq)
 		sender.lastProgress = blockNumber
 		sender.staleChecks = 0
 		sender.mu.Unlock()
@@ -1473,7 +1465,7 @@ func (pool *TxPool) processAuthorizations(tx *txtypes.Transaction, completions [
 
 		if sender := pool.tracker.getSender(authority); sender != nil {
 			sender.mu.Lock()
-			retired := sender.retire(nil, auth.Nonce)
+			retired := sender.retire(auth.Nonce)
 			sender.mu.Unlock()
 
 			completions = pool.retireTxs(retired, common.Hash{}, auth.Nonce, nil, completions)
@@ -1647,24 +1639,10 @@ func (pool *TxPool) markSendersSuspect() {
 func (pool *TxPool) recoverSender(blockNumber uint64, sender *txSender) {
 	sender.mu.Lock()
 	hasAccountTxs := !sender.account.empty()
-
-	var keyedHeads []*trackedTx
-
-	for _, lane := range sender.keyed {
-		for _, tracked := range lane.slots[0].txs {
-			if !slices.Contains(keyedHeads, tracked) {
-				keyedHeads = append(keyedHeads, tracked)
-			}
-		}
-	}
 	sender.mu.Unlock()
 
 	if hasAccountTxs {
 		pool.recoverAccountLane(blockNumber, sender)
-	}
-
-	for _, tracked := range keyedHeads {
-		pool.recoverKeyedTx(sender, tracked)
 	}
 }
 
@@ -1708,7 +1686,7 @@ func (pool *TxPool) recoverAccountLane(blockNumber uint64, sender *txSender) {
 	sender.mu.Lock()
 
 	if onChainNonce > 0 {
-		confirmedTxs = sender.retire(nil, onChainNonce-1)
+		confirmedTxs = sender.retire(onChainNonce - 1)
 	}
 
 	for _, slot := range sender.account.slots {
@@ -1793,47 +1771,6 @@ func (pool *TxPool) recoverAccountLane(blockNumber uint64, sender *txSender) {
 
 		pool.queueRebroadcast(tracked, fanout, fanout)
 	}
-}
-
-// recoverKeyedTx recovers the lowest pending transaction of an EIP-8250 keyed lane: it is
-// confirmed if it has a receipt, which means its inclusion was not seen, and rebroadcast
-// otherwise.
-func (pool *TxPool) recoverKeyedTx(sender *txSender, tracked *trackedTx) {
-	if tracked.done.Load() {
-		return
-	}
-
-	if receipt := pool.loadTransactionReceipt(pool.options.Context, tracked.Tx); receipt != nil {
-		logrus.Debugf("recovering stale confirmed transaction for %v (hash %v)", sender.address.String(), tracked.hash.Hex())
-
-		sender.mu.Lock()
-		retired := sender.retire(tracked.keys, tracked.seq)
-		sender.mu.Unlock()
-
-		for _, completion := range pool.retireTxs(retired, tracked.hash, tracked.seq, receipt, nil) {
-			go pool.notifyTx(completion.tx, completion.receipt, nil)
-		}
-
-		pool.tracker.dropIdle(sender)
-
-		return
-	}
-
-	sender.mu.Lock()
-	due := tracked.Options.Rebroadcast && time.Since(tracked.LastRebroadcast) >= pool.calculateBackoffDelay(tracked.RebroadcastCount)
-	fanout := tracked.RebroadcastCount > 0
-	sender.mu.Unlock()
-
-	if !due {
-		return
-	}
-
-	logrus.WithFields(logrus.Fields{
-		"wallet": sender.address.Hex(),
-		"txhash": tracked.hash.Hex(),
-	}).Debugf("rebroadcasting stale transaction")
-
-	pool.queueRebroadcast(tracked, fanout, fanout)
 }
 
 // loadTransactionReceipt loads a transaction receipt from a client. It returns nil if

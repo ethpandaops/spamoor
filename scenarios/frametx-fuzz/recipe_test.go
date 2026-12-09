@@ -19,7 +19,6 @@ func testDrawOptions() DrawOptions {
 		AllowAssert:   true,
 		AllowContract: true,
 		AllowRoots:    true,
-		AllowKeyed:    true,
 		AllowProbe:    true,
 	}
 }
@@ -78,16 +77,11 @@ func TestDrawRespectsGates(t *testing.T) {
 	opts := testDrawOptions()
 	opts.AllowAssert = false
 	opts.AllowRoots = false
-	opts.AllowKeyed = false
 	opts.AllowProbe = false
 	opts.AllowContract = false
 
 	for index := uint64(0); index < 128; index++ {
 		recipe := Draw(utils.NewDeterministicRNGWithSeed(index, "0x02"), index, opts)
-
-		if recipe.NonceKeys != 0 {
-			t.Fatalf("index %d selected nonce keys with EIP-8250 disabled", index)
-		}
 
 		if recipe.RecentRoots != 0 {
 			t.Fatalf("index %d declared recent roots with EIP-8272 disabled", index)

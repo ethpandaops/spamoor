@@ -1,6 +1,6 @@
 # Name: Frame Transaction Readiness Ladder (EIP-8141)
 # Description: A graduated ladder of EIP-8141 frame transaction spammers, from the simplest self-signed transfer up to the full fuzzer. Run them one after another against a devnet to find the readiness stage at which a client breaks - each rung adds one dimension of complexity over the last.
-# Tags: eip-8141, eip-8250, eip-8272, eip-7906, frame-transactions, fuzzing, readiness
+# Tags: eip-8141, eip-8272, eip-7906, frame-transactions, fuzzing, readiness
 # Min_Version: v1.2.4
 
 # ---------------------------------------------------------------------------
@@ -25,7 +25,6 @@
     base_fee: 20
     tip_fee: 2
     shapes: self-verify
-    envelope: auto
     verify_frames: true
 
 # ---------------------------------------------------------------------------
@@ -48,7 +47,6 @@
     base_fee: 20
     tip_fee: 2
     shapes: self-verify:1,transfer:2
-    envelope: auto
     random_amount: true
     verify_frames: true
 
@@ -72,7 +70,6 @@
     base_fee: 20
     tip_fee: 2
     shapes: self-verify:1,transfer:1,expiry:1
-    envelope: auto
     random_amount: true
     verify_frames: true
 
@@ -97,7 +94,6 @@
     tip_fee: 2
     shapes: batch:2,atomic:2,atomic-fail:1
     frames_per_tx: 4
-    envelope: auto
     verify_frames: true
 
 # ---------------------------------------------------------------------------
@@ -121,7 +117,6 @@
     base_fee: 20
     tip_fee: 2
     shapes: all
-    envelope: auto
     verify_frames: true
 
 # ---------------------------------------------------------------------------
@@ -145,7 +140,6 @@
     base_fee: 20
     tip_fee: 2
     axes: prefix,batches,failures
-    envelope: auto
     post_tx: 'off'
     invalid_ratio: 0
     max_frames: 6
@@ -171,18 +165,17 @@
     base_fee: 20
     tip_fee: 2
     axes: prefix,batches,failures,signatures,probe,code
-    envelope: auto
     post_tx: 'off'
     invalid_ratio: 0
     max_frames: 6
 
 # ---------------------------------------------------------------------------
-# Stage 7 - the extension EIPs. EIP-8250 keyed nonces and EIP-8272 recent
-# roots, including the awkward reference cases the chain is meant to refuse.
+# Stage 7 - EIP-8272 recent roots, including the awkward reference cases the
+# chain is meant to refuse.
 # ---------------------------------------------------------------------------
 - scenario: frametx-fuzz
   name: 'Frame ladder 7: fuzz extensions'
-  description: EIP-8250 keyed nonces and EIP-8272 recent roots, including the window-edge and unwritten-slot references a chain is meant to refuse.
+  description: EIP-8272 recent roots, including the window-edge and unwritten-slot references a chain is meant to refuse.
   config:
     seed: frametx-ladder-7
     refill_amount: 10000000000000000000
@@ -195,8 +188,7 @@
     rebroadcast: 1
     base_fee: 20
     tip_fee: 2
-    axes: prefix,nonces,roots
-    envelope: auto
+    axes: prefix,roots
     post_tx: 'off'
     invalid_ratio: 0
     max_frames: 6
@@ -222,7 +214,6 @@
     base_fee: 20
     tip_fee: 2
     axes: all
-    envelope: auto
     post_tx: auto
     invalid_ratio: 0
     max_frames: 8
@@ -248,7 +239,6 @@
     base_fee: 20
     tip_fee: 2
     axes: all
-    envelope: auto
     post_tx: auto
     invalid_ratio: 0.1
     max_frames: 8

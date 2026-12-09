@@ -35,7 +35,6 @@ type ScenarioOptions struct {
 	LogTxs      bool    `yaml:"log_txs"`
 
 	Shapes        string `yaml:"shapes"`
-	Envelope      string `yaml:"envelope"`
 	FramesPerTx   uint64 `yaml:"frames_per_tx"`
 	UserOpGas     uint64 `yaml:"user_op_gas"`
 	VerifyGas     uint64 `yaml:"verify_gas"`
@@ -55,8 +54,6 @@ type Scenario struct {
 	walletPool  *spamoor.WalletPool
 	shapes      *weightedShapes
 	callData    []byte
-	extensions  txtypes.FrameExtensions
-	autoDetect  bool
 	walletSlots []chan struct{}
 
 	// Conformance counters: how many confirmed transactions had frame receipts that
@@ -79,7 +76,6 @@ var ScenarioDefaultOptions = ScenarioOptions{
 	LogTxs:      false,
 
 	Shapes:       "all",
-	Envelope:     "auto",
 	FramesPerTx:  4,
 	UserOpGas:    30000,
 	VerifyGas:    5000,
@@ -120,8 +116,6 @@ func (s *Scenario) Flags(flags *pflag.FlagSet) error {
 
 	flags.StringVar(&s.options.Shapes, "shapes", ScenarioDefaultOptions.Shapes,
 		fmt.Sprintf("Frame shapes to send as a weighted list, e.g. 'self-verify:10,atomic:2'. Known shapes: %s", strings.Join(shapeNames(), ", ")))
-	flags.StringVar(&s.options.Envelope, "envelope", ScenarioDefaultOptions.Envelope,
-		"Protocol extension set: auto, full (every extension), keyed (8141+8250), base (8141)")
 	flags.Uint64Var(&s.options.FramesPerTx, "frames-per-tx", ScenarioDefaultOptions.FramesPerTx, "Number of user operation frames for the 'batch' shape")
 	flags.Uint64Var(&s.options.UserOpGas, "user-op-gas", ScenarioDefaultOptions.UserOpGas, "Execution gas limit per user operation frame")
 	flags.Uint64Var(&s.options.VerifyGas, "verify-gas", ScenarioDefaultOptions.VerifyGas, "Execution gas limit for validation frames")
@@ -153,14 +147,6 @@ func (s *Scenario) Init(options *scenario.Options) error {
 	}
 
 	s.shapes = shapes
-
-	extensions, autoDetect, err := parseEnvelope(s.options.Envelope)
-	if err != nil {
-		return err
-	}
-
-	s.extensions = extensions
-	s.autoDetect = autoDetect
 
 	if s.options.Data != "" {
 		callData, err := txbuilder.ParseBlobRefsBytes(strings.Split(s.options.Data, ","), nil)
@@ -320,17 +306,9 @@ func (s *Scenario) checkFrameTxSupport(ctx context.Context) error {
 		return fmt.Errorf("frame transactions need the Amsterdam (EIP-8037) gas model, but --pre-amsterdam-fee-model is set")
 	}
 
-	support, err := txpool.AwaitFrameSupport(ctx, s.logger)
-	if err != nil {
+	if _, err := txpool.AwaitFrameSupport(ctx, s.logger); err != nil {
 		return err
 	}
-
-	extensions, err := resolveExtensions(s.extensions, s.autoDetect, support.Extensions, s.logger)
-	if err != nil {
-		return err
-	}
-
-	s.extensions = extensions
 
 	return nil
 }
@@ -381,7 +359,7 @@ func (s *Scenario) sendTx(ctx context.Context, txIdx uint64) (scenario.ReceiptCh
 		return nil, nil, client, wallet, err
 	}
 
-	frameTx := txtypes.NewFrameTxWithExtensions(s.extensions, nil, wallet.GetAddress(), 0,
+	frameTx := txtypes.NewFrameTx(nil, wallet.GetAddress(), 0,
 		txtypes.FrameFees{
 			GasTipCap: uint256.MustFromBig(tipCap),
 			GasFeeCap: uint256.MustFromBig(feeCap),

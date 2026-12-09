@@ -163,8 +163,5 @@ func (b *accountBuffer) takeWipe() (common.Address, bool) {
 func prepareKeylessFrameTx(frameTx *txtypes.FrameTx, sender common.Address, chainID *uint256.Int, nonce uint64) {
 	frameTx.ChainID = chainID
 	frameTx.Sender = sender
-
-	if frameTx.UsesLegacyNonce() {
-		frameTx.NonceSeq = nonce
-	}
+	frameTx.NonceSeq = nonce
 }

@@ -76,16 +76,8 @@ func (f *Frame) Species(sender common.Address) FrameSpecies {
 }
 
 // ValidatePayload checks the constraints that are decidable from the transaction
-// fields alone under tx.Extensions, mirroring the static assertions in EIP-8141.
+// fields alone, mirroring the static assertions in EIP-8141.
 func (tx *FrameTx) ValidatePayload() error {
-	return tx.ValidatePayloadFor(tx.Extensions)
-}
-
-// ValidatePayloadFor checks the static payload constraints under the given protocol
-// extensions. Use this to validate a decoded transaction against a specific chain
-// fork (for example, passing 0 to reject non-empty nonce_keys on a base EIP-8141
-// chain even though generic DecodeTx inferred FrameExtKeyedNonces from the wire).
-func (tx *FrameTx) ValidatePayloadFor(ext FrameExtensions) error {
 	if len(tx.Frames) == 0 || len(tx.Frames) > MaxFrames {
 		return fmt.Errorf("%w: frame count %d must be between 1 and %d", ErrInvalidFrameTx, len(tx.Frames), MaxFrames)
 	}
@@ -96,7 +88,7 @@ func (tx *FrameTx) ValidatePayloadFor(ext FrameExtensions) error {
 		}
 	}
 
-	if err := tx.validateNonceFor(ext); err != nil {
+	if err := tx.validateNonce(); err != nil {
 		return err
 	}
 
@@ -108,7 +100,7 @@ func (tx *FrameTx) ValidatePayloadFor(ext FrameExtensions) error {
 		return err
 	}
 
-	return tx.validateFramesFor(ext)
+	return tx.validateFrames()
 }
 
 // validateExpiryFrames checks the expiry verifier frame's own validity rules. A
@@ -148,35 +140,15 @@ func (tx *FrameTx) validateExpiryFrames() error {
 	return nil
 }
 
-// validateNonceFor checks the EIP-8141 and EIP-8250 nonce constraints under ext:
-// without EIP-8250, nonce_keys must be empty and nonce must be strictly below 2^64-1;
-// with EIP-8250, at most MaxNonceKeys strictly increasing keys are allowed, and the
-// single-use sequence needs a non-empty key set.
-func (tx *FrameTx) validateNonceFor(ext FrameExtensions) error {
-	if len(tx.NonceKeys) == 0 && tx.NonceSeq == MaxNonceSeq {
-		return fmt.Errorf("%w: nonce must be below 2^64-1 without nonce keys", ErrInvalidFrameTx)
+// validateNonce checks EIP-8141's nonce constraints: nonce_keys is reserved and must
+// be empty, and nonce must be strictly below 2^64-1.
+func (tx *FrameTx) validateNonce() error {
+	if len(tx.NonceKeys) > 0 {
+		return fmt.Errorf("%w: nonce_keys must be empty", ErrInvalidFrameTx)
 	}
 
-	if !ext.Has(FrameExtKeyedNonces) {
-		if len(tx.NonceKeys) > 0 {
-			return fmt.Errorf("%w: nonce keys must be empty without the EIP-8250 extension", ErrInvalidFrameTx)
-		}
-
-		return nil
-	}
-
-	if len(tx.NonceKeys) > MaxNonceKeys {
-		return fmt.Errorf("%w: nonce key count %d exceeds %d", ErrInvalidFrameTx, len(tx.NonceKeys), MaxNonceKeys)
-	}
-
-	for i, key := range tx.NonceKeys {
-		if key == nil {
-			return fmt.Errorf("%w: nonce key %d is nil", ErrInvalidFrameTx, i)
-		}
-
-		if i > 0 && key.Cmp(tx.NonceKeys[i-1]) <= 0 {
-			return fmt.Errorf("%w: nonce keys must be strictly increasing", ErrInvalidFrameTx)
-		}
+	if tx.NonceSeq == MaxNonceSeq {
+		return fmt.Errorf("%w: nonce must be below 2^64-1", ErrInvalidFrameTx)
 	}
 
 	return nil
@@ -196,8 +168,8 @@ func validateCurveValues(index int, r, s, order *big.Int) error {
 	return nil
 }
 
-// validateFramesFor checks per-frame constraints and the aggregate gas limits under ext.
-func (tx *FrameTx) validateFramesFor(ext FrameExtensions) error {
+// validateFrames checks per-frame constraints and the aggregate gas limits.
+func (tx *FrameTx) validateFrames() error {
 	totalGas := uint64(0)
 
 	for i, frame := range tx.Frames {
@@ -262,7 +234,7 @@ func (tx *FrameTx) validateFramesFor(ext FrameExtensions) error {
 		return err
 	}
 
-	if executionGas := tx.ExecutionGasFor(ext); executionGas > TxMaxGasLimit {
+	if executionGas := tx.ExecutionGas(); executionGas > TxMaxGasLimit {
 		return fmt.Errorf("%w: execution gas %d exceeds the per-transaction cap %d",
 			ErrInvalidFrameTx, executionGas, TxMaxGasLimit)
 	}

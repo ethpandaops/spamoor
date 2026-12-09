@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/holiman/uint256"
 
 	"github.com/ethpandaops/spamoor/txtypes"
 )
@@ -74,20 +73,6 @@ func TestTxLane(t *testing.T) {
 	}
 }
 
-func TestTxLanePosition(t *testing.T) {
-	keys, seq := txLanePosition(txtypes.NewTx(&txtypes.LegacyTx{Nonce: 7}))
-	if keys != nil || seq != 7 {
-		t.Fatalf("legacy tx: keys=%v seq=%d", keys, seq)
-	}
-
-	frameTx := (&txtypes.FrameTx{}).WithNonceKeys([]*uint256.Int{uint256.NewInt(1), uint256.NewInt(9)}, 4)
-
-	keys, seq = txLanePosition(txtypes.NewTx(frameTx))
-	if len(keys) != 2 || keys[0] != *uint256.NewInt(1) || keys[1] != *uint256.NewInt(9) || seq != 4 {
-		t.Fatalf("keyed frame tx: keys=%v seq=%d", keys, seq)
-	}
-}
-
 // Nothing may stay behind in the tracker once its transactions are removed, whatever
 // order they leave in.
 func TestTxTrackerAddRemove(t *testing.T) {
@@ -105,18 +90,13 @@ func TestTxTrackerAddRemove(t *testing.T) {
 			tracker.add(tx, true, 0)
 			tracked = append(tracked, tx)
 		}
-
-		keyed := (&txtypes.FrameTx{Sender: wallet.address}).WithNonceKeys([]*uint256.Int{uint256.NewInt(3), uint256.NewInt(4)}, 0)
-		tx := newTrackedTx(wallet, txtypes.NewTx(keyed), &SendTransactionOptions{})
-		tracker.add(tx, true, 0)
-		tracked = append(tracked, tx)
 	}
 
-	if txs, senders := tracker.count(); txs != 102 || senders != 2 {
-		t.Fatalf("expected 102 transactions of 2 senders, got %d of %d", txs, senders)
+	if txs, senders := tracker.count(); txs != 100 || senders != 2 {
+		t.Fatalf("expected 100 transactions of 2 senders, got %d of %d", txs, senders)
 	}
 
-	if pending := wallets[0].GetPendingTxs(); len(pending) != 51 || pending[0].Tx.Nonce() != 0 || pending[49].Tx.Nonce() != 49 {
+	if pending := wallets[0].GetPendingTxs(); len(pending) != 50 || pending[0].Tx.Nonce() != 0 || pending[49].Tx.Nonce() != 49 {
 		t.Fatalf("unexpected pending transactions: %d", len(pending))
 	}
 
@@ -213,7 +193,7 @@ func TestTxTrackerAddOfFinishedTx(t *testing.T) {
 			}
 
 			sender.mu.Lock()
-			retired := sender.retire(nil, uint64(i))
+			retired := sender.retire(uint64(i))
 			sender.mu.Unlock()
 
 			if len(retired) > 0 {

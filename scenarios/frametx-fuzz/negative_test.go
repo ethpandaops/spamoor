@@ -23,10 +23,10 @@ var testKey, _ = crypto.HexToECDSA("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed
 var testChainID = big.NewInt(1)
 
 // validFrameTx builds the well-formed transaction every violation starts from.
-func validFrameTx(extensions txtypes.FrameExtensions) *txtypes.FrameTx {
+func validFrameTx() *txtypes.FrameTx {
 	sender := crypto.PubkeyToAddress(testKey.PublicKey)
 
-	return txtypes.NewFrameTxWithExtensions(extensions, uint256.NewInt(1), sender, 0,
+	return txtypes.NewFrameTx(uint256.NewInt(1), sender, 0,
 		txtypes.FrameFees{GasFeeCap: uint256.NewInt(1e9)},
 		[]*txtypes.Frame{
 			txtypes.Secp256k1ProofFrame(sender),
@@ -51,79 +51,71 @@ func signTestTx(t *testing.T, tx *txtypes.FrameTx, key *ecdsa.PrivateKey) {
 // violations start from must itself be acceptable, or every case would be "rejected" for
 // the wrong reason.
 func TestBaselineIsValid(t *testing.T) {
-	for _, ext := range []txtypes.FrameExtensions{0, txtypes.FrameExtAll} {
-		t.Run(ext.String(), func(t *testing.T) {
-			tx := validFrameTx(ext)
-			signTestTx(t, tx, testKey)
+	tx := validFrameTx()
+	signTestTx(t, tx, testKey)
 
-			if err := tx.ValidatePayload(); err != nil {
-				t.Fatalf("the unmutated transaction is invalid: %v", err)
-			}
+	if err := tx.ValidatePayload(); err != nil {
+		t.Fatalf("the unmutated transaction is invalid: %v", err)
+	}
 
-			if err := tx.VerifyProofs(); err != nil {
-				t.Fatalf("the unmutated transaction does not verify: %v", err)
-			}
+	if err := tx.VerifyProofs(); err != nil {
+		t.Fatalf("the unmutated transaction does not verify: %v", err)
+	}
 
-			if err := tx.ValidateMempoolPrefix(); err != nil {
-				t.Fatalf("the unmutated transaction would not propagate: %v", err)
-			}
-		})
+	if err := tx.ValidateMempoolPrefix(); err != nil {
+		t.Fatalf("the unmutated transaction would not propagate: %v", err)
 	}
 }
 
 // TestViolationsProduceInvalidTransactions checks that every structural violation actually
-// produces something a correct node must refuse, across both base EIP-8141 and EIP-8250.
+// produces something a correct node must refuse under EIP-8141.
 //
 // This is the guard that keeps the fuzzer honest: a violation that quietly stops being
 // invalid would have its acceptance reported as a client finding, which is worse than
 // having no case at all.
 func TestViolationsProduceInvalidTransactions(t *testing.T) {
-	for _, ext := range []txtypes.FrameExtensions{0, txtypes.FrameExtAll} {
-		t.Run(ext.String(), func(t *testing.T) {
-			for i := range violations {
-				violator := &violations[i]
+	for i := range violations {
+		violator := &violations[i]
 
-				if violator.apply == nil {
-					continue
+		if violator.apply == nil {
+			continue
+		}
+
+		t.Run(violator.name, func(t *testing.T) {
+			tx := validFrameTx()
+
+			if err := violator.apply(tx); err != nil {
+				if errors.Is(err, errViolationNotApplicable) {
+					t.Skip("not applicable")
 				}
 
-				t.Run(violator.name, func(t *testing.T) {
-					tx := validFrameTx(ext)
+				t.Fatalf("violation failed to apply: %v", err)
+			}
 
-					if err := violator.apply(tx); err != nil {
-						if errors.Is(err, errViolationNotApplicable) {
-							t.Skipf("not applicable to %s", ext)
-						}
+			signTestTx(t, tx, testKey)
 
-						t.Fatalf("violation failed to apply: %v", err)
-					}
+			payloadErr := tx.ValidatePayload()
+			mempoolErr := tx.ValidateMempoolPrefix()
 
-					signTestTx(t, tx, testKey)
+			if violator.alwaysInvalid {
+				if payloadErr == nil {
+					t.Errorf("violation is marked as always invalid but the payload validates")
+				}
 
-					payloadErr := tx.ValidatePayload()
-					mempoolErr := tx.ValidateMempoolPrefix()
+				return
+			}
 
-					if violator.alwaysInvalid {
-						if payloadErr == nil {
-							t.Errorf("violation is marked as always invalid but the payload validates")
-						}
-
-						return
-					}
-
-					// The remaining violations are mempool policy rather than block validity, so
-					// they must be refused for propagation without being malformed.
-					if mempoolErr == nil {
-						t.Errorf("violation is marked as a policy violation but the transaction would propagate")
-					}
-				})
+			// The remaining violations are mempool policy rather than block validity, so
+			// they must be refused for propagation without being malformed.
+			if mempoolErr == nil {
+				t.Errorf("violation is marked as a policy violation but the transaction would propagate")
 			}
 		})
 	}
 
-	// Pinning --envelope base on an EIP-8250 chain must skip non-empty-nonce-keys.
-	if v := findViolation("non-empty-nonce-keys"); v == nil || !v.skipWhenChainHas.Has(txtypes.FrameExtKeyedNonces) {
-		t.Fatal("non-empty-nonce-keys must skip when the chain supports EIP-8250")
+	// non-empty-nonce-keys must be unconditionally alwaysInvalid under EIP-8141.
+	if v := findViolation("non-empty-nonce-keys"); v == nil || !v.alwaysInvalid {
+		t.Fatal("non-empty-nonce-keys must be unconditionally alwaysInvalid")
 	}
 
 	// proof-with-flags (0x8) and proof-with-read-flag (0x10) must insert a leading proof
@@ -143,7 +135,7 @@ func TestViolationsProduceInvalidTransactions(t *testing.T) {
 				t.Fatalf("missing violation %q", tc.name)
 			}
 
-			tx := validFrameTx(0)
+			tx := validFrameTx()
 			if err := violator.apply(tx); err != nil {
 				t.Fatal(err)
 			}
@@ -211,7 +203,7 @@ func TestByteViolationsChangeTheEncoding(t *testing.T) {
 // violation, which would surface as "the chain accepted a transaction carrying the
 // violation" against every client.
 func TestRewriteViolationsReportWhenNotApplicable(t *testing.T) {
-	frameTx := validFrameTx(txtypes.FrameExtAll)
+	frameTx := validFrameTx()
 	signTestTx(t, frameTx, testKey)
 
 	tx := txtypes.NewTx(frameTx)
@@ -278,56 +270,50 @@ func TestLegacySixFieldPayloadViolation(t *testing.T) {
 		t.Fatal("legacy-six-field-payload must be marked alwaysInvalid")
 	}
 
-	for _, ext := range []txtypes.FrameExtensions{0, txtypes.FrameExtAll} {
-		t.Run(ext.String(), func(t *testing.T) {
-			frameTx := validFrameTx(ext)
-			if ext.Has(txtypes.FrameExtKeyedNonces) {
-				frameTx.WithNonceKeys([]*uint256.Int{uint256.NewInt(7)}, 1)
-			}
+	t.Run("canonical", func(t *testing.T) {
+		frameTx := validFrameTx()
+		signTestTx(t, frameTx, testKey)
 
-			signTestTx(t, frameTx, testKey)
+		tx := txtypes.NewTx(frameTx)
 
-			tx := txtypes.NewTx(frameTx)
+		raw, err := tx.MarshalNetwork()
+		if err != nil {
+			t.Fatalf("MarshalNetwork: %v", err)
+		}
 
-			raw, err := tx.MarshalNetwork()
-			if err != nil {
-				t.Fatalf("MarshalNetwork: %v", err)
-			}
+		mutated, applicable := violator.mutateSigned(tx, raw)
+		if !applicable {
+			t.Fatal("legacy-six-field-payload reported not applicable")
+		}
 
-			mutated, applicable := violator.mutateSigned(tx, raw)
-			if !applicable {
-				t.Fatal("legacy-six-field-payload reported not applicable")
-			}
+		if len(mutated) <= 1 || mutated[0] != txtypes.FrameTxType {
+			t.Fatalf("unexpected type byte: %x", mutated)
+		}
 
-			if len(mutated) <= 1 || mutated[0] != txtypes.FrameTxType {
-				t.Fatalf("unexpected type byte: %x", mutated)
-			}
+		var origFields, sixFields []rlp.RawValue
+		if err := rlp.DecodeBytes(raw[1:], &origFields); err != nil {
+			t.Fatalf("decode original fields: %v", err)
+		}
 
-			var origFields, sixFields []rlp.RawValue
-			if err := rlp.DecodeBytes(raw[1:], &origFields); err != nil {
-				t.Fatalf("decode original fields: %v", err)
-			}
+		if err := rlp.DecodeBytes(mutated[1:], &sixFields); err != nil {
+			t.Fatalf("decode mutated fields: %v", err)
+		}
 
-			if err := rlp.DecodeBytes(mutated[1:], &sixFields); err != nil {
-				t.Fatalf("decode mutated fields: %v", err)
-			}
+		if len(sixFields) != 6 {
+			t.Fatalf("mutated payload has %d fields, want 6", len(sixFields))
+		}
 
-			if len(sixFields) != 6 {
-				t.Fatalf("mutated payload has %d fields, want 6", len(sixFields))
-			}
+		if string(sixFields[0]) != string(origFields[0]) || string(sixFields[1]) != string(origFields[2]) {
+			t.Fatal("mutated payload did not preserve chain_id and nonce after dropping nonce_keys")
+		}
 
-			if string(sixFields[0]) != string(origFields[0]) || string(sixFields[1]) != string(origFields[2]) {
-				t.Fatal("mutated payload did not preserve chain_id and nonce after dropping nonce_keys")
-			}
-
-			if _, err := txtypes.DecodeTx(mutated); err == nil {
-				t.Fatal("txtypes.DecodeTx accepted legacy 6-field payload")
-			}
-		})
-	}
+		if _, err := txtypes.DecodeTx(mutated); err == nil {
+			t.Fatal("txtypes.DecodeTx accepted legacy 6-field payload")
+		}
+	})
 
 	t.Run("sidecar-wrapper", func(t *testing.T) {
-		frameTx := validFrameTx(0)
+		frameTx := validFrameTx()
 		frameTx.BlobHashes = []common.Hash{{txtypes.VersionedHashVersionKZG, 0x01}}
 		frameTx.SetBlobSidecar(&txtypes.BlobSidecar{
 			Version:     txtypes.FrameBlobSidecarVersion1,

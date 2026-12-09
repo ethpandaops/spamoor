@@ -31,10 +31,6 @@ type violation struct {
 	// acceptance is a genuine finding rather than an expected outcome.
 	alwaysInvalid bool
 
-	// skipWhenChainHas skips this violation when the target chain actually supports
-	// the named extensions (even if --envelope pinned a smaller set).
-	skipWhenChainHas txtypes.FrameExtensions
-
 	// apply corrupts the transaction before it is signed.
 	apply func(tx *txtypes.FrameTx) error
 
@@ -263,56 +259,18 @@ var violations = []violation{
 		},
 	},
 	{
-		name:          "too-many-nonce-keys",
+		// EIP-8141 reserves nonce_keys as an empty list.
+		name:          "non-empty-nonce-keys",
 		alwaysInvalid: true,
 		apply: func(tx *txtypes.FrameTx) error {
-			if !tx.HasKeyedNonces() {
-				return errViolationNotApplicable
-			}
-
-			keys := make([]*uint256.Int, 0, txtypes.MaxNonceKeys+1)
-			for i := 0; i <= txtypes.MaxNonceKeys; i++ {
-				keys = append(keys, uint256.NewInt(uint64(i)+1))
-			}
-
-			tx.NonceKeys = keys
-
-			return nil
-		},
-	},
-	{
-		name:          "unsorted-nonce-keys",
-		alwaysInvalid: true,
-		apply: func(tx *txtypes.FrameTx) error {
-			if !tx.HasKeyedNonces() {
-				return errViolationNotApplicable
-			}
-
-			tx.NonceKeys = []*uint256.Int{uint256.NewInt(9), uint256.NewInt(7)}
-
-			return nil
-		},
-	},
-	{
-		// Base EIP-8141 reserves nonce_keys as an empty list. Skip when the chain runs
-		// EIP-8250 (even if --envelope base is pinned), where non-empty keys are valid.
-		name:             "non-empty-nonce-keys",
-		alwaysInvalid:    true,
-		skipWhenChainHas: txtypes.FrameExtKeyedNonces,
-		apply: func(tx *txtypes.FrameTx) error {
-			if tx.HasKeyedNonces() {
-				return errViolationNotApplicable
-			}
-
 			tx.NonceKeys = []*uint256.Int{uint256.NewInt(1)}
 
 			return nil
 		},
 	},
 	{
-		// The single-use sequence needs a non-empty key set (and base EIP-8141 requires
-		// nonce < 2^64-1).
-		name:          "single-use-without-keys",
+		// EIP-8141 requires nonce < 2^64-1 (MaxNonceSeq is rejected).
+		name:          "max-nonce-seq",
 		alwaysInvalid: true,
 		apply: func(tx *txtypes.FrameTx) error {
 			tx.NonceKeys = nil
@@ -530,20 +488,13 @@ func (s *Scenario) sendInvalid(ctx context.Context, client *spamoor.Client, resu
 	}
 
 	// The nonce comes from the chain, since an invalid transaction never lands and the
-	// pool's sequence would run away from the account's. A keyed nonce is not the
-	// account's and keeps the sequence the ledger chose.
-	if result.tx.UsesLegacyNonce() {
-		nonce, err := client.GetPendingNonceAt(ctx, result.sender.GetAddress())
-		if err != nil {
-			return err
-		}
-
-		result.tx.NonceSeq = nonce
+	// pool's sequence would run away from the account's.
+	nonce, err := client.GetPendingNonceAt(ctx, result.sender.GetAddress())
+	if err != nil {
+		return err
 	}
 
-	if violator.skipWhenChainHas != 0 && s.env != nil && s.env.chainExtensions.Has(violator.skipWhenChainHas) {
-		return nil
-	}
+	result.tx.NonceSeq = nonce
 
 	if violator.apply != nil {
 		if err := violator.apply(result.tx); err != nil {

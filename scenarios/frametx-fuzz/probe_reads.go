@@ -17,27 +17,20 @@ import (
 //     parameters halt past the end of the table they index.
 
 // appendReads adds the introspection sweep for a frame at the given index.
-func appendReads(script *ProbeScript, recipe *Recipe, sender common.Address, frameIndex int) {
-	appendTxParamReads(script, recipe)
+func appendReads(script *ProbeScript, _ *Recipe, sender common.Address, frameIndex int) {
+	appendTxParamReads(script)
 	appendFrameParamReads(script, frameIndex)
 	appendHasClaimReads(script, sender)
 }
 
 // appendTxParamReads sweeps the transaction-scoped parameters.
-func appendTxParamReads(script *ProbeScript, recipe *Recipe) {
+func appendTxParamReads(script *ProbeScript) {
 	for _, param := range []uint8{
 		TxParamTxType, TxParamNonce, TxParamSender,
 		TxParamGasTipCap, TxParamMaxFee, TxParamBlobHashCount, TxParamSigHash,
 		TxParamFrameCount, TxParamFrameIndex, TxParamStateGasLeft,
 	} {
 		script.ReadTxParam(param)
-	}
-
-	if recipe.NonceKeys > 0 {
-		// EIP-8250's indices, defined whatever key set the transaction selects.
-		for _, param := range []uint8{TxParamLegacyNonce, TxParamNonceKeyCount, TxParamNonceKeysHash, TxParamNonceKey0} {
-			script.ReadTxParam(param)
-		}
 	}
 }
 
