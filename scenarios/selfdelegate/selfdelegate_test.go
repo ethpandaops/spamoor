@@ -388,6 +388,8 @@ func TestIsProtocolRejection(t *testing.T) {
 		{code: -32000, msg: "header not found"},
 		{code: -32601, msg: "the method eth_sendRawTransaction does not exist/is not available"},
 		{code: -32601, msg: "Method not found"},
+		{code: -32602, msg: "invalid params"},
+		{code: -32603, msg: "internal error"},
 		{code: -32700, msg: "parse error"},
 	}
 	for _, rpcErr := range unrelatedTxErrors {

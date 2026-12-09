@@ -242,7 +242,7 @@ func isProtocolRejection(ctx context.Context, err error) (rejected bool, abortEr
 		return false, err
 	}
 
-	if rpcErr.ErrorCode() == -32601 || rpcErr.ErrorCode() == -32700 {
+	if isJSONRPCProtocolErrorCode(rpcErr.ErrorCode()) {
 		return false, err
 	}
 
