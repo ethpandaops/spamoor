@@ -6,6 +6,7 @@ This guide provides comprehensive documentation for developers who want to imple
 ## Table of Contents
 
 - [Scenario Architecture](#scenario-architecture)
+  - [Built-in Scenarios vs. Plugins vs. replay-eest](#built-in-scenarios-vs-plugins-vs-replay-eest)
 - [Scenario Lifecycle](#scenario-lifecycle-overview)
 - [Core Interfaces](#core-interfaces)
 - [Critical Development Rules](#critical-development-rules)
@@ -18,6 +19,7 @@ This guide provides comprehensive documentation for developers who want to imple
 - [Common Patterns](#common-patterns)
 - [RunTransactionScenario Helper](#runtransactionscenario-helper)
 - [Best Practices](#best-practices)
+  - [Feature Detection & Runtime Probing](#feature-detection--runtime-probing)
 - [Testing Scenarios](#testing-scenarios)
 - [Example Implementation](#example-implementation)
 
@@ -32,6 +34,14 @@ Spamoor scenarios are self-contained Go packages that implement the `Scenario` i
 - **Controls execution flow**: Rate limiting, concurrency, and completion logic
 - **Handles wallet management**: Child wallet selection and funding
 - **Provides logging**: Structured logging with transaction tracking
+
+### Built-in Scenarios vs. Plugins vs. replay-eest
+
+Choose the right surface before adding a new scenario to `scenarios/`:
+
+- **Built-in scenarios (`scenarios/`)**: Use for reusable, sustained traffic generation and stress testing across standard or finalized Ethereum transaction types and workloads.
+- **Spamoor plugins (`docs/plugin-system.md`)**: Use for devnet-only experiments, short-lived fork workflows, or custom EIP testing that should evolve independently of core Spamoor releases.
+- **`replay-eest`**: Use for EIP conformance test suites and spec fixtures from Ethereum Execution Spec Tests (EEST). Do not add EEST-style conformance test suites as built-in scenarios, and avoid hard-coding strict assertions against provisional EIP rules that may change between devnets.
 
 ### Scenario Lifecycle Overview
 
@@ -2107,6 +2117,14 @@ func (s *Scenario) Init(options *scenario.Options) error {
     return nil
 }
 ```
+
+### Feature Detection & Runtime Probing
+
+Detect fork and EIP capabilities by probing runtime behavior over RPC rather than checking genesis bytecode (`eth_getCode`) alone.
+
+- Genesis or system contract code may be pre-deployed before an EIP activates, or differ across devnets and client builds.
+- Probe the actual feature behavior (for example via `eth_call`, `eth_estimateGas`, or a minimal typed transaction check) to confirm the target client supports and has activated the EIP before running traffic that depends on it.
+- Fail fast with a clear warning or error if no healthy client supports the required behavior, or select only capable clients when running mixed-client testnets.
 
 ## Testing Scenarios
 

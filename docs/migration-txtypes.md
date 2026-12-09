@@ -98,3 +98,10 @@ for decoding from JSON-RPC. Receipts with type-specific content register a decod
 Types with no registered decoder still appear in block processing as `txtypes.UnknownTx`
 with the generic fields the node reports, so they take part in confirmation tracking and
 block accounting.
+
+### Handling Deferred vs. Rejected EIPs
+
+When a fork scope changes between devnets:
+
+- **Deferred optional EIPs**: Keep transaction types, receipt decoders, and core helpers in place and gated by config or scenario selection rather than deleting them prematurely. Deferred EIPs frequently return in later devnets or forks.
+- **Rejected or conflicting EIPs**: Remove types, wire encodings, and helper paths only when an EIP is explicitly rejected or conflicts with the active specification (such as colliding type bytes or incompatible RLP fields).

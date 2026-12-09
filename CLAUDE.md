@@ -20,6 +20,8 @@ Comprehensive documentation is available in the `docs/` directory for different 
 - **`docs/app-users.md`**: Complete guide for CLI usage, daemon mode, configuration, and troubleshooting
 - **`docs/api-consumers.md`**: REST API documentation with bash/curl examples for all endpoints  
 - **`docs/scenario-developers.md`**: Comprehensive guide for implementing custom transaction scenarios
+- **`docs/plugin-system.md`**: Guide for developing, distributing, and loading dynamic Yaegi plugins
+- **`docs/migration-txtypes.md`**: Guide to Spamoor's `txtypes` package and registering custom transaction types
 
 **Before working on any scenario development or API integration, Claude MUST read the relevant documentation files to understand:**
 - Critical development rules (no root wallet usage, proper nonce management, etc.)
@@ -63,6 +65,9 @@ When working with transaction submission:
 🚨 **ALWAYS spread transactions across multiple wallets** - respect client pending limits
 🚨 **ALWAYS call onComplete() in ProcessNextTxFn** - required for scenario.RunTransactionScenario transaction counting
 🚨 **ALWAYS respect context cancellation** - scenarios must stop when context is cancelled
+🚨 **NEVER add EIP conformance test suites as built-in scenarios** - use `replay-eest` for spec vectors and Spamoor plugins for experimental or devnet-only flows; avoid hard-coding assertions against provisional EIP rules
+🚨 **NEVER delete deferred optional EIP support from `txtypes`/core prematurely** - keep deferred optional EIPs gated; only remove EIPs that are rejected or conflict with the active spec
+🚨 **ALWAYS detect fork/EIP capabilities via behavioral RPC probing** - do not rely on genesis bytecode (`eth_getCode`) checks alone
 
 ## Code Quality Requirements
 **Claude MUST automatically run these checks after ANY Go code changes:**
