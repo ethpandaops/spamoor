@@ -92,11 +92,11 @@ run. Use `--verify-frames=false` to send load without checking.
 
 EIP-8141 reserves `nonce_keys` as an empty list in the 7-field payload (`[chain_id, nonce_keys, nonce, sender, frames, fees, blob_versioned_hashes]`), so base EIP-8141 and EIP-8250 share the same wire layout and signature hash. `--envelope` selects which extension rules and gas pricing apply:
 
-| `--envelope` | extensions | fields |
-|---|---|---|
-| `base` | EIP-8141 alone (`nonce_keys == []`) | 7 |
-| `keyed` | + EIP-8250 keyed nonces and nonce-calldata pricing | 7 |
-| `full` | every extension, currently the same as `keyed` | 7 |
+| `--envelope` | extensions |
+|---|---|
+| `base` | EIP-8141 alone (`nonce_keys == []`) |
+| `keyed` | + EIP-8250 keyed nonces and nonce-calldata pricing |
+| `full` | every extension, currently the same as `keyed` |
 
 `auto`, the default, probes the chain's predeploys at startup and selects the active extension set. EIP-8272 recent roots are verified by an ordinary `VERIFY` frame calling the recent root contract, which `frametx-fuzz` exercises.
 

@@ -164,10 +164,6 @@ func prepareKeylessFrameTx(frameTx *txtypes.FrameTx, sender common.Address, chai
 	frameTx.ChainID = chainID
 	frameTx.Sender = sender
 
-	if frameTx.HasKeyedNonces() && len(frameTx.NonceKeys) == 0 {
-		frameTx.WithLegacyNonce()
-	}
-
 	if frameTx.UsesLegacyNonce() {
 		frameTx.NonceSeq = nonce
 	}

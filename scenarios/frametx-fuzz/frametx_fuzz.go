@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/ethpandaops/spamoor/scenario"
+	"github.com/ethpandaops/spamoor/scenarios/frametx"
 	"github.com/ethpandaops/spamoor/spamoor"
 	"github.com/ethpandaops/spamoor/txbuilder"
 	"github.com/ethpandaops/spamoor/txtypes"
@@ -67,10 +68,11 @@ type Scenario struct {
 	// seed is the effective payload seed, generated once when none was configured.
 	seed string
 
-	axes             axisWeights
-	pinnedExtensions *txtypes.FrameExtensions
-	replay           *Recipe
-	callData         []byte
+	axes       axisWeights
+	extensions txtypes.FrameExtensions
+	autoDetect bool
+	replay     *Recipe
+	callData   []byte
 
 	env      *environment
 	coverage *coverage
@@ -178,7 +180,7 @@ func (s *Scenario) Init(options *scenario.Options) error {
 
 	s.axes = axes
 
-	if err := s.parseEnvelope(); err != nil {
+	if s.extensions, s.autoDetect, err = frametx.ParseEnvelope(s.options.Envelope); err != nil {
 		return err
 	}
 
@@ -291,30 +293,6 @@ func (s *Scenario) setWalletCount() {
 	}
 
 	s.walletPool.SetWalletCount(count)
-}
-
-// parseEnvelope resolves the --envelope option, which pins the protocol extension set
-// instead of taking the one the chain's predeploys imply.
-func (s *Scenario) parseEnvelope() error {
-	choices := map[string]txtypes.FrameExtensions{
-		"base":  0,
-		"keyed": txtypes.FrameExtKeyedNonces,
-		"full":  txtypes.FrameExtAll,
-	}
-
-	spec := strings.ToLower(strings.TrimSpace(s.options.Envelope))
-	if spec == "" || spec == "auto" {
-		return nil
-	}
-
-	extensions, ok := choices[spec]
-	if !ok {
-		return fmt.Errorf("unknown envelope %q, known: auto, base, keyed, full", spec)
-	}
-
-	s.pinnedExtensions = &extensions
-
-	return nil
 }
 
 func (s *Scenario) Run(ctx context.Context) error {

@@ -12,9 +12,9 @@ import (
 	"github.com/ethpandaops/spamoor/txtypes"
 )
 
-// frameSupportRetryInterval bounds how often an inactive chain is re-probed. Frame
-// support only ever turns on, so a positive result is final and only negatives are
-// retried.
+// frameSupportRetryInterval bounds how often an inactive or partially deployed chain is
+// re-probed. Predeploys only ever turn on, so once all three contracts are observed the
+// result is final; until then, missing contracts are re-probed after this interval.
 const frameSupportRetryInterval = 30 * time.Second
 
 // FrameSupport describes a chain's EIP-8141 frame transaction capability, derived from
@@ -61,17 +61,24 @@ func (pool *TxPool) GetFrameSupport() FrameSupport {
 	return pool.frameSupport.support
 }
 
+// complete reports whether every predeploy this probe tracks has been observed, making
+// further re-probing unnecessary.
+func (s FrameSupport) complete() bool {
+	return s.Active && s.Extensions.Has(txtypes.FrameExtAll) && s.RecentRoots
+}
+
 // GetFrameSupportWithInit returns the chain's frame transaction capability, probing it on
 // first use.
 //
-// A positive result is cached for the process lifetime; a negative one is re-probed,
-// because on a chain that deploys the contracts by transaction they appear after genesis
-// and a spammer started before then would otherwise be stuck reading an inactive chain.
+// A result is cached for the process lifetime only once all three predeploys are present;
+// while the chain is inactive or still missing extension predeploys (NONCE_MANAGER or
+// RECENT_ROOT_ADDRESS), missing contracts are re-probed after frameSupportRetryInterval
+// so a spammer started during staggered deployment picks up extensions as they land.
 func (pool *TxPool) GetFrameSupportWithInit(ctx context.Context) (FrameSupport, error) {
 	pool.frameSupport.mutex.Lock()
 	defer pool.frameSupport.mutex.Unlock()
 
-	if pool.frameSupport.support.Active {
+	if pool.frameSupport.support.complete() {
 		return pool.frameSupport.support, nil
 	}
 
@@ -79,57 +86,84 @@ func (pool *TxPool) GetFrameSupportWithInit(ctx context.Context) (FrameSupport, 
 		return pool.frameSupport.support, nil
 	}
 
+	prev := pool.frameSupport.support
+
 	client := pool.options.ClientPool.GetClient(WithoutBuilder())
 	if client == nil {
+		if prev.Active {
+			return prev, nil
+		}
+
 		return FrameSupport{}, fmt.Errorf("no client available to probe frame transaction support")
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	support, err := probeFrameSupport(probeCtx, client)
+	support, err := probeFrameSupport(probeCtx, client, prev)
 	if err != nil {
+		if prev.Active {
+			if support != prev {
+				pool.frameSupport.support = support
+				logrus.Infof("detected frame transaction support: extensions %s, recent roots %v", support.Extensions, support.RecentRoots)
+			}
+
+			pool.frameSupport.lastProbe = time.Now()
+
+			return pool.frameSupport.support, nil
+		}
+
 		return FrameSupport{}, err
 	}
 
 	pool.frameSupport.support = support
 	pool.frameSupport.lastProbe = time.Now()
 
-	if support.Active {
+	if support.Active && support != prev {
 		logrus.Infof("detected frame transaction support: extensions %s, recent roots %v", support.Extensions, support.RecentRoots)
 	}
 
 	return support, nil
 }
 
-// probeFrameSupport reads the capability from the predeploys.
-func probeFrameSupport(ctx context.Context, client *Client) (FrameSupport, error) {
-	frames, err := predeployActive(ctx, client, txtypes.ExpiryVerifier)
-	if err != nil {
-		return FrameSupport{}, fmt.Errorf("failed reading the EIP-8141 expiry verifier predeploy: %w", err)
+// probeFrameSupport reads any not-yet-detected capability from the predeploys.
+// Predeploys only ever appear once installed, so contracts already observed in prev
+// are not re-read.
+func probeFrameSupport(ctx context.Context, client *Client, prev FrameSupport) (FrameSupport, error) {
+	support := prev
+
+	if !support.Active {
+		frames, err := predeployActive(ctx, client, txtypes.ExpiryVerifier)
+		if err != nil {
+			return FrameSupport{}, fmt.Errorf("failed reading the EIP-8141 expiry verifier predeploy: %w", err)
+		}
+
+		if !frames {
+			return FrameSupport{}, nil
+		}
+
+		support.Active = true
 	}
 
-	if !frames {
-		return FrameSupport{}, nil
+	if !support.Extensions.Has(txtypes.FrameExtKeyedNonces) {
+		keyed, err := predeployActive(ctx, client, txtypes.NonceManager)
+		if err != nil {
+			return support, fmt.Errorf("failed reading the EIP-8250 nonce manager predeploy: %w", err)
+		}
+
+		if keyed {
+			support.Extensions |= txtypes.FrameExtKeyedNonces
+		}
 	}
 
-	support := FrameSupport{Active: true}
+	if !support.RecentRoots {
+		roots, err := predeployActive(ctx, client, txtypes.RecentRootAddress)
+		if err != nil {
+			return support, fmt.Errorf("failed reading the EIP-8272 recent root predeploy: %w", err)
+		}
 
-	keyed, err := predeployActive(ctx, client, txtypes.NonceManager)
-	if err != nil {
-		return FrameSupport{}, fmt.Errorf("failed reading the EIP-8250 nonce manager predeploy: %w", err)
+		support.RecentRoots = roots
 	}
-
-	if keyed {
-		support.Extensions |= txtypes.FrameExtKeyedNonces
-	}
-
-	roots, err := predeployActive(ctx, client, txtypes.RecentRootAddress)
-	if err != nil {
-		return FrameSupport{}, fmt.Errorf("failed reading the EIP-8272 recent root predeploy: %w", err)
-	}
-
-	support.RecentRoots = roots
 
 	return support, nil
 }

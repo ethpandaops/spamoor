@@ -126,23 +126,61 @@ func TestViolationsProduceInvalidTransactions(t *testing.T) {
 		t.Fatal("non-empty-nonce-keys must skip when the chain supports EIP-8250")
 	}
 
-	// proof-with-flags must keep the sender's signature valid so only the flag check rejects it.
-	t.Run("proof-with-flags-signature-verifies", func(t *testing.T) {
-		tx := validFrameTx(0)
-		if err := findViolation("proof-with-flags").apply(tx); err != nil {
-			t.Fatal(err)
-		}
+	// proof-with-flags (0x8) and proof-with-read-flag (0x10) must insert a leading proof
+	// over an explicit non-zero msg while keeping all proofs validly signed and frame 0's
+	// sig-hash proof clean, so clients honoring removed PROOF_COMMIT_FLAG are caught and
+	// only the flag check rejects the transaction.
+	for _, tc := range []struct {
+		name      string
+		wantFlags uint8
+	}{
+		{"proof-with-flags", 0x8},
+		{"proof-with-read-flag", 0x10},
+	} {
+		t.Run(tc.name+"-explicit-msg-signature-verifies", func(t *testing.T) {
+			violator := findViolation(tc.name)
+			if violator == nil {
+				t.Fatalf("missing violation %q", tc.name)
+			}
 
-		signTestTx(t, tx, testKey)
+			tx := validFrameTx(0)
+			if err := violator.apply(tx); err != nil {
+				t.Fatal(err)
+			}
 
-		if err := tx.VerifyProofs(); err != nil {
-			t.Fatalf("proof-with-flags broke proof verification: %v", err)
-		}
+			if tx.ProofCount() != 2 {
+				t.Fatalf("ProofCount = %d, want 2", tx.ProofCount())
+			}
 
-		if err := tx.ValidatePayload(); err == nil {
-			t.Fatal("proof-with-flags passed ValidatePayload")
-		}
-	})
+			if tx.Frames[0].Flags != 0 {
+				t.Fatalf("frame 0 flags = 0x%x, want 0 (sender sig-hash proof must remain clean)", tx.Frames[0].Flags)
+			}
+
+			flagged := tx.Frames[1]
+			if flagged.Flags != tc.wantFlags {
+				t.Fatalf("flagged proof flags = 0x%x, want 0x%x", flagged.Flags, tc.wantFlags)
+			}
+
+			_, msg, _, ok := flagged.ProofClaim()
+			if !ok || msg == (common.Hash{}) {
+				t.Fatalf("flagged proof must carry a non-zero explicit msg, got ok=%v msg=%s", ok, msg)
+			}
+
+			signTestTx(t, tx, testKey)
+
+			if err := tx.VerifyProofs(); err != nil {
+				t.Fatalf("%s broke proof verification: %v", tc.name, err)
+			}
+
+			if err := tx.ValidateMempoolPrefix(); err != nil {
+				t.Fatalf("%s broke mempool prefix: %v", tc.name, err)
+			}
+
+			if err := tx.ValidatePayload(); err == nil {
+				t.Fatalf("%s passed ValidatePayload", tc.name)
+			}
+		})
+	}
 }
 
 // TestByteViolationsChangeTheEncoding checks that the byte-level cases actually alter the

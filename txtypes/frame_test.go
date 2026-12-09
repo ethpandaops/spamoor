@@ -336,16 +336,16 @@ func TestFrameKeyedNonceAccessCost(t *testing.T) {
 	legacy := newTx()
 	keyed := newTx().WithNonceKeys([]*uint256.Int{uint256.NewInt(7), uint256.NewInt(9)}, 3)
 
-	if got := legacy.keyedNonceAccessCost(); got != 0 {
+	if got := legacy.keyedNonceAccessCostFor(legacy.Extensions); got != 0 {
 		t.Fatalf("legacy key set access cost = %d, want 0", got)
 	}
 
-	if got := keyed.keyedNonceAccessCost(); got != 2*12_100 {
+	if got := keyed.keyedNonceAccessCostFor(keyed.Extensions); got != 2*12_100 {
 		t.Fatalf("two-key access cost = %d, want %d", got, 2*12_100)
 	}
 
 	// Only the nonce encoding and the access cost differ between the two.
-	legacyExt, keyedExt := legacy.extensionCalldata(), keyed.extensionCalldata()
+	legacyExt, keyedExt := legacy.extensionCalldataFor(legacy.Extensions), keyed.extensionCalldataFor(keyed.Extensions)
 
 	wantIntrinsic := legacy.IntrinsicGas() - calldataCost(legacyExt) + calldataCost(keyedExt) + 2*12_100
 	if got := keyed.IntrinsicGas(); got != wantIntrinsic {
@@ -1022,7 +1022,12 @@ func TestFrameEnvelopeShapes(t *testing.T) {
 					t.Fatalf("DecodeFrameTxWithExtensions(0) failed: %v", err)
 				}
 
-				if err := baseDecoded.Inner().(*FrameTx).ValidatePayload(); err == nil {
+				baseInner := baseDecoded.Inner().(*FrameTx)
+				if baseInner.UsesLegacyNonce() || baseInner.UsesAccountNonce() {
+					t.Fatal("DecodeFrameTxWithExtensions(0) on non-empty nonce_keys must not report legacy/account nonce")
+				}
+
+				if err := baseInner.ValidatePayload(); err == nil {
 					t.Fatal("ValidatePayload after DecodeFrameTxWithExtensions(0) accepted non-empty nonce_keys")
 				}
 			}
@@ -1087,6 +1092,134 @@ func TestFrameEnvelopeShapes(t *testing.T) {
 	if _, err := DecodeTx(append([]byte{FrameTxType}, extraEightField...)); err == nil {
 		t.Fatal("8-field payload with trailing element was accepted")
 	}
+}
+
+// TestFrameWireNonceKeysAndMaxNonceSeqValidation checks wire-level rejection of
+// non-canonical nonce keys (leading zero bytes, >32-byte key), wire-decoded duplicate
+// nonce keys, and FrameExtKeyedNonces + empty keys + MaxNonceSeq via ValidatePayloadFor.
+func TestFrameWireNonceKeysAndMaxNonceSeqValidation(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed generating key: %v", err)
+	}
+
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+
+	encodeWithRawNonceKeys := func(rawNonceKeys rlp.RawValue, nonce uint64) []byte {
+		t.Helper()
+
+		payload, err := rlp.EncodeToBytes([]any{
+			testChainID,
+			rawNonceKeys,
+			nonce,
+			sender,
+			[]*Frame{
+				Secp256k1ProofFrame(sender),
+				SelfVerifyFrame(FrameLimits{Execution: 5_000}),
+			},
+			&frameFeeBudget{MaxFee: uint256.NewInt(1e15), GasTipCap: uint256.NewInt(1)},
+			[]common.Hash{},
+		})
+		if err != nil {
+			t.Fatalf("failed encoding test payload: %v", err)
+		}
+
+		return append([]byte{FrameTxType}, payload...)
+	}
+
+	// Non-canonical RLP nonce keys must be rejected at decode time.
+	key33 := append([]byte{0x01}, make([]byte, 32)...)
+	raw33KeyList, err := rlp.EncodeToBytes([][]byte{key33})
+	if err != nil {
+		t.Fatalf("failed encoding 33-byte key list: %v", err)
+	}
+
+	nonCanonicalCases := []struct {
+		name         string
+		rawNonceKeys rlp.RawValue
+	}{
+		{"leading zero byte for zero", rlp.RawValue{0xc1, 0x00}},
+		{"leading zero byte multi-byte", rlp.RawValue{0xc3, 0x82, 0x00, 0x01}},
+		{"33-byte key overflows uint256", rlp.RawValue(raw33KeyList)},
+	}
+
+	for _, tc := range nonCanonicalCases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := encodeWithRawNonceKeys(tc.rawNonceKeys, 0)
+
+			if _, err := DecodeTx(raw); err == nil {
+				t.Fatalf("DecodeTx accepted non-canonical nonce keys (%s)", tc.name)
+			}
+
+			if _, err := DecodeFrameTxWithExtensions(raw, FrameExtKeyedNonces); err == nil {
+				t.Fatalf("DecodeFrameTxWithExtensions accepted non-canonical nonce keys (%s)", tc.name)
+			}
+		})
+	}
+
+	// Wire-decoded duplicate nonce keys must be rejected by static validation.
+	t.Run("wire duplicate nonce keys", func(t *testing.T) {
+		rawDupList, err := rlp.EncodeToBytes([]*uint256.Int{uint256.NewInt(7), uint256.NewInt(7)})
+		if err != nil {
+			t.Fatalf("failed encoding duplicate key list: %v", err)
+		}
+
+		raw := encodeWithRawNonceKeys(rlp.RawValue(rawDupList), 0)
+
+		decoded, err := DecodeFrameTxWithExtensions(raw, FrameExtKeyedNonces)
+		if err != nil {
+			t.Fatalf("DecodeFrameTxWithExtensions failed: %v", err)
+		}
+
+		inner := decoded.Inner().(*FrameTx)
+		if err := inner.ValidatePayload(); err == nil {
+			t.Fatal("ValidatePayload accepted wire-decoded duplicate nonce keys")
+		}
+
+		if err := inner.ValidatePayloadFor(FrameExtKeyedNonces); err == nil {
+			t.Fatal("ValidatePayloadFor(FrameExtKeyedNonces) accepted wire-decoded duplicate nonce keys")
+		}
+
+		if err := inner.ValidatePayloadFor(0); err == nil {
+			t.Fatal("ValidatePayloadFor(0) accepted wire-decoded duplicate nonce keys")
+		}
+	})
+
+	// Empty nonce_keys with MaxNonceSeq must be rejected under ValidatePayloadFor(FrameExtKeyedNonces).
+	t.Run("empty nonce keys with MaxNonceSeq under ValidatePayloadFor", func(t *testing.T) {
+		tx := NewFrameTxWithExtensions(FrameExtKeyedNonces, testChainID, sender, MaxNonceSeq,
+			FrameFees{GasTipCap: uint256.NewInt(1e9), GasFeeCap: uint256.NewInt(20e9)},
+			[]*Frame{
+				Secp256k1ProofFrame(sender),
+				SelfVerifyFrame(FrameLimits{Execution: 5_000}),
+			})
+
+		if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
+			t.Fatalf("failed signing: %v", err)
+		}
+
+		if err := tx.ValidatePayloadFor(FrameExtKeyedNonces); err == nil {
+			t.Fatal("ValidatePayloadFor(FrameExtKeyedNonces) accepted empty nonce_keys with MaxNonceSeq")
+		}
+
+		if err := tx.ValidatePayloadFor(0); err == nil {
+			t.Fatal("ValidatePayloadFor(0) accepted empty nonce_keys with MaxNonceSeq")
+		}
+
+		encoded, err := NewTx(tx).MarshalBinary()
+		if err != nil {
+			t.Fatalf("MarshalBinary failed: %v", err)
+		}
+
+		decoded, err := DecodeFrameTxWithExtensions(encoded, FrameExtKeyedNonces)
+		if err != nil {
+			t.Fatalf("DecodeFrameTxWithExtensions failed: %v", err)
+		}
+
+		if err := decoded.Inner().(*FrameTx).ValidatePayloadFor(FrameExtKeyedNonces); err == nil {
+			t.Fatal("wire-decoded tx with empty nonce_keys and MaxNonceSeq passed ValidatePayloadFor(FrameExtKeyedNonces)")
+		}
+	})
 }
 
 // countRLPFields returns the number of top-level elements in an RLP list.

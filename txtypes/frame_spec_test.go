@@ -102,7 +102,7 @@ func TestFrameNonceForms(t *testing.T) {
 				t.Errorf("UsesSingleUseNonce = %v, want %v", got, tc.singleUse)
 			}
 
-			if got := tx.keyedNonceAccessCost(); got != tc.accessCost {
+			if got := tx.keyedNonceAccessCostFor(tx.Extensions); got != tc.accessCost {
 				t.Errorf("access cost = %d, want %d", got, tc.accessCost)
 			}
 		})
@@ -186,7 +186,7 @@ func TestFrameNonceFloorTokensAreFlat(t *testing.T) {
 	// rlp([0x0100]) || rlp(0) = c3 82 01 00 80: one zero byte among five.
 	keyed := signedKeyedTx(t, key, keys(0x0100), 0)
 
-	legacyExt, keyedExt := legacy.extensionCalldata(), keyed.extensionCalldata()
+	legacyExt, keyedExt := legacy.extensionCalldataFor(legacy.Extensions), keyed.extensionCalldataFor(keyed.Extensions)
 	if len(legacyExt) != 2 || len(keyedExt) != 5 {
 		t.Fatalf("extension calldata lengths %d and %d", len(legacyExt), len(keyedExt))
 	}

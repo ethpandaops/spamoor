@@ -210,8 +210,8 @@ func TestFrameSingleUseNonceSeqUnpriced(t *testing.T) {
 	sequential := signedKeyedTx(t, key, keys(7), 0)
 	singleUse := signedKeyedTx(t, key, keys(7), MaxNonceSeq)
 
-	if !bytes.Equal(singleUse.extensionCalldata(), []byte{0xc1, 0x07}) {
-		t.Fatalf("single-use nonce calldata = %x, want rlp([7])", singleUse.extensionCalldata())
+	if got := singleUse.extensionCalldataFor(singleUse.Extensions); !bytes.Equal(got, []byte{0xc1, 0x07}) {
+		t.Fatalf("single-use nonce calldata = %x, want rlp([7])", got)
 	}
 
 	// rlp(0) = 0x80 is one non-zero byte.

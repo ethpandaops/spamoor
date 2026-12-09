@@ -15,6 +15,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/ethpandaops/spamoor/scenario"
+	"github.com/ethpandaops/spamoor/scenarios/frametx"
 	"github.com/ethpandaops/spamoor/spamoor"
 	"github.com/ethpandaops/spamoor/txtypes"
 )
@@ -193,20 +194,18 @@ func (s *Scenario) setupEnvironment(ctx context.Context) (*environment, error) {
 		return nil, err
 	}
 
+	extensions, err := frametx.ResolveExtensions(s.extensions, s.autoDetect, support.Extensions, s.logger)
+	if err != nil {
+		return nil, err
+	}
+
 	env := &environment{
 		logger:          s.logger,
 		walletPool:      s.walletPool,
 		clientGroup:     s.options.ClientGroup,
-		extensions:      support.Extensions,
+		extensions:      extensions,
 		chainExtensions: support.Extensions,
 		recentRoots:     support.RecentRoots,
-	}
-
-	if s.pinnedExtensions != nil {
-		env.extensions = *s.pinnedExtensions
-		s.logger.Infof("using pinned frame transaction extensions: %s", env.extensions)
-	} else {
-		s.logger.Infof("detected frame transaction extensions: %s", env.extensions)
 	}
 
 	total := int(s.walletPool.GetWalletCount())

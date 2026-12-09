@@ -380,18 +380,21 @@ var violations = []violation{
 	},
 	{
 		// PROOF frames must set zero flags (EIPs#12848 removed bit 3, PROOF_COMMIT_FLAG).
-		// Mutating frame 0 before signing keeps the sender's signature valid, so only
-		// the flag check can reject the transaction.
+		// Inserting a leading proof with an explicit non-zero msg and flag 0x8 catches
+		// clients still honoring PROOF_COMMIT_FLAG (which already rejected 0x8 on a
+		// msg == 0 sig-hash proof), while keeping all proofs validly signed.
 		name:          "proof-with-flags",
 		alwaysInvalid: true,
 		apply: func(tx *txtypes.FrameTx) error {
-			if tx.ProofCount() == 0 {
-				return errViolationNotApplicable
-			}
-
-			tx.Frames[0].Flags = 0x8
-
-			return nil
+			return insertFlaggedExplicitProof(tx, 0x8)
+		},
+	},
+	{
+		// PROOF frames must also reject bit 4 (0x10, reserved / removed read flag).
+		name:          "proof-with-read-flag",
+		alwaysInvalid: true,
+		apply: func(tx *txtypes.FrameTx) error {
+			return insertFlaggedExplicitProof(tx, 0x10)
 		},
 	},
 	{
@@ -435,6 +438,29 @@ var violations = []violation{
 		alwaysInvalid: true,
 		rewrite:       corruptP256Signature,
 	},
+}
+
+// insertFlaggedExplicitProof appends a leading secp256k1 PROOF frame over an explicit
+// non-zero message with the given non-zero flags. Signing later signs both the sender's
+// sig-hash proof and this explicit-msg proof, so only the flag check rejects the tx.
+func insertFlaggedExplicitProof(tx *txtypes.FrameTx, flags uint8) error {
+	if tx.Sender == (common.Address{}) || len(tx.Frames) >= txtypes.MaxFrames {
+		return errViolationNotApplicable
+	}
+
+	frame, err := txtypes.ProtocolProofFrame(
+		txtypes.Secp256k1Verifier,
+		common.BytesToHash(tx.Sender.Bytes()),
+		common.HexToHash("0x01"),
+	)
+	if err != nil {
+		return err
+	}
+
+	frame.Flags = flags
+	insertAfterProofs(tx, frame)
+
+	return nil
 }
 
 // insertAfterProofs inserts frame directly after the leading PROOF frames.

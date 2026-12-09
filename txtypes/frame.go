@@ -204,14 +204,11 @@ type FrameTx struct {
 	Fees       FrameFees
 	BlobHashes []common.Hash
 
-	// Extensions selects active protocol extensions (such as EIP-8250 keyed nonces).
-	// It is chain-fork context and is not encoded on the wire. Because base EIP-8141 and
-	// EIP-8250 share the same 7-field layout when NonceKeys is empty, generic DecodeTx
-	// and UnmarshalJSONTx yield Extensions == 0 for empty-key payloads and infer
-	// FrameExtKeyedNonces for non-empty keys. Callers that know the target chain's active
-	// extensions should use DecodeFrameTxWithExtensions, WithExtensions, or the *For
-	// gas/validation methods (IntrinsicGasFor, CalldataFloorGasFor, ExecutionGasFor,
-	// MaxGasFor, ValidatePayloadFor).
+	// Extensions selects active protocol extensions (see FrameExtensions). It is
+	// chain-fork context and not encoded on the wire: generic DecodeTx and
+	// UnmarshalJSONTx infer FrameExtKeyedNonces when NonceKeys is non-empty and leave
+	// it 0 otherwise. Use DecodeFrameTxWithExtensions, WithExtensions, or the *For
+	// methods when evaluating under a known chain fork.
 	Extensions FrameExtensions `rlp:"-"`
 
 	// Sidecar is wire-only data, excluded from the canonical encoding and the hash.
@@ -264,11 +261,8 @@ func (tx *FrameTx) envelopeWith(frames any) []any {
 	return []any{tx.ChainID, tx.NonceKeys, tx.NonceSeq, tx.Sender, frames, fees, tx.BlobHashes}
 }
 
-// decodeEnvelope parses the 7-field EIP-8141 payload. Non-empty nonce_keys infer
-// FrameExtKeyedNonces; an empty nonce_keys list leaves Extensions cleared (base
-// EIP-8141), because base EIP-8141 and EIP-8250 produce identical wire bytes when
-// nonce_keys is empty. Callers with chain-fork context should use
-// DecodeFrameTxWithExtensions, WithExtensions, or the *For gas/validation methods.
+// decodeEnvelope parses the 7-field EIP-8141 payload, inferring FrameExtKeyedNonces
+// when nonce_keys is non-empty and leaving Extensions cleared otherwise.
 func (tx *FrameTx) decodeEnvelope(b []byte) error {
 	var env frameEnvelope
 	if err := rlp.DecodeBytes(b, &env); err != nil {
@@ -465,10 +459,10 @@ func (tx *FrameTx) WithExtensions(ext FrameExtensions) *FrameTx {
 	return tx
 }
 
-// UsesLegacyNonce reports whether NonceSeq is the sender's ordinary account nonce:
-// either the transaction has no keyed nonces, or its key set is empty.
+// UsesLegacyNonce reports whether NonceSeq addresses the sender's ordinary account
+// nonce, which is whenever NonceKeys is empty.
 func (tx *FrameTx) UsesLegacyNonce() bool {
-	return !tx.HasKeyedNonces() || len(tx.NonceKeys) == 0
+	return len(tx.NonceKeys) == 0
 }
 
 // UsesSingleUseNonce reports whether the transaction is in EIP-8250's single-use form:
@@ -651,14 +645,8 @@ func (tx *FrameTx) DecodePayload(b []byte) error {
 }
 
 // DecodeFrameTxWithExtensions parses a canonical or network-encoded EIP-8141 frame
-// transaction and binds the target chain's active protocol extensions to it.
-//
-// Because base EIP-8141 and EIP-8250 share the same 7-field wire encoding when
-// nonce_keys is empty, generic DecodeTx cannot tell from wire bytes alone whether
-// EIP-8250's nonce_calldata pricing applies to an empty-key payload, and infers
-// FrameExtKeyedNonces whenever nonce_keys is non-empty. Binding ext explicitly keeps
-// both gas accounting (on empty-key EIP-8250 payloads) and static validation
-// (rejecting non-empty nonce_keys on base EIP-8141 chains) consistent with the fork.
+// transaction and binds ext explicitly (see FrameExtensions), keeping gas accounting
+// and static validation consistent with the target chain fork.
 func DecodeFrameTxWithExtensions(b []byte, ext FrameExtensions) (*Transaction, error) {
 	if len(b) == 0 {
 		return nil, errEmptyTypedTx
@@ -784,11 +772,6 @@ func (tx *FrameTx) IntrinsicGasFor(ext FrameExtensions) uint64 {
 	return saturatingAdd(gas, tx.keyedNonceAccessCostFor(ext))
 }
 
-// keyedNonceAccessCost returns EIP-8250's keyed_nonce_access_cost under tx.Extensions.
-func (tx *FrameTx) keyedNonceAccessCost() uint64 {
-	return tx.keyedNonceAccessCostFor(tx.Extensions)
-}
-
 // keyedNonceAccessCostFor returns EIP-8250's keyed_nonce_access_cost, charged in both
 // the intrinsic cost and the calldata floor: KeyedNonceAccessCost per selected key.
 // The account nonce (empty key set) and base EIP-8141 pay nothing.
@@ -798,12 +781,6 @@ func (tx *FrameTx) keyedNonceAccessCostFor(ext FrameExtensions) uint64 {
 	}
 
 	return saturatingMul(uint64(len(tx.NonceKeys)), KeyedNonceAccessCost)
-}
-
-// extensionCalldata returns the nonce bytes EIP-8250 prices as transaction data under
-// tx.Extensions.
-func (tx *FrameTx) extensionCalldata() []byte {
-	return tx.extensionCalldataFor(tx.Extensions)
 }
 
 // extensionCalldataFor returns the encoding EIP-8250 prices as transaction data:
