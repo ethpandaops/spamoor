@@ -66,8 +66,6 @@ When working with transaction submission:
 🚨 **ALWAYS call onComplete() in ProcessNextTxFn** - required for scenario.RunTransactionScenario transaction counting
 🚨 **ALWAYS respect context cancellation** - scenarios must stop when context is cancelled
 🚨 **NEVER add EIP conformance test suites as built-in scenarios** - use `replay-eest` for spec vectors and Spamoor plugins for experimental or devnet-only flows; avoid hard-coding assertions against provisional EIP rules
-🚨 **NEVER delete deferred optional EIP support from `txtypes`/core prematurely** - keep deferred optional EIPs gated; only remove EIPs that are rejected or conflict with the active spec
-🚨 **ALWAYS detect fork/EIP capabilities via behavioral RPC probing** - do not rely on genesis bytecode (`eth_getCode`) checks alone
 
 ## Code Quality Requirements
 **Claude MUST automatically run these checks after ANY Go code changes:**

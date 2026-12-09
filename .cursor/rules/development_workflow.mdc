@@ -116,8 +116,6 @@ go test -v ./...
 - Check for security vulnerabilities
 - Ensure adequate logging and monitoring
 - Validate configuration handling
-- Scope PR diffs tightly to the target change and split unrelated mechanical cleanups into separate PRs
-- Keep deferred optional EIP support gated in `txtypes` and core rather than deleting it prematurely; only remove rejected or spec-conflicting EIPs
 - Verify new coverage uses the right surface: built-in scenario for sustained traffic generation, `replay-eest` for spec conformance vectors, or a plugin for devnet-only and experimental EIP workflows
 
 ## Documentation Requirements

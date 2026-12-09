@@ -19,7 +19,6 @@ This guide provides comprehensive documentation for developers who want to imple
 - [Common Patterns](#common-patterns)
 - [RunTransactionScenario Helper](#runtransactionscenario-helper)
 - [Best Practices](#best-practices)
-  - [Feature Detection & Runtime Probing](#feature-detection--runtime-probing)
 - [Testing Scenarios](#testing-scenarios)
 - [Example Implementation](#example-implementation)
 
@@ -2117,14 +2116,6 @@ func (s *Scenario) Init(options *scenario.Options) error {
     return nil
 }
 ```
-
-### Feature Detection & Runtime Probing
-
-Detect fork and EIP capabilities by probing runtime behavior over RPC rather than checking genesis bytecode (`eth_getCode`) alone.
-
-- Genesis or system contract code may be pre-deployed before an EIP activates, or differ across devnets and client builds.
-- Probe the actual feature behavior (for example via `eth_call`, `eth_estimateGas`, or a minimal typed transaction check) to confirm the target client supports and has activated the EIP before running traffic that depends on it.
-- Fail fast with a clear warning or error if no healthy client supports the required behavior, or select only capable clients when running mixed-client testnets.
 
 ## Testing Scenarios
 

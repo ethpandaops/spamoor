@@ -22,10 +22,6 @@ alwaysApply: false
 
 🚨 **NEVER add EIP conformance test suites as built-in scenarios** - use `replay-eest` for spec vectors and Spamoor plugins for experimental or devnet-only flows, and avoid hard-coding assertions against provisional EIP rules.
 
-🚨 **NEVER delete deferred optional EIP support from `txtypes`/core prematurely** - keep deferred optional EIPs gated; only remove EIPs that are rejected or conflict with the active spec.
-
-🚨 **ALWAYS detect fork/EIP capabilities via behavioral RPC probing** - do not rely on genesis bytecode (`eth_getCode`) checks alone.
-
 ## Go Language Standards
 
 ### Naming Conventions
@@ -329,4 +325,3 @@ import (
 9. **Validate configurations** in Init()
 10. **Always call onComplete()** in ProcessNextTxFn
 11. **Keep built-in scenarios focused on traffic generation**; use `replay-eest` for conformance vectors and plugins for devnet-only or experimental EIP flows
-12. **Probe fork and EIP capabilities behaviorally** via RPC rather than relying on genesis bytecode checks alone
