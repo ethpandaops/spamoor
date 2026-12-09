@@ -354,7 +354,7 @@ func (s *Scenario) checkFrameTxSupport(ctx context.Context) error {
 		return err
 	}
 
-	extensions, err := frametx.ResolveExtensions(s.extensions, s.autoDetect, support.Extensions, s.logger)
+	extensions, err := frametx.ResolveExtensions(s.extensions, s.autoDetect, support, s.logger)
 	if err != nil {
 		return err
 	}

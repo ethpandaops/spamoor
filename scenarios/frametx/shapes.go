@@ -11,6 +11,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/sirupsen/logrus"
 
+	"github.com/ethpandaops/spamoor/spamoor"
 	"github.com/ethpandaops/spamoor/txtypes"
 )
 
@@ -404,21 +405,36 @@ func parseEnvelope(spec string) (txtypes.FrameExtensions, bool, error) {
 }
 
 // resolveExtensions reconciles a parsed --envelope choice with the chain's detected
-// extensions. When autoDetect is true, detected is returned. When pinned explicitly,
-// requesting extensions the chain did not advertise returns an error, and pinning base
-// EIP-8141 on a chain with NONCE_MANAGER logs a warning about EIP-8250's 32/128 gas
-// delta on empty nonce_keys.
-func resolveExtensions(pinned txtypes.FrameExtensions, autoDetect bool, detected txtypes.FrameExtensions, logger logrus.FieldLogger) (txtypes.FrameExtensions, error) {
+// frame transaction support. When autoDetect is true, support.Extensions is returned.
+// When pinned explicitly, requesting extensions the chain neither advertises nor has
+// pending behavioral verification for (e.g. a pre-fork genesis carrying NONCE_MANAGER)
+// returns an error, and pinning base EIP-8141 on a chain with confirmed EIP-8250 logs a
+// warning about EIP-8250's 32/128 gas delta on empty nonce_keys.
+func resolveExtensions(pinned txtypes.FrameExtensions, autoDetect bool, support spamoor.FrameSupport, logger logrus.FieldLogger) (txtypes.FrameExtensions, error) {
+	detected := support.Extensions
+
 	if autoDetect {
 		if logger != nil {
-			logger.Infof("detected frame transaction extensions: %s", detected)
+			if support.PendingExtensions != 0 {
+				logger.Infof("detected frame transaction extensions: %s (pending behavioral verification: %s)", detected, support.PendingExtensions)
+			} else {
+				logger.Infof("detected frame transaction extensions: %s", detected)
+			}
 		}
 
 		return detected, nil
 	}
 
-	if missing := pinned &^ detected; missing != 0 {
+	if missing := pinned &^ (detected | support.PendingExtensions); missing != 0 {
 		return 0, fmt.Errorf("pinned --envelope requires extensions %s, but chain only advertises %s", pinned, detected)
+	}
+
+	if pending := pinned & support.PendingExtensions; pending != 0 {
+		if logger != nil {
+			logger.Infof("using pinned frame transaction extensions: %s (predeploy present; behavioral verification of %s is still pending)", pinned, pending)
+		}
+
+		return pinned, nil
 	}
 
 	if !pinned.Has(txtypes.FrameExtKeyedNonces) && detected.Has(txtypes.FrameExtKeyedNonces) && logger != nil {

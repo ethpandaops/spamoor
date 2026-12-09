@@ -286,8 +286,8 @@ func TestFrameSupportNonceManagerAbsentSkipsBehavioralProbe(t *testing.T) {
 		t.Fatalf("probe failed: %v", err)
 	}
 
-	if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) {
-		t.Fatalf("got %+v, want Active=true FrameExtKeyedNonces=false", got)
+	if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) || got.PendingExtensions.Has(txtypes.FrameExtKeyedNonces) {
+		t.Fatalf("got %+v, want Active=true FrameExtKeyedNonces=false PendingExtensions=0", got)
 	}
 
 	if node.chainIDCount() != 0 || node.rawTxCount() != 0 {
@@ -477,8 +477,8 @@ func TestFrameSupportGenesisPreForkActivatesLater(t *testing.T) {
 			t.Fatalf("pre-fork probe failed: %v", err)
 		}
 
-		if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) {
-			t.Fatalf("pre-fork got %+v, want Active=true FrameExtKeyedNonces=false", got)
+		if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) || !got.PendingExtensions.Has(txtypes.FrameExtKeyedNonces) {
+			t.Fatalf("pre-fork got %+v, want Active=true FrameExtKeyedNonces=false PendingExtensions=8250", got)
 		}
 
 		// Activate fork with EIP-8250 and advance past retry interval.
@@ -490,8 +490,8 @@ func TestFrameSupportGenesisPreForkActivatesLater(t *testing.T) {
 			t.Fatalf("post-fork probe failed: %v", err)
 		}
 
-		if !got.Active || !got.Extensions.Has(txtypes.FrameExtKeyedNonces) {
-			t.Fatalf("post-fork got %+v, want Active=true FrameExtKeyedNonces=true", got)
+		if !got.Active || !got.Extensions.Has(txtypes.FrameExtKeyedNonces) || got.PendingExtensions != 0 {
+			t.Fatalf("post-fork got %+v, want Active=true FrameExtKeyedNonces=true PendingExtensions=0", got)
 		}
 	})
 }
@@ -610,8 +610,8 @@ func TestFrameSupportGenesisNonceManagerCachesNegativeProbe(t *testing.T) {
 				t.Fatalf("initial probe failed: %v", err)
 			}
 
-			if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) || got.RecentRoots {
-				t.Fatalf("initial got %+v, want Active=true Extensions=0 RecentRoots=false", got)
+			if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) || got.PendingExtensions != 0 || got.RecentRoots {
+				t.Fatalf("initial got %+v, want Active=true Extensions=0 PendingExtensions=0 RecentRoots=false", got)
 			}
 
 			if node.rawTxCount() != 2 || node.chainIDCount() != 1 || node.queryCount(txtypes.NonceManager) != 1 {
@@ -707,8 +707,8 @@ func TestFrameSupportGenesisNonceManagerCachesNegativeProbe(t *testing.T) {
 				t.Fatalf("pre-fork probe failed: %v", err)
 			}
 
-			if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) {
-				t.Fatalf("pre-fork got %+v, want Active=true FrameExtKeyedNonces=false", got)
+			if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) || !got.PendingExtensions.Has(txtypes.FrameExtKeyedNonces) {
+				t.Fatalf("pre-fork got %+v, want Active=true FrameExtKeyedNonces=false PendingExtensions=8250", got)
 			}
 
 			if node.rawTxCount() != 1 {
@@ -724,8 +724,8 @@ func TestFrameSupportGenesisNonceManagerCachesNegativeProbe(t *testing.T) {
 				t.Fatalf("post-fork base probe failed: %v", err)
 			}
 
-			if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) {
-				t.Fatalf("post-fork base got %+v, want Active=true FrameExtKeyedNonces=false", got)
+			if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) || got.PendingExtensions != 0 {
+				t.Fatalf("post-fork base got %+v, want Active=true FrameExtKeyedNonces=false PendingExtensions=0", got)
 			}
 
 			if node.rawTxCount() != 3 {
@@ -740,12 +740,69 @@ func TestFrameSupportGenesisNonceManagerCachesNegativeProbe(t *testing.T) {
 				t.Fatalf("post-latch probe failed: %v", err)
 			}
 
-			if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) {
-				t.Fatalf("post-latch got %+v, want Active=true FrameExtKeyedNonces=false", got)
+			if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) || got.PendingExtensions != 0 {
+				t.Fatalf("post-latch got %+v, want Active=true FrameExtKeyedNonces=false PendingExtensions=0", got)
 			}
 
 			if node.rawTxCount() != 3 {
 				t.Fatalf("post-latch rawTxCount = %d, want 3 (no extra eth_sendRawTransaction calls)", node.rawTxCount())
+			}
+		})
+	})
+
+	t.Run("unrecognized_rejection_stays_pending_and_retries", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			node := newFrameSupportNode()
+			node.deploy(txtypes.ExpiryVerifier)
+			node.deploy(txtypes.NonceManager)
+
+			ambiguous := true
+			node.setSendRawTxHandler(func(_ []byte, ftx *txtypes.FrameTx, _ common.Hash) error {
+				if ambiguous {
+					if len(ftx.NonceKeys) > 0 {
+						return rpcTestError{code: -32000, msg: "custom client error: keyed sender account unfunded"}
+					}
+
+					return rpcTestError{code: -32000, msg: "insufficient funds for gas * price + value"}
+				}
+
+				return rpcTestError{code: -32000, msg: "EIP-8141 public mempool policy: validation prefix execution failed"}
+			})
+
+			pool, _, cleanup := newFrameSupportTestHarness(t, node)
+			defer cleanup()
+
+			ctx := context.Background()
+
+			// Unrecognized keyed-tx rejection must NOT permanently latch inactive.
+			got, err := pool.GetFrameSupportWithInit(ctx)
+			if err != nil {
+				t.Fatalf("initial probe failed: %v", err)
+			}
+
+			if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) || !got.PendingExtensions.Has(txtypes.FrameExtKeyedNonces) {
+				t.Fatalf("ambiguous probe got %+v, want Active=true Extensions=0 PendingExtensions=8250", got)
+			}
+
+			if node.rawTxCount() != 2 {
+				t.Fatalf("initial rawTxCount = %d, want 2", node.rawTxCount())
+			}
+
+			// After retry interval, a recognized post-decode response resolves EIP-8250 active.
+			ambiguous = false
+			time.Sleep(frameSupportRetryInterval)
+
+			got, err = pool.GetFrameSupportWithInit(ctx)
+			if err != nil {
+				t.Fatalf("retry probe failed: %v", err)
+			}
+
+			if !got.Active || !got.Extensions.Has(txtypes.FrameExtKeyedNonces) || got.PendingExtensions != 0 {
+				t.Fatalf("retry probe got %+v, want Active=true Extensions=8141+8250 PendingExtensions=0", got)
+			}
+
+			if node.rawTxCount() != 4 {
+				t.Fatalf("retry rawTxCount = %d, want 4", node.rawTxCount())
 			}
 		})
 	})

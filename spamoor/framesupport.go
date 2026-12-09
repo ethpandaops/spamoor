@@ -57,6 +57,11 @@ type FrameSupport struct {
 	// Extensions are the protocol extensions the chain activates.
 	Extensions txtypes.FrameExtensions
 
+	// PendingExtensions are extensions whose predeploy is present in state (for example
+	// NONCE_MANAGER in a pre-fork genesis) but whose behavioral activation probe has not
+	// yet definitively confirmed or rejected them.
+	PendingExtensions txtypes.FrameExtensions
+
 	// RecentRoots reports whether the EIP-8272 recent root contract is installed, so a
 	// transaction may carry a recent root verifier frame.
 	RecentRoots bool
@@ -74,10 +79,14 @@ type frameSupportState struct {
 type keyedNonceProbeResult uint8
 
 const (
-	// keyedNonceProbePending indicates EIP-8250 support is not yet definitively known
-	// (either NONCE_MANAGER is not deployed yet or the chain has not activated Type 0x06
-	// frame transactions yet) and should be re-probed after frameSupportRetryInterval.
-	keyedNonceProbePending keyedNonceProbeResult = iota
+	// keyedNonceProbeAbsent indicates NONCE_MANAGER is not deployed in state yet; it will
+	// be re-probed after frameSupportRetryInterval in case of staggered deployment.
+	keyedNonceProbeAbsent keyedNonceProbeResult = iota
+	// keyedNonceProbePending indicates NONCE_MANAGER is present in state, but EIP-8250
+	// support is not yet definitively known (for example the chain has not activated
+	// Type 0x06 frame transactions yet, or returned an unrecognized RPC rejection) and
+	// should be re-probed after frameSupportRetryInterval.
+	keyedNonceProbePending
 	// keyedNonceProbeActive indicates the node accepts EIP-8250 keyed nonces.
 	keyedNonceProbeActive
 	// keyedNonceProbeInactive indicates Type 0x06 frame transactions are active and
@@ -151,7 +160,9 @@ func (pool *TxPool) GetFrameSupportWithInit(ctx context.Context) (FrameSupport, 
 
 			if support != prev {
 				pool.frameSupport.support = support
-				logrus.Infof("detected frame transaction support: extensions %s, recent roots %v", support.Extensions, support.RecentRoots)
+				if support.Active != prev.Active || support.Extensions != prev.Extensions || support.RecentRoots != prev.RecentRoots {
+					logrus.Infof("detected frame transaction support: extensions %s, recent roots %v", support.Extensions, support.RecentRoots)
+				}
 			}
 
 			pool.frameSupport.lastProbe = time.Now()
@@ -170,7 +181,7 @@ func (pool *TxPool) GetFrameSupportWithInit(ctx context.Context) (FrameSupport, 
 		logrus.Infof("NONCE_MANAGER predeploy is present but node rejected EIP-8250 keyed nonces; caching base EIP-8141 support")
 	}
 
-	if support.Active && support != prev {
+	if support.Active && (support.Active != prev.Active || support.Extensions != prev.Extensions || support.RecentRoots != prev.RecentRoots) {
 		logrus.Infof("detected frame transaction support: extensions %s, recent roots %v", support.Extensions, support.RecentRoots)
 	}
 
@@ -206,8 +217,14 @@ func probeFrameSupport(ctx context.Context, client *Client, prev FrameSupport, p
 		switch keyedResult {
 		case keyedNonceProbeActive:
 			support.Extensions |= txtypes.FrameExtKeyedNonces
+			support.PendingExtensions &^= txtypes.FrameExtKeyedNonces
+		case keyedNonceProbePending:
+			support.PendingExtensions |= txtypes.FrameExtKeyedNonces
 		case keyedNonceProbeInactive:
+			support.PendingExtensions &^= txtypes.FrameExtKeyedNonces
 			inactiveExts |= txtypes.FrameExtKeyedNonces
+		case keyedNonceProbeAbsent:
+			support.PendingExtensions &^= txtypes.FrameExtKeyedNonces
 		}
 	}
 
@@ -243,11 +260,11 @@ func probeFrameSupport(ctx context.Context, client *Client, prev FrameSupport, p
 func probeKeyedNonces(ctx context.Context, client *Client) (keyedNonceProbeResult, error) {
 	present, err := predeployActive(ctx, client, txtypes.NonceManager)
 	if err != nil {
-		return keyedNonceProbePending, fmt.Errorf("failed reading the EIP-8250 nonce manager predeploy: %w", err)
+		return keyedNonceProbeAbsent, fmt.Errorf("failed reading the EIP-8250 nonce manager predeploy: %w", err)
 	}
 
 	if !present {
-		return keyedNonceProbePending, nil
+		return keyedNonceProbeAbsent, nil
 	}
 
 	return probeKeyedNoncesBehavior(ctx, client)
@@ -304,7 +321,9 @@ func probeKeyedNoncesBehavior(ctx context.Context, client *Client) (keyedNoncePr
 		return keyedNonceProbeActive, nil
 	}
 
-	return keyedNonceProbeInactive, nil
+	logrus.Debugf("EIP-8250 keyed-nonce probe received unrecognized RPC rejection (code %d: %s); keeping probe pending for retry", keyedRPC.ErrorCode(), keyedRPC.Error())
+
+	return keyedNonceProbePending, nil
 }
 
 // buildKeyedNonceProbeTxs constructs a matched pair of guaranteed-unfunded Type 0x06
