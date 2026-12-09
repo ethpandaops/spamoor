@@ -31,7 +31,9 @@ The main plugin file must export a `PluginDescriptor` variable:
 package plugin
 
 import (
-    "github.com/ethpandaops/spamoor/plugins/my-plugin/scenario1"
+    // Import sub-packages using the plugin's module path (plugin.yaml `module:` or go.mod),
+    // or github.com/ethpandaops/spamoor/plugins/<name>/... when no module path is declared.
+    "github.com/example/my-plugin/scenario1"
     "github.com/ethpandaops/spamoor/scenario"
 )
 
@@ -201,7 +203,7 @@ Usually caused by unsupported Go patterns. Try simplifying:
 
 ### "plugin.yaml not found"
 
-For `.tar.gz` archives, `plugin.yaml` must be present. Use `make plugins` to build archives properly - it auto-generates this file. If building manually, ensure `plugin.yaml` is at the root of the archive (inside the proper path structure).
+For `.tar.gz` archives, `plugin.yaml` must be present. Use `make plugins` to build archives properly (it auto-generates this file). If building manually, place `plugin.yaml` at the archive root (or directly inside a single common top-level directory prefix, such as a GitHub archive).
 
 ### "PluginDescriptor not found"
 
