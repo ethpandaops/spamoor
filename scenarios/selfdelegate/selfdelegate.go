@@ -116,8 +116,8 @@ func (s *Scenario) Flags(flags *pflag.FlagSet) error {
 	flags.StringVar(&s.options.Timeout, "timeout", ScenarioDefaultOptions.Timeout, "Timeout for the scenario (e.g. '1h', '30m')")
 	flags.StringVar(&s.options.ClientGroup, "client-group", ScenarioDefaultOptions.ClientGroup, "Client group to use for sending transactions")
 	flags.BoolVar(&s.options.LogTxs, "log-txs", ScenarioDefaultOptions.LogTxs, "Log every case result")
-	flags.StringVar(&s.options.Cases, "cases", ScenarioDefaultOptions.Cases, "Comma-separated cases to run ("+strings.Join(allCaseNames(), ", ")+"), or 'all' (frame-rotate and pure-ecrecover-halt require EIP-8141)")
-	flags.StringVar(&s.options.Opcode, "opcode", ScenarioDefaultOptions.Opcode, "SETSELFDELEGATE opcode byte (hex or decimal; provisional default 0xa7)")
+	flags.StringVar(&s.options.Cases, "cases", ScenarioDefaultOptions.Cases, "Comma-separated cases to run ("+strings.Join(allCaseNames(), ", ")+"), or 'all' (default excludes opt-in cases: "+strings.Join(optInCaseNames(), ", ")+"; combine as 'all,ecrecover-vouch'; frame-rotate and pure-ecrecover-halt require EIP-8141)")
+	flags.StringVar(&s.options.Opcode, "opcode", ScenarioDefaultOptions.Opcode, "SETSELFDELEGATE opcode byte (hex or decimal; EIP-7851 default 0xa7, configurable for devnet overrides)")
 	flags.StringVar(&s.options.Envelope, "envelope", ScenarioDefaultOptions.Envelope, "Envelope shape to encode for frame cases: auto, full, keyed or base, as in the frametx scenario")
 	flags.Uint64Var(&s.options.FundAmount, "fund-amount", ScenarioDefaultOptions.FundAmount, "Amount in gwei funded to each test EOA for self-signed and frame transactions (swept back on completion)")
 

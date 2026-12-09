@@ -3,6 +3,7 @@
 ;;; Template placeholders replaced before assembly:
 ;;;   {{SETSELFDELEGATE_OP}}  SETSELFDELEGATE opcode byte (e.g. 0xa7)
 ;;;   {{DELEGATE_TAG}}        delegate identity tag (0x01 for delegateA, 0x02 for delegateB)
+;;;   {{EIP8151_VOUCH_PREFIX}} keccak256("EIP-8151 vouch") domain separator
 ;;;
 ;;; In an EIP-8141 VERIFY frame from ENTRY_POINT (0xaa):
 ;;;   - Empty calldata: approves when slot 0 holds a non-zero P-256 signer and
@@ -26,6 +27,8 @@
 ;;;   0x0b op_gas              measure regular execution gas of SETSELFDELEGATE (+ 7 bracket gas)
 ;;;   0x0c op_inspect_code     return EXTCODESIZE || EXTCODEHASH || EXTCODECOPY(0..23) of address()
 ;;;   0x0d op_delegatecall_set DELEGATECALL helper with op_set_return(target) -> return ok || result
+;;;   0x0e op_vouch_ecrecover  EIP-8151 transient vouch lifecycle: before/vouched/other/cleared ecRecover checks
+;;;   0x0f op_vouch_leave      set TSTORE(vouchSlot, 1), call ecRecover -> store slots 1..3, leave vouch set
 ;;;
 ;;; Instructions the assembler does not know are emitted with #bytes:
 ;;;   0xaa APPROVE  0xb0 TXPARAM  0xb3 FRAMEPARAM  0xb4 HASCLAIM
@@ -180,6 +183,18 @@ dispatch:
 	push 13
 	eq
 	push @op_delegatecall_set
+	jumpi
+
+	dup1
+	push 14
+	eq
+	push @op_vouch_ecrecover
+	jumpi
+
+	dup1
+	push 15
+	eq
+	push @op_vouch_leave
 	jumpi
 
 	push @fail
@@ -499,6 +514,164 @@ op_delegatecall_set:
 	mstore
 	push 64
 	push 32
+	return
+
+;; Exercise the full EIP-8151 transient storage vouching lifecycle in one execution:
+;;   calldata[1..129]   = input1 (hash1 || v1 || r1 || s1)
+;;   calldata[129..257] = input2 (hash2 || v2 || r2 || s2)
+;; Computes slot = keccak256(VOUCH_PREFIX || input1) and returns 10 words (320 bytes):
+;;   beforeOk, beforeSize, vouchedOk, vouchedSize, vouchedRecovered,
+;;   otherOk, otherSize, clearedOk, clearedSize, computedSlot
+op_vouch_ecrecover:
+	pop
+	push {{EIP8151_VOUCH_PREFIX}}
+	push 0
+	mstore
+	push 256
+	push 1
+	push 32
+	calldatacopy
+
+	push 160
+	push 0
+	keccak256
+	dup1
+	push 608
+	mstore
+
+	;; 1. Before vouch: ecRecover(input1)
+	push 0
+	push 288
+	mstore
+	push 32
+	push 288
+	push 128
+	push 32
+	push 0x01
+	gas
+	staticcall
+	push 320
+	mstore
+	returndatasize
+	push 352
+	mstore
+
+	;; 2. Vouch for input1: TSTORE(slot, 1)
+	push 1
+	dup2
+	tstore
+
+	;; 3. While vouched: ecRecover(input1)
+	push 0
+	push 288
+	mstore
+	push 32
+	push 288
+	push 128
+	push 32
+	push 0x01
+	gas
+	staticcall
+	push 384
+	mstore
+	returndatasize
+	push 416
+	mstore
+	push 288
+	mload
+	push 448
+	mstore
+
+	;; 4. While vouched for input1: ecRecover(input2) (unvouched tuple)
+	push 0
+	push 288
+	mstore
+	push 32
+	push 288
+	push 128
+	push 160
+	push 0x01
+	gas
+	staticcall
+	push 480
+	mstore
+	returndatasize
+	push 512
+	mstore
+
+	;; 5. Clear vouch: TSTORE(slot, 0)
+	push 0
+	swap1
+	tstore
+
+	;; 6. After clear: ecRecover(input1)
+	push 0
+	push 288
+	mstore
+	push 32
+	push 288
+	push 128
+	push 32
+	push 0x01
+	gas
+	staticcall
+	push 544
+	mstore
+	returndatasize
+	push 576
+	mstore
+
+	push 320
+	push 320
+	return
+
+;; Vouch for input1 (calldata[1..129]) via TSTORE(slot, 1), invoke ecRecover(input1),
+;; record (ok, returndatasize, recovered) in storage slots 1..3 and return them (96 bytes),
+;; leaving the transient vouch set until transaction end.
+op_vouch_leave:
+	pop
+	push {{EIP8151_VOUCH_PREFIX}}
+	push 0
+	mstore
+	push 128
+	push 1
+	push 32
+	calldatacopy
+
+	push 1
+	push 160
+	push 0
+	keccak256
+	tstore
+
+	push 0
+	push 224
+	mstore
+	push 32
+	push 224
+	push 128
+	push 32
+	push 0x01
+	gas
+	staticcall
+	dup1
+	push 1
+	sstore
+	push 160
+	mstore
+	returndatasize
+	dup1
+	push 2
+	sstore
+	push 192
+	mstore
+	push 224
+	mload
+	push 3
+	sstore
+
+	push 96
+	push 160
 	return
 
 done:

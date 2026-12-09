@@ -2,12 +2,14 @@
 
 Exercise the `hegota-devnet-0` EOA migration EIPs and verify the state each case leaves behind:
 
-- [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851) `SETSELFDELEGATE` (provisional opcode `0xa7`,
+- [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851) `SETSELFDELEGATE` (opcode `0xa7`,
   static gas `9500`): allows an EIP-7702 delegated EOA to transition from ECDSA-enabled delegation
   (`0xef0100 || delegate`) to ECDSA-disabled delegation (`0xef0101 || delegate`) and rotate its
   delegate from code while permanently disabling ECDSA authority.
 - [EIP-8151](https://eips.ethereum.org/EIPS/eip-8151): restricts `ecRecover` (`0x01`) to accounts
   with empty raw code or an ECDSA-enabled EIP-7702 delegation indicator (`0xef0100 || delegate`),
+  supports per-tuple transient storage vouching via EIP-1153 `TSTORE`
+  (`slot = keccak256(keccak256("EIP-8151 vouch") || hash || v || r || s)`),
   adds EIP-8038 cold/warm account code-check gas (`6100` cold / `3200` warm) on recovery success,
   and halts pure-context `STATICCALL` to `ecRecover` inside EIP-8141 `PROOF` frames.
 
@@ -16,6 +18,10 @@ Exercise the `hegota-devnet-0` EOA migration EIPs and verify the state each case
 ```bash
 spamoor selfdelegate [flags]
 ```
+
+Note: `ecrecover-vouch` is opt-in and excluded from `--cases all` while client branches roll out
+EIP-8151 transient storage vouching. Enable it explicitly with `--cases ecrecover-vouch` or
+`--cases all,ecrecover-vouch`.
 
 Note: `frame-rotate` and `pure-ecrecover-halt` require EIP-8141 frame transactions (and the
 Amsterdam EIP-8037 gas model) and will wait for frame support on startup. On a chain that activates
@@ -64,6 +70,7 @@ context so shutdown does not strand ETH):
 | `ecrecover-restriction` | Exact EIP-8151 + EIP-8038 cold (`6099` OOG / `6100` OK) and warm (`3199` OOG / `3200` OK) `ecRecover` gas and return behavior across empty, `0xef0100`, and `0xef0101` states |
 | `frame-rotate` | P-256 authenticated EIP-8141 frame transaction rotating a `0xef0101` account in frame 2, verifying frame 3 runs `delegateB` immediately after frame 2 via both on-chain storage (`slot 6`) and per-frame receipts, plus verifying `SETSELFDELEGATE` inside a read-only `VERIFY` frame is rejected |
 | `pure-ecrecover-halt` | EIP-8141 `PROOF` frame contract verifier `STATICCALL` to `IDENTITY` (`0x04`) succeeds while `STATICCALL` to `ecRecover` (`0x01`) halts in pure context and is rejected |
+| `ecrecover-vouch` (opt-in) | EIP-8151 transient storage vouching on a `0xef0101` account: `ecRecover` returns empty before vouching, recovers the account address while `TSTORE(keccak256(VOUCH_PREFIX \|\| hash \|\| v \|\| r \|\| s), 1)` is active, still returns empty for an unvouched signature of the same key, returns empty after `TSTORE(slot, 0)`, and expires across transaction boundaries |
 
 ## Configuration
 
@@ -77,8 +84,8 @@ context so shutdown does not strand ETH):
 - `--max-pending`: Maximum number of cases in flight (default: capped at child wallet count)
 
 ### Case Settings
-- `--cases`: Comma-separated cases to run, or `all` (default)
-- `--opcode`: `SETSELFDELEGATE` opcode byte in hex or decimal (default: `0xa7`, provisional until ACDE #251)
+- `--cases`: Comma-separated cases to run, or `all` (default; excludes opt-in `ecrecover-vouch`, which can be enabled via `--cases ecrecover-vouch` or `--cases all,ecrecover-vouch`)
+- `--opcode`: `SETSELFDELEGATE` opcode byte in hex or decimal (default: `0xa7`, EIP-7851 opcode; configurable for devnet overrides)
 - `--envelope`: Frame transaction envelope shape for frame cases: `auto` (default), `full`, `keyed`, or `base`
 - `--fund-amount`: Gwei funded to each test EOA for self-signed and frame transactions, swept back on completion (default: `10000000`)
 

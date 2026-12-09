@@ -573,4 +573,166 @@ func TestCalldataEncoders(t *testing.T) {
 	if got := slotKey(slotReentrantTag); got != common.BigToHash(big.NewInt(int64(slotReentrantTag))) {
 		t.Fatalf("slotKey mismatch: %s", got)
 	}
+
+	in1 := make([]byte, 128)
+	in1[0] = 0x11
+	in1[127] = 0x22
+
+	in2 := make([]byte, 128)
+	in2[0] = 0x33
+	in2[127] = 0x44
+
+	if got := vouchEcrecoverCalldata(in1, in2); len(got) != 257 || got[0] != selVouchEcrecover ||
+		!bytes.Equal(got[1:129], in1) || !bytes.Equal(got[129:257], in2) {
+		t.Fatalf("vouchEcrecoverCalldata mismatch: len=%d sel=0x%02x", len(got), got[0])
+	}
+
+	if got := vouchLeaveCalldata(in1); len(got) != 129 || got[0] != selVouchLeave || !bytes.Equal(got[1:129], in1) {
+		t.Fatalf("vouchLeaveCalldata mismatch: len=%d sel=0x%02x", len(got), got[0])
+	}
+}
+
+func TestEcrecoverVouchPrefixAndSlot(t *testing.T) {
+	t.Parallel()
+
+	wantPrefix := common.HexToHash("0x0a49df071b52ad385cf3b868cfb9a22dcb15cf05316eb181a1c94a3b7ef68e19")
+	computedPrefix := crypto.Keccak256Hash([]byte("EIP-8151 vouch"))
+
+	if EcrecoverVouchPrefix != wantPrefix || EcrecoverVouchPrefix != computedPrefix {
+		t.Fatalf("EcrecoverVouchPrefix = %s, computed = %s, want %s", EcrecoverVouchPrefix, computedPrefix, wantPrefix)
+	}
+
+	hash := crypto.Keccak256Hash([]byte("msg"))
+	v := slotKey(27)
+	r := common.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111")
+	s := common.HexToHash("0x2222222222222222222222222222222222222222222222222222222222222222")
+
+	var buf []byte
+	buf = append(buf, wantPrefix.Bytes()...)
+	buf = append(buf, hash.Bytes()...)
+	buf = append(buf, v.Bytes()...)
+	buf = append(buf, r.Bytes()...)
+	buf = append(buf, s.Bytes()...)
+
+	wantSlot := crypto.Keccak256Hash(buf)
+	if got := vouchSlot(hash, v, r, s); got != wantSlot {
+		t.Fatalf("vouchSlot = %s, want %s", got, wantSlot)
+	}
+
+	input := make([]byte, 0, 128)
+	input = append(input, hash.Bytes()...)
+	input = append(input, v.Bytes()...)
+	input = append(input, r.Bytes()...)
+	input = append(input, s.Bytes()...)
+
+	gotFromInput, err := vouchSlotFromInput(input)
+	if err != nil || gotFromInput != wantSlot {
+		t.Fatalf("vouchSlotFromInput = (%s, %v), want %s", gotFromInput, err, wantSlot)
+	}
+
+	if _, err := vouchSlotFromInput(make([]byte, 127)); err == nil {
+		t.Fatal("vouchSlotFromInput(127 bytes) succeeded, want error")
+	}
+}
+
+func TestVouchEcrecoverHelpersCompileAndExecute(t *testing.T) {
+	t.Parallel()
+
+	runtimeA, err := delegateRuntimeCode(DefaultSetSelfDelegateOpcode, delegateTagA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	signer := crypto.PubkeyToAddress(key.PublicKey)
+	paddedSigner := common.LeftPadBytes(signer.Bytes(), 32)
+
+	input1, err := ecrecoverInput(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	input2, err := ecrecoverInput(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantSlot, err := vouchSlotFromInput(input1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	contractAddr := common.HexToAddress("0x000000000000000000000000000000000000c0de")
+	callerAddr := common.HexToAddress("0x000000000000000000000000000000000000ca11")
+
+	_, state, err := runtime.Execute(runtimeA, nil, &runtime.Config{GasLimit: 1_000_000})
+	if err != nil {
+		t.Fatalf("init state: %v", err)
+	}
+
+	state.CreateAccount(contractAddr)
+	state.SetCode(contractAddr, runtimeA, 0)
+
+	// op_vouch_ecrecover computes the exact EIP-8151 vouch slot, runs all 4 ecRecover calls,
+	// and clears the transient slot before returning.
+	out, _, err := runtime.Call(contractAddr, vouchEcrecoverCalldata(input1, input2), &runtime.Config{
+		Origin:   callerAddr,
+		State:    state,
+		GasLimit: 1_000_000,
+	})
+	if err != nil {
+		t.Fatalf("op_vouch_ecrecover: %v", err)
+	}
+
+	res, ok := parseVouchEcrecover(out)
+	if !ok {
+		t.Fatalf("parseVouchEcrecover failed on %d-byte output", len(out))
+	}
+
+	if res.slot != wantSlot {
+		t.Fatalf("op_vouch_ecrecover computed slot %s, want %s", res.slot, wantSlot)
+	}
+
+	if res.beforeOk != 1 || res.vouchedOk != 1 || res.vouchedSize != 32 || !bytes.Equal(res.vouchedRecovered, paddedSigner) || res.otherOk != 1 || res.clearedOk != 1 {
+		t.Fatalf("op_vouch_ecrecover unexpected results: %+v", res)
+	}
+
+	if gotTransient := state.GetTransientState(contractAddr, wantSlot); gotTransient != (common.Hash{}) {
+		t.Fatalf("transient slot after op_vouch_ecrecover = %s, want 0 (cleared)", gotTransient)
+	}
+
+	// op_vouch_leave records (1, 32, signer) in storage slots 1..3 and leaves TSTORE(slot, 1) set.
+	out, _, err = runtime.Call(contractAddr, vouchLeaveCalldata(input1), &runtime.Config{
+		Origin:   callerAddr,
+		State:    state,
+		GasLimit: 1_000_000,
+	})
+	if err != nil {
+		t.Fatalf("op_vouch_leave: %v", err)
+	}
+
+	leaveRes, ok := parseEcrecoverProbe(out)
+	if !ok || leaveRes.success != 1 || leaveRes.returnSize != 32 || !bytes.Equal(leaveRes.recovered, paddedSigner) {
+		t.Fatalf("op_vouch_leave return = %+v (ok=%v), want (1, 32, %x)", leaveRes, ok, paddedSigner)
+	}
+
+	if got1 := state.GetState(contractAddr, slotKey(slotResult1)); got1 != slotKey(1) {
+		t.Fatalf("slot 1 after op_vouch_leave = %s, want 1", got1)
+	}
+
+	if got2 := state.GetState(contractAddr, slotKey(slotResult2)); got2 != slotKey(32) {
+		t.Fatalf("slot 2 after op_vouch_leave = %s, want 32", got2)
+	}
+
+	if got3 := state.GetState(contractAddr, slotKey(slotReentrantTag)); !bytes.Equal(got3.Bytes(), paddedSigner) {
+		t.Fatalf("slot 3 after op_vouch_leave = %s, want %x", got3, paddedSigner)
+	}
+
+	if gotTransient := state.GetTransientState(contractAddr, wantSlot); gotTransient != slotKey(1) {
+		t.Fatalf("transient slot after op_vouch_leave = %s, want 1", gotTransient)
+	}
 }

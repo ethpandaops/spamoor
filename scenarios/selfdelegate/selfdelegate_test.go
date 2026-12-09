@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -129,8 +130,12 @@ func TestScenarioFlagsAndInit(t *testing.T) {
 				s.requiresFrame, s.autoDetect, s.options.Rebroadcast)
 		}
 
-		if len(s.cases) != len(caseTable) {
-			t.Fatalf("got %d cases, want %d", len(s.cases), len(caseTable))
+		if len(s.cases) != len(defaultCaseNames()) {
+			t.Fatalf("got %d cases, want %d default cases", len(s.cases), len(defaultCaseNames()))
+		}
+
+		if slices.Contains(s.caseNames, "ecrecover-vouch") {
+			t.Fatalf("opt-in case ecrecover-vouch must not be included in default 'all' selection: %v", s.caseNames)
 		}
 	})
 
@@ -164,7 +169,7 @@ func TestScenarioFlagsAndInit(t *testing.T) {
 		}
 
 		s := newTestScenario()
-		s.options.Cases = "deferred-and-last-wins,ecrecover-restriction"
+		s.options.Cases = "deferred-and-last-wins,ecrecover-restriction,ecrecover-vouch"
 		s.options.FundAmount = 0
 
 		if err := s.Init(newTestOpts("")); err != nil {
@@ -432,16 +437,22 @@ func TestSelectCasesAndWord(t *testing.T) {
 		wantCount   int
 		wantFrame   bool
 		wantFunding bool
+		wantVouch   bool
 		wantErr     bool
 	}{
-		{"", len(caseTable), true, true, false},
-		{"all", len(caseTable), true, true, false},
-		{"lifecycle", 1, false, true, false},
-		{"deferred-and-last-wins,ecrecover-restriction", 2, false, false, false},
-		{" lifecycle , lifecycle , self-retire-ecdsa ", 2, false, true, false},
-		{"frame-rotate", 1, true, true, false},
-		{", ,", len(caseTable), true, true, false},
-		{"lifecycle,unknown", 0, false, false, true},
+		{"", len(defaultCaseNames()), true, true, false, false},
+		{"all", len(defaultCaseNames()), true, true, false, false},
+		{"lifecycle", 1, false, true, false, false},
+		{"deferred-and-last-wins,ecrecover-restriction", 2, false, false, false, false},
+		{" lifecycle , lifecycle , self-retire-ecdsa ", 2, false, true, false, false},
+		{"frame-rotate", 1, true, true, false, false},
+		{"ecrecover-vouch", 1, false, false, true, false},
+		{"all,ecrecover-vouch", len(caseTable), true, true, true, false},
+		{"ecrecover-vouch,all", len(caseTable), true, true, true, false},
+		{"lifecycle,ecrecover-vouch", 2, false, true, true, false},
+		{", ,", len(defaultCaseNames()), true, true, false, false},
+		{"lifecycle,unknown", 0, false, false, false, true},
+		{"all,unknown", 0, false, false, false, true},
 	}
 
 	for _, tc := range cases {
@@ -459,9 +470,10 @@ func TestSelectCasesAndWord(t *testing.T) {
 			continue
 		}
 
-		if len(sel.fns) != tc.wantCount || len(sel.names) != tc.wantCount || sel.requiresFrame != tc.wantFrame || sel.requiresFunding != tc.wantFunding {
-			t.Errorf("selectCases(%q) = (len=%d, frame=%v, funding=%v), want (len=%d, frame=%v, funding=%v)",
-				tc.spec, len(sel.fns), sel.requiresFrame, sel.requiresFunding, tc.wantCount, tc.wantFrame, tc.wantFunding)
+		gotVouch := slices.Contains(sel.names, "ecrecover-vouch")
+		if len(sel.fns) != tc.wantCount || len(sel.names) != tc.wantCount || sel.requiresFrame != tc.wantFrame || sel.requiresFunding != tc.wantFunding || gotVouch != tc.wantVouch {
+			t.Errorf("selectCases(%q) = (len=%d, frame=%v, funding=%v, vouch=%v, names=%v), want (len=%d, frame=%v, funding=%v, vouch=%v)",
+				tc.spec, len(sel.fns), sel.requiresFrame, sel.requiresFunding, gotVouch, sel.names, tc.wantCount, tc.wantFrame, tc.wantFunding, tc.wantVouch)
 		}
 	}
 
@@ -763,5 +775,48 @@ func TestParseEcrecoverProbeAndCodeInspection(t *testing.T) {
 	dirtyInsp[0] = 0x01
 	if _, ok := parseCodeInspection(dirtyInsp); ok {
 		t.Fatal("expected ok=false for dirty high byte in code inspection size word")
+	}
+}
+
+func TestParseVouchEcrecover(t *testing.T) {
+	t.Parallel()
+
+	addr := common.HexToAddress("0xabcdef0123456789abcdef0123456789abcdef01")
+	slot := common.HexToHash("0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")
+
+	buf := make([]byte, 320)
+	buf[31] = 1                         // beforeOk
+	buf[63] = 0                         // beforeSize
+	buf[95] = 1                         // vouchedOk
+	buf[127] = 32                       // vouchedSize
+	copy(buf[128+12:160], addr.Bytes()) // vouchedRecovered
+	buf[191] = 1                        // otherOk
+	buf[223] = 0                        // otherSize
+	buf[255] = 1                        // clearedOk
+	buf[287] = 0                        // clearedSize
+	copy(buf[288:320], slot.Bytes())    // computedSlot
+
+	res, ok := parseVouchEcrecover(buf)
+	if !ok {
+		t.Fatal("parseVouchEcrecover returned ok=false")
+	}
+
+	if res.beforeOk != 1 || res.beforeSize != 0 ||
+		res.vouchedOk != 1 || res.vouchedSize != 32 ||
+		!bytes.Equal(res.vouchedRecovered, common.LeftPadBytes(addr.Bytes(), 32)) ||
+		res.otherOk != 1 || res.otherSize != 0 ||
+		res.clearedOk != 1 || res.clearedSize != 0 ||
+		res.slot != slot {
+		t.Fatalf("unexpected parseVouchEcrecover result: %+v", res)
+	}
+
+	if _, ok := parseVouchEcrecover(make([]byte, 288)); ok {
+		t.Fatal("expected ok=false for short vouch buffer")
+	}
+
+	dirty := append([]byte(nil), buf...)
+	dirty[0] = 0x01
+	if _, ok := parseVouchEcrecover(dirty); ok {
+		t.Fatal("expected ok=false for dirty high byte in vouch output")
 	}
 }

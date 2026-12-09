@@ -29,6 +29,7 @@ type caseSpec struct {
 	name            string
 	requiresFrame   bool
 	requiresFunding bool
+	optIn           bool
 	fn              func(s *Scenario) caseFn
 }
 
@@ -39,6 +40,7 @@ var caseTable = []caseSpec{
 	{name: "ecrecover-restriction", requiresFrame: false, requiresFunding: false, fn: func(s *Scenario) caseFn { return s.caseEcrecoverRestriction }},
 	{name: "frame-rotate", requiresFrame: true, requiresFunding: true, fn: func(s *Scenario) caseFn { return s.caseFrameRotate }},
 	{name: "pure-ecrecover-halt", requiresFrame: true, requiresFunding: true, fn: func(s *Scenario) caseFn { return s.casePureEcrecoverHalt }},
+	{name: "ecrecover-vouch", requiresFrame: false, requiresFunding: false, optIn: true, fn: func(s *Scenario) caseFn { return s.caseEcrecoverVouch }},
 }
 
 type selectedCases struct {
@@ -57,23 +59,55 @@ func allCaseNames() []string {
 	return names
 }
 
+func defaultCaseNames() []string {
+	names := make([]string, 0, len(caseTable))
+	for _, c := range caseTable {
+		if !c.optIn {
+			names = append(names, c.name)
+		}
+	}
+
+	return names
+}
+
+func optInCaseNames() []string {
+	names := make([]string, 0, len(caseTable))
+	for _, c := range caseTable {
+		if c.optIn {
+			names = append(names, c.name)
+		}
+	}
+
+	return names
+}
+
 func selectCases(s *Scenario, spec string) (selectedCases, error) {
 	want := map[string]bool{}
-	if spec != "" && spec != "all" {
-		for _, name := range strings.Split(spec, ",") {
-			trimmed := strings.TrimSpace(name)
-			if trimmed != "" {
-				want[trimmed] = true
-			}
+	includeDefault := false
+
+	for _, name := range strings.Split(spec, ",") {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			continue
 		}
+
+		if trimmed == "all" {
+			includeDefault = true
+
+			continue
+		}
+
+		want[trimmed] = true
+	}
+
+	if !includeDefault && len(want) == 0 {
+		includeDefault = true
 	}
 
 	var sel selectedCases
 
-	filter := len(want) > 0
-
 	for _, c := range caseTable {
-		if filter && !want[c.name] {
+		if !((includeDefault && !c.optIn) || want[c.name]) {
 			continue
 		}
 
@@ -476,6 +510,50 @@ func parseCodeInspection(out []byte) (codeInspection, bool) {
 		size: size,
 		hash: common.BytesToHash(out[32:64]),
 		code: out[64:87],
+	}, true
+}
+
+type vouchEcrecoverResult struct {
+	beforeOk         uint64
+	beforeSize       uint64
+	vouchedOk        uint64
+	vouchedSize      uint64
+	vouchedRecovered []byte
+	otherOk          uint64
+	otherSize        uint64
+	clearedOk        uint64
+	clearedSize      uint64
+	slot             common.Hash
+}
+
+func parseVouchEcrecover(out []byte) (vouchEcrecoverResult, bool) {
+	if len(out) != 320 {
+		return vouchEcrecoverResult{}, false
+	}
+
+	beforeOk, ok1 := wordUint64(out[0:32])
+	beforeSize, ok2 := wordUint64(out[32:64])
+	vouchedOk, ok3 := wordUint64(out[64:96])
+	vouchedSize, ok4 := wordUint64(out[96:128])
+	otherOk, ok5 := wordUint64(out[160:192])
+	otherSize, ok6 := wordUint64(out[192:224])
+	clearedOk, ok7 := wordUint64(out[224:256])
+	clearedSize, ok8 := wordUint64(out[256:288])
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 || !ok8 {
+		return vouchEcrecoverResult{}, false
+	}
+
+	return vouchEcrecoverResult{
+		beforeOk:         beforeOk,
+		beforeSize:       beforeSize,
+		vouchedOk:        vouchedOk,
+		vouchedSize:      vouchedSize,
+		vouchedRecovered: out[128:160],
+		otherOk:          otherOk,
+		otherSize:        otherSize,
+		clearedOk:        clearedOk,
+		clearedSize:      clearedSize,
+		slot:             common.BytesToHash(out[288:320]),
 	}, true
 }
 
@@ -1257,6 +1335,126 @@ func (s *Scenario) casePureEcrecoverHalt(ctx context.Context, run *caseRun) erro
 	if err != nil {
 		run.logger.Debugf("pure-context ecRecover frame tx rejected: %v", err)
 	}
+
+	return nil
+}
+
+// caseEcrecoverVouch exercises EIP-8151 transient storage vouching for a 0xef0101 account:
+//   - Bootstraps a fresh EOA to 0xef0101 || delegateA (ECDSA-disabled).
+//   - In a single call (op_vouch_ecrecover), verifies:
+//     1. ecRecover(input1) before vouching returns empty.
+//     2. Contract computes slot = keccak256(VOUCH_PREFIX || hash || v || r || s) and runs TSTORE(slot, 1).
+//     3. ecRecover(input1) while vouched returns the 0xef0101 account address.
+//     4. ecRecover(input2) (different hash signed by the same key, unvouched) returns empty.
+//     5. After clearing with TSTORE(slot, 0), ecRecover(input1) returns empty again.
+//   - Sends an on-chain transaction (op_vouch_leave) that sets TSTORE(slot, 1), records
+//     the successful vouched ecRecover(input1) output in storage slots 1..3, and leaves
+//     the transient vouch set at transaction end.
+//   - In a subsequent eth_call (fresh transaction, empty transient storage), verifies
+//     ecRecover(input1) returns empty, confirming transient expiry.
+func (s *Scenario) caseEcrecoverVouch(ctx context.Context, run *caseRun) error {
+	if err := run.ready(); err != nil {
+		return err
+	}
+
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		return err
+	}
+
+	account := crypto.PubkeyToAddress(key.PublicKey)
+	paddedAccount := common.LeftPadBytes(account.Bytes(), 32)
+
+	input1, err := ecrecoverInput(key)
+	if err != nil {
+		return err
+	}
+
+	input2, err := ecrecoverInput(key)
+	if err != nil {
+		return err
+	}
+
+	for bytes.Equal(input1[:32], input2[:32]) {
+		input2, err = ecrecoverInput(key)
+		if err != nil {
+			return err
+		}
+	}
+
+	wantSlot, err := vouchSlotFromInput(input1)
+	if err != nil {
+		return err
+	}
+
+	auth, err := s.signAuth(key, s.delegateA, 0)
+	if err != nil {
+		return err
+	}
+
+	// Bootstrap EIP-7702 to delegateA and transition immediately to 0xef0101 || delegateA.
+	if _, err := run.send(ctx, &account, nil, setSelfDelegateCalldata(s.delegateA), []txtypes.SetCodeAuthorization{auth}); err != nil {
+		return err
+	}
+
+	disabledA := delegationIndicator(ecdsaDisabledPrefix, s.delegateA)
+
+	code, err := run.client.GetCodeAt(ctx, account)
+	run.expect("bootstrap writes 0xef0101 || delegateA", err == nil && bytes.Equal(code, disabledA), "code %x err %v", code, err)
+
+	// In-tx lifecycle: before vouch, while vouched, unvouched second signature, after TSTORE(slot, 0) clear.
+	out, err := s.call(ctx, run.client, account, vouchEcrecoverCalldata(input1, input2))
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	res, ok := parseVouchEcrecover(out)
+	run.expect("vouch lifecycle call returns expected slot",
+		err == nil && ok && res.slot == wantSlot,
+		"len=%d ok=%v slot=%s want=%s err=%v", len(out), ok, res.slot, wantSlot, err)
+
+	if err == nil && ok {
+		run.expect("ecRecover before vouch returns empty for 0xef0101 account",
+			res.beforeOk == 1 && res.beforeSize == 0,
+			"ok=%d size=%d", res.beforeOk, res.beforeSize)
+
+		run.expect("ecRecover while vouched returns 0xef0101 account address",
+			res.vouchedOk == 1 && res.vouchedSize == 32 && bytes.Equal(res.vouchedRecovered, paddedAccount),
+			"ok=%d size=%d recovered=%x want=%x", res.vouchedOk, res.vouchedSize, res.vouchedRecovered, paddedAccount)
+
+		run.expect("ecRecover for unvouched signature of same key returns empty",
+			res.otherOk == 1 && res.otherSize == 0,
+			"ok=%d size=%d", res.otherOk, res.otherSize)
+
+		run.expect("ecRecover after TSTORE(slot, 0) clear returns empty",
+			res.clearedOk == 1 && res.clearedSize == 0,
+			"ok=%d size=%d", res.clearedOk, res.clearedSize)
+	}
+
+	// On-chain tx leaving the vouch set until transaction end.
+	if _, err := run.send(ctx, &account, nil, vouchLeaveCalldata(input1), nil); err != nil {
+		return err
+	}
+
+	slot1, err1 := run.client.GetStorageAt(ctx, account, slotKey(slotResult1))
+	slot2, err2 := run.client.GetStorageAt(ctx, account, slotKey(slotResult2))
+	slot3, err3 := run.client.GetStorageAt(ctx, account, slotKey(slotReentrantTag))
+	run.expect("on-chain tx ecRecover succeeds while vouched",
+		err1 == nil && err2 == nil && err3 == nil &&
+			slot1 == slotKey(1) && slot2 == slotKey(32) &&
+			bytes.Equal(slot3.Bytes(), paddedAccount),
+		"slot1 %s (err %v) slot2 %s (err %v) slot3 %s (err %v, want %x)",
+		slot1, err1, slot2, err2, slot3, err3, paddedAccount)
+
+	// Subsequent eth_call (fresh transaction, empty transient storage) must not see the expired vouch.
+	out, err = s.call(ctx, run.client, ecrecoverAddress, input1)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	run.expect("transient vouch expires in subsequent call",
+		err == nil && len(out) == 0,
+		"got %x err %v", out, err)
 
 	return nil
 }

@@ -9,13 +9,13 @@ import (
 	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 	geas "github.com/fjl/geas/asm"
 )
 
 const (
-	// DefaultSetSelfDelegateOpcode is the provisional SETSELFDELEGATE opcode byte
-	// defined in EIP-7851 (Specification / Opcode), configurable via --opcode
-	// until the opcode assignment is finalized.
+	// DefaultSetSelfDelegateOpcode is the EIP-7851 SETSELFDELEGATE opcode byte
+	// (0xa7), configurable via --opcode for devnet overrides.
 	DefaultSetSelfDelegateOpcode byte = 0xa7
 
 	// SetSelfDelegateGas is the static regular execution gas cost specified in
@@ -49,6 +49,8 @@ const (
 	selGasProbe       byte = 0x0b
 	selInspectCode    byte = 0x0c
 	selDelegatecall   byte = 0x0d
+	selVouchEcrecover byte = 0x0e
+	selVouchLeave     byte = 0x0f
 
 	// Delegate tags used to distinguish delegateA from delegateB on live calls.
 	delegateTagA byte = 0x01
@@ -84,6 +86,11 @@ var (
 	ecdsaEnabledPrefix = []byte{0xef, 0x01, 0x00}
 	// ecdsaDisabledPrefix is the EIP-7851 ECDSA-disabled delegation indicator prefix.
 	ecdsaDisabledPrefix = []byte{0xef, 0x01, 0x01}
+
+	// EcrecoverVouchPrefix is keccak256("EIP-8151 vouch"), the domain separator for
+	// EIP-8151 transient storage vouching slots:
+	//   slot = keccak256(VOUCH_PREFIX || hash || v_32 || r_32 || s_32)
+	EcrecoverVouchPrefix = common.HexToHash("0x0a49df071b52ad385cf3b868cfb9a22dcb15cf05316eb181a1c94a3b7ef68e19")
 
 	ecrecoverAddress = common.BytesToAddress([]byte{0x01})
 
@@ -185,6 +192,7 @@ func delegateRuntimeCode(opcode, tag byte) ([]byte, error) {
 	replacer := strings.NewReplacer(
 		"{{SETSELFDELEGATE_OP}}", fmt.Sprintf("0x%02x", opcode),
 		"{{DELEGATE_TAG}}", fmt.Sprintf("0x%02x", tag),
+		"{{EIP8151_VOUCH_PREFIX}}", EcrecoverVouchPrefix.Hex(),
 	)
 
 	code, err := compileGeas(fmt.Sprintf("delegate(op=0x%02x,tag=%d)", opcode, tag), replacer.Replace(delegateSource))
@@ -353,6 +361,48 @@ func requireTagCalldata(tag byte) []byte {
 	data := make([]byte, 1+32)
 	data[0] = selRequireTag
 	data[32] = tag
+
+	return data
+}
+
+// vouchSlot computes the EIP-8151 transient storage slot for vouching a single
+// ecRecover(hash, v, r, s) tuple:
+//
+//	slot = keccak256(VOUCH_PREFIX || hash || v_32 || r_32 || s_32)
+func vouchSlot(hash, v, r, s common.Hash) common.Hash {
+	return crypto.Keccak256Hash(EcrecoverVouchPrefix.Bytes(), hash.Bytes(), v.Bytes(), r.Bytes(), s.Bytes())
+}
+
+// vouchSlotFromInput computes the EIP-8151 transient storage vouch slot from a
+// 128-byte ecRecover input buffer (hash || v_32 || r_32 || s_32).
+func vouchSlotFromInput(input []byte) (common.Hash, error) {
+	if len(input) != 128 {
+		return common.Hash{}, fmt.Errorf("invalid ecRecover input length %d, want 128", len(input))
+	}
+
+	return vouchSlot(
+		common.BytesToHash(input[0:32]),
+		common.BytesToHash(input[32:64]),
+		common.BytesToHash(input[64:96]),
+		common.BytesToHash(input[96:128]),
+	), nil
+}
+
+// vouchEcrecoverCalldata encodes calldata for op_vouch_ecrecover(input1, input2).
+func vouchEcrecoverCalldata(input1, input2 []byte) []byte {
+	data := make([]byte, 1+256)
+	data[0] = selVouchEcrecover
+	copy(data[1:129], input1)
+	copy(data[129:257], input2)
+
+	return data
+}
+
+// vouchLeaveCalldata encodes calldata for op_vouch_leave(input).
+func vouchLeaveCalldata(input []byte) []byte {
+	data := make([]byte, 1+128)
+	data[0] = selVouchLeave
+	copy(data[1:129], input)
 
 	return data
 }
