@@ -1,10 +1,12 @@
 package selfdelegate
 
 import (
+	_ "embed"
 	"encoding/binary"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
 	geas "github.com/fjl/geas/asm"
@@ -24,6 +26,15 @@ const (
 	// the two GAS opcodes in op_gas: SWAP1 (3) + POP (2) + GAS (2) = 7.
 	gasProbeOverhead uint64 = 7
 
+	// EIP-8151 + EIP-8038 ecRecover precompile gas thresholds:
+	//   - BASE_GAS = 3000 (charged on invalid recovery with no code check)
+	//   - Cold account/code check = 3100 -> 6100 total (6099 OOG, 6100 OK)
+	//   - Warm account/code check = 200  -> 3200 total (3199 OOG, 3200 OK)
+	EcrecoverBaseGas       uint64 = 3_000
+	EcrecoverColdGas       uint64 = 6_100
+	EcrecoverWarmGas       uint64 = 3_200
+	EcrecoverSufficientGas uint64 = 10_000
+
 	// Command selectors dispatched by the delegate helper contract on byte 0 of calldata.
 	selPing        byte = 0x00
 	selSetDelegate byte = 0x01
@@ -37,17 +48,37 @@ const (
 	selSetReturn      byte = 0x09
 	selSweep          byte = 0x0a
 	selGasProbe       byte = 0x0b
+	selInspectCode    byte = 0x0c
+	selDelegatecall   byte = 0x0d
 
 	// Delegate tags used to distinguish delegateA from delegateB on live calls.
 	delegateTagA byte = 0x01
 	delegateTagB byte = 0x02
 
 	// Storage slots used by the delegate helper contract.
-	slotP256Key      uint64 = 0
-	slotResult1      uint64 = 1
-	slotResult2      uint64 = 2
-	slotReentrantTag uint64 = 3
+	slotP256Key          uint64 = 0
+	slotResult1          uint64 = 1
+	slotResult2          uint64 = 2
+	slotReentrantTag     uint64 = 3
+	slotDeferredCodeSize uint64 = 4
+	slotDeferredCodeHash uint64 = 5
+	slotVerifiedTag      uint64 = 6
 )
+
+//go:embed contracts/constructor.geas
+var constructorSource string
+
+//go:embed contracts/delegate.geas
+var delegateSource string
+
+//go:embed contracts/ecrecover_probe.geas
+var ecrecoverProbeSource string
+
+//go:embed contracts/pure_verifier.geas
+var pureVerifierSource string
+
+//go:embed contracts/construction_ssd.geas
+var constructionSSDSource string
 
 var (
 	// ecdsaEnabledPrefix is the EIP-7702 ECDSA-enabled delegation indicator prefix.
@@ -56,6 +87,17 @@ var (
 	ecdsaDisabledPrefix = []byte{0xef, 0x01, 0x01}
 
 	ecrecoverAddress = common.BytesToAddress([]byte{0x01})
+
+	staticCompileOnce  sync.Once
+	constructorPrefix  []byte
+	ecrecoverProbeCode []byte
+	staticCompileErr   error
+
+	delegateCacheMu sync.Mutex
+	delegateCache   = make(map[uint16][]byte)
+
+	pureVerifierCacheMu sync.Mutex
+	pureVerifierCache   = make(map[byte][]byte)
 )
 
 func slotKey(slot uint64) common.Hash {
@@ -89,474 +131,6 @@ func parseOpcodeByte(raw string) (byte, error) {
 	return byte(val), nil
 }
 
-// constructorSource returns the runtime code that immediately follows it.
-const constructorSource = `
-	push @.start
-	codesize
-	sub
-	dup1
-	push @.start
-	push0
-	codecopy
-	push0
-	return
-
-	.start:
-`
-
-// delegateTemplate is the geas source for the EIP-7851 delegate helper contract.
-// Format verbs:
-//   - %02[1]x: SETSELFDELEGATE opcode byte
-//   - %02[2]x: delegate tag byte (0x01 for delegateA, 0x02 for delegateB)
-//
-// In an EIP-8141 VERIFY frame from ENTRY_POINT (0xaa), it approves when slot 0 holds a
-// non-zero P-256 signer address and HASCLAIM(P256_VERIFIER, sload(0), SIG_HASH) holds.
-// On plain calls and SENDER frames, empty calldata stops cleanly (allowing ETH transfers)
-// and non-empty calldata dispatches on byte 0.
-const delegateTemplate = `
-	caller
-	push 0xaa
-	eq
-	push @from_entrypoint
-	jumpi
-	push @dispatch
-	jump
-
-from_entrypoint:
-	;; mode = FRAMEPARAM(TXPARAM(CURRENT_FRAME_INDEX), MODE)
-	push 0x02
-	push 0x0a
-	#bytes 0xb0
-	#bytes 0xb3
-	push 1
-	eq
-	push @verify
-	jumpi
-	push @dispatch
-	jump
-
-verify:
-	push 0
-	sload
-	dup1
-	iszero
-	push @fail
-	jumpi
-	push 0x08
-	#bytes 0xb0
-	swap1
-	push 0x81a2
-	#bytes 0xb4
-	push @approve
-	jumpi
-	push @fail
-	jump
-
-approve:
-	push 0x06
-	push 0x0a
-	#bytes 0xb0
-	#bytes 0xb3
-	push 0
-	push 0
-	#bytes 0xaa
-
-dispatch:
-	calldatasize
-	iszero
-	push @done
-	jumpi
-
-	push 0
-	calldataload
-	push 248
-	shr
-
-	dup1
-	iszero
-	push @op_ping
-	jumpi
-
-	dup1
-	push 1
-	eq
-	push @op_set
-	jumpi
-
-	dup1
-	push 2
-	eq
-	push @op_set_deferred
-	jumpi
-
-	dup1
-	push 3
-	eq
-	push @op_set_twice
-	jumpi
-
-	dup1
-	push 4
-	eq
-	push @op_set_revert
-	jumpi
-
-	dup1
-	push 5
-	eq
-	push @op_subframe_revert
-	jumpi
-
-	dup1
-	push 6
-	eq
-	push @op_set_key
-	jumpi
-
-	dup1
-	push 7
-	eq
-	push @op_static_self
-	jumpi
-
-	dup1
-	push 8
-	eq
-	push @op_require_tag
-	jumpi
-
-	dup1
-	push 9
-	eq
-	push @op_set_return
-	jumpi
-
-	dup1
-	push 10
-	eq
-	push @op_sweep
-	jumpi
-
-	dup1
-	push 11
-	eq
-	push @op_gas
-	jumpi
-
-	push @fail
-	jump
-
-op_ping:
-	pop
-	push 0x%02[2]x
-	push 0
-	mstore
-	push 32
-	push 0
-	return
-
-op_set:
-	pop
-	push 1
-	calldataload
-	#bytes 0x%02[1]x
-	dup1
-	push 1
-	sstore
-	push 0
-	mstore
-	push 32
-	push 0
-	return
-
-op_set_deferred:
-	pop
-	push 1
-	calldataload
-	#bytes 0x%02[1]x
-	dup1
-	push 1
-	sstore
-	push 0
-	mstore
-
-	;; Observe raw 23-byte code of address() before the deferred write commits.
-	push 23
-	push 0
-	push 32
-	address
-	extcodecopy
-	push 32
-	mload
-	push 2
-	sstore
-
-	;; Re-entrant ping to address() using 1 zero byte at mem[96] (selPing = 0x00).
-	;; Revert if the inner STATICCALL fails so gas estimation cannot starve it.
-	push 32
-	push 64
-	push 1
-	push 96
-	address
-	gas
-	staticcall
-	iszero
-	push @fail
-	jumpi
-	push 64
-	mload
-	push 3
-	sstore
-
-	push 96
-	push 0
-	return
-
-op_set_twice:
-	pop
-	push 1
-	calldataload
-	#bytes 0x%02[1]x
-	dup1
-	push 1
-	sstore
-	push 0
-	mstore
-
-	push 33
-	calldataload
-	#bytes 0x%02[1]x
-	dup1
-	push 2
-	sstore
-	push 32
-	mstore
-
-	push 64
-	push 0
-	return
-
-op_set_revert:
-	pop
-	push 1
-	calldataload
-	#bytes 0x%02[1]x
-	push 0
-	mstore
-	push 32
-	push 0
-	revert
-
-op_subframe_revert:
-	pop
-	push 4
-	push 0
-	mstore8
-	push 32
-	push 1
-	push 1
-	calldatacopy
-
-	push 0
-	push 0
-	push 33
-	push 0
-	push 0
-	address
-	gas
-	call
-
-	dup1
-	push 1
-	sstore
-	push 0
-	mstore
-
-	;; Record the 32-byte revert payload (SETSELFDELEGATE result) in slot 2 so the
-	;; caller can distinguish an intentional revert from a halt or out-of-gas.
-	push 32
-	returndatasize
-	lt
-	push @subframe_no_ret
-	jumpi
-	push 32
-	push 0
-	push 32
-	returndatacopy
-	push 32
-	mload
-	push 2
-	sstore
-	push @subframe_done
-	jump
-
-subframe_no_ret:
-	push 0
-	push 2
-	sstore
-
-subframe_done:
-	push 32
-	push 0
-	return
-
-op_set_key:
-	pop
-	push 1
-	calldataload
-	push 0
-	sstore
-	stop
-
-;; Invoke op_set_return (0x09, which performs no SSTORE) under STATICCALL so a halt
-;; isolates EIP-7851's static-context rule rather than an SSTORE write violation.
-op_static_self:
-	pop
-	push 9
-	push 0
-	mstore8
-	push 32
-	push 1
-	push 1
-	calldatacopy
-
-	push 0
-	push 0
-	push 33
-	push 0
-	address
-	gas
-	staticcall
-
-	push 0
-	mstore
-	push 32
-	push 0
-	return
-
-op_require_tag:
-	pop
-	push 1
-	calldataload
-	push 0x%02[2]x
-	eq
-	push @done
-	jumpi
-	push @fail
-	jump
-
-;; Execute SETSELFDELEGATE and return its stack result without touching storage.
-op_set_return:
-	pop
-	push 1
-	calldataload
-	#bytes 0x%02[1]x
-	push 0
-	mstore
-	push 32
-	push 0
-	return
-
-;; Sweep remaining account ETH back to caller so throwaway test EOAs do not leak funds.
-op_sweep:
-	pop
-	push0
-	push0
-	push0
-	push0
-	selfbalance
-	caller
-	gas
-	call
-	pop
-	stop
-
-;; Measure the regular execution gas of SETSELFDELEGATE:
-;; delta = cost(SWAP1=3) + cost(SETSELFDELEGATE=9500) + cost(POP=2) + cost(GAS=2) = 9507.
-op_gas:
-	pop
-	push 1
-	calldataload
-	gas
-	swap1
-	#bytes 0x%02[1]x
-	pop
-	gas
-	swap1
-	sub
-	push 0
-	mstore
-	push 32
-	push 0
-	return
-
-done:
-	stop
-
-fail:
-	push 0
-	push 0
-	revert
-`
-
-// constructionSetSelfDelegateTemplate is initcode that executes SETSELFDELEGATE during
-// contract creation; per EIP-7851, an account under construction must halt exceptionally.
-const constructionSetSelfDelegateTemplate = `
-	push %s
-	#bytes 0x%02x
-	pop
-	stop
-`
-
-// ecrecoverProbeSource forwards a caller-chosen gas stipend to ecRecover (0x01)
-// via STATICCALL and returns success (32) || returndatasize (32) || word (32).
-// Calldata layout: gasLimit (32 bytes) || ecrecoverInput (128 bytes).
-const ecrecoverProbeSource = `
-	push 128
-	push 32
-	push 0
-	calldatacopy
-
-	push 32
-	push 128
-	push 128
-	push 0
-	push 1
-	push 0
-	calldataload
-	staticcall
-
-	push 160
-	mstore
-	returndatasize
-	push 192
-	mstore
-	push 128
-	mload
-	push 224
-	mstore
-
-	push 96
-	push 160
-	return
-`
-
-// purePrecompileVerifierTemplate is a minimal EIP-8141 PROOF frame contract verifier
-// that executes STATICCALL(50000, precompile, 0, 0, 0, 0), discards the result, and
-// stops. Per EELS #4140 (fbc5b8c9), calling ecRecover (0x01) in pure context must
-// halt exceptionally even with empty input, while IDENTITY (0x04) must succeed.
-const purePrecompileVerifierTemplate = `
-	push 0
-	push 0
-	push 0
-	push 0
-	push 0x%02x
-	push 50000
-	staticcall
-	pop
-	stop
-`
-
 func compileGeas(name, source string) ([]byte, error) {
 	compiler := geas.NewCompiler(nil)
 
@@ -568,25 +142,60 @@ func compileGeas(name, source string) ([]byte, error) {
 	return code, nil
 }
 
-func withConstructor(name string, runtime []byte) ([]byte, error) {
-	prefix, err := compileGeas(name+" constructor", constructorSource)
-	if err != nil {
-		return nil, err
+func compileStaticContracts() {
+	if constructorPrefix, staticCompileErr = compileGeas("constructor", constructorSource); staticCompileErr != nil {
+		return
 	}
 
-	out := make([]byte, 0, len(prefix)+len(runtime))
-	out = append(out, prefix...)
+	ecrecoverProbeCode, staticCompileErr = compileGeas("ecrecover probe", ecrecoverProbeSource)
+}
+
+func cloneBytes(b []byte) []byte {
+	out := make([]byte, len(b))
+	copy(out, b)
+
+	return out
+}
+
+func withConstructor(runtime []byte) ([]byte, error) {
+	staticCompileOnce.Do(compileStaticContracts)
+
+	if staticCompileErr != nil {
+		return nil, staticCompileErr
+	}
+
+	out := make([]byte, 0, len(constructorPrefix)+len(runtime))
+	out = append(out, constructorPrefix...)
 	out = append(out, runtime...)
 
 	return out, nil
 }
 
-// delegateRuntimeCode compiles the delegate helper runtime bytecode for the given
-// SETSELFDELEGATE opcode byte and tag byte.
+// delegateRuntimeCode compiles and caches the delegate helper runtime bytecode for the
+// given SETSELFDELEGATE opcode byte and tag byte.
 func delegateRuntimeCode(opcode, tag byte) ([]byte, error) {
-	src := fmt.Sprintf(delegateTemplate, opcode, tag)
+	key := uint16(opcode)<<8 | uint16(tag)
 
-	return compileGeas(fmt.Sprintf("delegate(op=0x%02x,tag=%d)", opcode, tag), src)
+	delegateCacheMu.Lock()
+	defer delegateCacheMu.Unlock()
+
+	if cached, ok := delegateCache[key]; ok {
+		return cloneBytes(cached), nil
+	}
+
+	replacer := strings.NewReplacer(
+		"{{SETSELFDELEGATE_OP}}", fmt.Sprintf("0x%02x", opcode),
+		"{{DELEGATE_TAG}}", fmt.Sprintf("0x%02x", tag),
+	)
+
+	code, err := compileGeas(fmt.Sprintf("delegate(op=0x%02x,tag=%d)", opcode, tag), replacer.Replace(delegateSource))
+	if err != nil {
+		return nil, err
+	}
+
+	delegateCache[key] = code
+
+	return cloneBytes(code), nil
 }
 
 // delegateInitCode compiles deployment initcode for the delegate helper contract.
@@ -596,20 +205,29 @@ func delegateInitCode(opcode, tag byte) ([]byte, error) {
 		return nil, err
 	}
 
-	return withConstructor("delegate", runtime)
+	return withConstructor(runtime)
 }
 
 // constructionSetSelfDelegateInitCode compiles creation initcode that calls
 // SETSELFDELEGATE(target) on the account under construction.
 func constructionSetSelfDelegateInitCode(opcode byte, target common.Address) ([]byte, error) {
-	src := fmt.Sprintf(constructionSetSelfDelegateTemplate, target.Hex(), opcode)
+	replacer := strings.NewReplacer(
+		"{{TARGET_ADDR}}", target.Hex(),
+		"{{SETSELFDELEGATE_OP}}", fmt.Sprintf("0x%02x", opcode),
+	)
 
-	return compileGeas(fmt.Sprintf("construction-ssd(op=0x%02x)", opcode), src)
+	return compileGeas(fmt.Sprintf("construction-ssd(op=0x%02x)", opcode), replacer.Replace(constructionSSDSource))
 }
 
-// ecrecoverProbeRuntimeCode compiles the EIP-8151 ecRecover gas/result probe runtime.
+// ecrecoverProbeRuntimeCode returns the compiled EIP-8151 ecRecover gas/result probe runtime.
 func ecrecoverProbeRuntimeCode() ([]byte, error) {
-	return compileGeas("ecrecover probe", ecrecoverProbeSource)
+	staticCompileOnce.Do(compileStaticContracts)
+
+	if staticCompileErr != nil {
+		return nil, staticCompileErr
+	}
+
+	return cloneBytes(ecrecoverProbeCode), nil
 }
 
 // ecrecoverProbeInitCode compiles deployment initcode for the ecRecover probe.
@@ -619,15 +237,29 @@ func ecrecoverProbeInitCode() ([]byte, error) {
 		return nil, err
 	}
 
-	return withConstructor("ecrecover probe", runtime)
+	return withConstructor(runtime)
 }
 
-// purePrecompileVerifierRuntimeCode compiles a pure-context contract verifier that
-// STATICCALLs the given single-byte precompile address with empty input and stops.
+// purePrecompileVerifierRuntimeCode compiles and caches a pure-context contract verifier
+// that STATICCALLs the given single-byte precompile address with empty input and stops.
 func purePrecompileVerifierRuntimeCode(precompile byte) ([]byte, error) {
-	src := fmt.Sprintf(purePrecompileVerifierTemplate, precompile)
+	pureVerifierCacheMu.Lock()
+	defer pureVerifierCacheMu.Unlock()
 
-	return compileGeas(fmt.Sprintf("pure verifier 0x%02x", precompile), src)
+	if cached, ok := pureVerifierCache[precompile]; ok {
+		return cloneBytes(cached), nil
+	}
+
+	src := strings.ReplaceAll(pureVerifierSource, "{{PRECOMPILE_ADDR}}", fmt.Sprintf("0x%02x", precompile))
+
+	code, err := compileGeas(fmt.Sprintf("pure verifier 0x%02x", precompile), src)
+	if err != nil {
+		return nil, err
+	}
+
+	pureVerifierCache[precompile] = code
+
+	return cloneBytes(code), nil
 }
 
 // purePrecompileVerifierInitCode compiles deployment initcode for a pure-context verifier.
@@ -637,7 +269,7 @@ func purePrecompileVerifierInitCode(precompile byte) ([]byte, error) {
 		return nil, err
 	}
 
-	return withConstructor(fmt.Sprintf("pure verifier 0x%02x", precompile), runtime)
+	return withConstructor(runtime)
 }
 
 func pingCalldata() []byte {
@@ -646,6 +278,10 @@ func pingCalldata() []byte {
 
 func sweepCalldata() []byte {
 	return []byte{selSweep}
+}
+
+func inspectCodeCalldata() []byte {
+	return []byte{selInspectCode}
 }
 
 func selectorAddressCalldata(selector byte, addr common.Address) []byte {
@@ -693,6 +329,15 @@ func setTwiceCalldata(first, second common.Address) []byte {
 	return data
 }
 
+func delegatecallSetCalldata(helper, target common.Address) []byte {
+	data := make([]byte, 1+64)
+	data[0] = selDelegatecall
+	copy(data[1+12:1+32], helper.Bytes())
+	copy(data[1+32+12:1+64], target.Bytes())
+
+	return data
+}
+
 func subframeRevertCalldata(target common.Address) []byte {
 	return selectorAddressCalldata(selSubframeRevert, target)
 }
@@ -713,10 +358,22 @@ func requireTagCalldata(tag byte) []byte {
 	return data
 }
 
-func ecrecoverProbeCalldata(gasLimit uint64, input []byte) []byte {
-	data := make([]byte, 32+len(input))
+// ecrecoverProbeCalldata builds calldata for ecrecover_probe.geas. When warm is true,
+// a 32-byte non-zero flag is appended so the probe warms the recovered address via a
+// preliminary full-gas ecRecover call before executing the measured STATICCALL.
+func ecrecoverProbeCalldata(gasLimit uint64, input []byte, warm bool) []byte {
+	size := 32 + len(input)
+	if warm {
+		size += 32
+	}
+
+	data := make([]byte, size)
 	binary.BigEndian.PutUint64(data[24:32], gasLimit)
 	copy(data[32:], input)
+
+	if warm {
+		data[len(data)-1] = 1
+	}
 
 	return data
 }

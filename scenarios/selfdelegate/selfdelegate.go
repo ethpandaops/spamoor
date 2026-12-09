@@ -1,8 +1,13 @@
 package selfdelegate
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -14,6 +19,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/ethpandaops/spamoor/scenario"
+	"github.com/ethpandaops/spamoor/scenarios/frametx"
 	"github.com/ethpandaops/spamoor/spamoor"
 	"github.com/ethpandaops/spamoor/txtypes"
 	"github.com/ethpandaops/spamoor/utils"
@@ -24,6 +30,7 @@ type ScenarioOptions struct {
 	Throughput  uint64  `yaml:"throughput"`
 	MaxPending  uint64  `yaml:"max_pending"`
 	MaxWallets  uint64  `yaml:"max_wallets"`
+	Rebroadcast uint64  `yaml:"rebroadcast"`
 	BaseFee     float64 `yaml:"base_fee"`
 	TipFee      float64 `yaml:"tip_fee"`
 	BaseFeeWei  string  `yaml:"base_fee_wei"`
@@ -34,6 +41,7 @@ type ScenarioOptions struct {
 
 	Cases      string `yaml:"cases"`
 	Opcode     string `yaml:"opcode"`
+	Envelope   string `yaml:"envelope"`
 	FundAmount uint64 `yaml:"fund_amount"`
 }
 
@@ -43,10 +51,12 @@ type Scenario struct {
 	timeout       time.Duration
 	logger        *logrus.Entry
 	walletPool    *spamoor.WalletPool
+	walletSlots   []chan struct{}
 	cases         []caseFn
 	caseNames     []string
 	requiresFrame bool
-	support       spamoor.FrameSupport
+	extensions    txtypes.FrameExtensions
+	autoDetect    bool
 
 	delegateA             common.Address
 	delegateB             common.Address
@@ -65,15 +75,17 @@ type Scenario struct {
 var ScenarioName = "selfdelegate"
 
 var ScenarioDefaultOptions = ScenarioOptions{
-	TotalCount: 0,
-	Throughput: 2,
-	MaxPending: 0,
-	MaxWallets: 0,
-	BaseFee:    20,
-	TipFee:     2,
-	Cases:      "all",
-	Opcode:     fmt.Sprintf("0x%02x", DefaultSetSelfDelegateOpcode),
-	FundAmount: 10_000_000,
+	TotalCount:  0,
+	Throughput:  2,
+	MaxPending:  0,
+	MaxWallets:  0,
+	Rebroadcast: 1,
+	BaseFee:     20,
+	TipFee:      2,
+	Cases:       "all",
+	Opcode:      fmt.Sprintf("0x%02x", DefaultSetSelfDelegateOpcode),
+	Envelope:    "auto",
+	FundAmount:  10_000_000,
 }
 
 var ScenarioDescriptor = scenario.Descriptor{
@@ -96,6 +108,7 @@ func (s *Scenario) Flags(flags *pflag.FlagSet) error {
 	flags.Uint64VarP(&s.options.Throughput, "throughput", "t", ScenarioDefaultOptions.Throughput, "Number of cases to start per slot")
 	flags.Uint64Var(&s.options.MaxPending, "max-pending", ScenarioDefaultOptions.MaxPending, "Maximum number of cases in flight")
 	flags.Uint64Var(&s.options.MaxWallets, "max-wallets", ScenarioDefaultOptions.MaxWallets, "Maximum number of child wallets to use")
+	flags.Uint64Var(&s.options.Rebroadcast, "rebroadcast", ScenarioDefaultOptions.Rebroadcast, "Enable reliable rebroadcast system")
 	flags.Float64Var(&s.options.BaseFee, "basefee", ScenarioDefaultOptions.BaseFee, "Max fee per gas to use in transactions (in gwei)")
 	flags.Float64Var(&s.options.TipFee, "tipfee", ScenarioDefaultOptions.TipFee, "Max tip per gas to use in transactions (in gwei)")
 	flags.StringVar(&s.options.BaseFeeWei, "basefee-wei", ScenarioDefaultOptions.BaseFeeWei, "Max fee per gas in wei (overrides --basefee)")
@@ -105,9 +118,30 @@ func (s *Scenario) Flags(flags *pflag.FlagSet) error {
 	flags.BoolVar(&s.options.LogTxs, "log-txs", ScenarioDefaultOptions.LogTxs, "Log every case result")
 	flags.StringVar(&s.options.Cases, "cases", ScenarioDefaultOptions.Cases, "Comma-separated cases to run ("+strings.Join(allCaseNames(), ", ")+"), or 'all' (frame-rotate and pure-ecrecover-halt require EIP-8141)")
 	flags.StringVar(&s.options.Opcode, "opcode", ScenarioDefaultOptions.Opcode, "SETSELFDELEGATE opcode byte (hex or decimal; provisional default 0xa7)")
+	flags.StringVar(&s.options.Envelope, "envelope", ScenarioDefaultOptions.Envelope, "Envelope shape to encode for frame cases: auto, full, keyed or base, as in the frametx scenario")
 	flags.Uint64Var(&s.options.FundAmount, "fund-amount", ScenarioDefaultOptions.FundAmount, "Amount in gwei funded to each test EOA for self-signed and frame transactions (swept back on completion)")
 
 	return nil
+}
+
+// walletRefillAmounts computes child wallet refill amount and balance threshold scaled to
+// fundAmountGwei so large --fund-amount values never starve child wallets before sweeps return ETH.
+func walletRefillAmounts(fundAmountGwei uint64) (refillAmount, refillBalance *uint256.Int) {
+	fundWei := new(big.Int).Mul(new(big.Int).SetUint64(fundAmountGwei), big.NewInt(1e9))
+	oneEth := utils.EtherToWei(uint256.NewInt(1)).ToBig()
+	twoEth := utils.EtherToWei(uint256.NewInt(2)).ToBig()
+	fiveEth := utils.EtherToWei(uint256.NewInt(5)).ToBig()
+
+	refill := new(big.Int).Mul(fundWei, big.NewInt(4))
+	refill.Add(refill, twoEth)
+	if refill.Cmp(fiveEth) < 0 {
+		refill = fiveEth
+	}
+
+	threshold := new(big.Int).Mul(fundWei, big.NewInt(2))
+	threshold.Add(threshold, oneEth)
+
+	return uint256.MustFromBig(refill), uint256.MustFromBig(threshold)
 }
 
 func (s *Scenario) Init(options *scenario.Options) error {
@@ -125,6 +159,10 @@ func (s *Scenario) Init(options *scenario.Options) error {
 	}
 
 	s.opcode = opcode
+
+	if s.extensions, s.autoDetect, err = frametx.ParseEnvelope(s.options.Envelope); err != nil {
+		return err
+	}
 
 	if s.options.Timeout != "" {
 		timeout, err := time.ParseDuration(s.options.Timeout)
@@ -149,11 +187,18 @@ func (s *Scenario) Init(options *scenario.Options) error {
 	s.requiresFrame = requiresFrame
 
 	if s.walletPool != nil {
-		if s.options.MaxWallets > 0 {
+		switch {
+		case s.options.MaxWallets > 0:
 			s.walletPool.SetWalletCount(s.options.MaxWallets)
-		} else {
-			s.walletPool.SetWalletCount(max(10, min(s.options.Throughput*10, 200)))
+		case s.options.TotalCount > 0:
+			s.walletPool.SetWalletCount(min(max(s.options.TotalCount/10, 4), 200))
+		default:
+			s.walletPool.SetWalletCount(min(max(s.options.Throughput*3, 4), 200))
 		}
+
+		refillAmount, refillBalance := walletRefillAmounts(s.options.FundAmount)
+		s.walletPool.SetRefillAmount(refillAmount)
+		s.walletPool.SetRefillBalance(refillBalance)
 
 		s.walletPool.AddWellKnownWallet(&spamoor.WellKnownWalletConfig{
 			Name:          "selfdelegate-deployer",
@@ -165,17 +210,47 @@ func (s *Scenario) Init(options *scenario.Options) error {
 	return nil
 }
 
+// checkFrameTxSupport verifies the chain supports Amsterdam (EIP-8037) gas accounting and
+// EIP-8141 frame transactions, and resolves the active frame envelope.
+func (s *Scenario) checkFrameTxSupport(ctx context.Context) error {
+	var txpool *spamoor.TxPool
+	if s.walletPool != nil {
+		txpool = s.walletPool.GetTxPool()
+	}
+
+	if txpool == nil {
+		return fmt.Errorf("the scenario has no transaction pool")
+	}
+
+	if !txpool.IsAmsterdam() {
+		return fmt.Errorf("frame transactions need the Amsterdam (EIP-8037) gas model, but --pre-amsterdam-fee-model is set")
+	}
+
+	support, err := txpool.AwaitFrameSupport(ctx, s.logger)
+	if err != nil {
+		return err
+	}
+
+	if !s.autoDetect {
+		s.logger.Infof("using pinned frame transaction envelope: %s", s.extensions)
+
+		return nil
+	}
+
+	s.extensions = support.Extensions
+	s.logger.Infof("detected frame transaction envelope: %s", support.Extensions)
+
+	return nil
+}
+
 func (s *Scenario) Run(ctx context.Context) error {
 	s.logger.Infof("starting scenario: %s (opcode: 0x%02x, cases: %s)", ScenarioName, s.opcode, strings.Join(s.caseNames, ", "))
 	defer s.logger.Infof("scenario %s finished.", ScenarioName)
 
 	if s.requiresFrame {
-		support, err := s.walletPool.GetTxPool().AwaitFrameSupport(ctx, s.logger)
-		if err != nil {
+		if err := s.checkFrameTxSupport(ctx); err != nil {
 			return err
 		}
-
-		s.support = support
 	}
 
 	if err := s.deployFixtures(ctx); err != nil {
@@ -190,9 +265,19 @@ func (s *Scenario) Run(ctx context.Context) error {
 		return err
 	}
 
+	// Serialize access to each child wallet so concurrent cases never build overlapping
+	// transactions from the same wallet across different RPC clients.
+	s.walletSlots = make([]chan struct{}, s.walletPool.GetWalletCount())
+	for i := range s.walletSlots {
+		s.walletSlots[i] = make(chan struct{}, 1)
+	}
+
 	maxPending := s.options.MaxPending
 	if maxPending == 0 {
 		maxPending = max(s.options.Throughput*4, 4)
+		if walletCount := uint64(len(s.walletSlots)); walletCount > 0 && maxPending > walletCount {
+			maxPending = walletCount
+		}
 	}
 
 	defer s.logSummary()
@@ -205,11 +290,15 @@ func (s *Scenario) Run(ctx context.Context) error {
 		WalletPool: s.walletPool,
 		Logger:     s.logger,
 		ProcessNextTxFn: func(ctx context.Context, params *scenario.ProcessNextTxParams) error {
+			release, err := s.acquireWallet(ctx, params.TxIdx)
+			if err != nil {
+				return err
+			}
+			defer release()
+
 			idx := params.TxIdx % uint64(len(s.cases))
 			name := s.caseNames[idx]
 			run := s.newCaseRun(name, params.TxIdx)
-
-			params.NotifySubmitted()
 
 			caseErr := s.cases[idx](ctx, run)
 			canceled := caseErr != nil && ctx.Err() != nil
@@ -232,6 +321,7 @@ func (s *Scenario) Run(ctx context.Context) error {
 					run.logger.Debugf("case %s: %d checks passed", name, run.passed)
 				}
 			})
+			params.NotifySubmitted()
 
 			if !canceled {
 				if n := s.casesRun.Add(1); n%50 == 0 {
@@ -239,9 +329,39 @@ func (s *Scenario) Run(ctx context.Context) error {
 				}
 			}
 
-			return nil
+			if errors.Is(caseErr, scenario.ErrNoClients) {
+				return scenario.ErrNoClients
+			}
+
+			return caseErr
 		},
 	})
+}
+
+func (s *Scenario) acquireWallet(ctx context.Context, txIdx uint64) (func(), error) {
+	if len(s.walletSlots) == 0 {
+		return nil, scenario.ErrNoWallet
+	}
+
+	slot := s.walletSlots[txIdx%uint64(len(s.walletSlots))]
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Scenario) slotDuration() time.Duration {
+	if s.walletPool != nil {
+		if txpool := s.walletPool.GetTxPool(); txpool != nil {
+			if d := txpool.GetSlotDuration(); d > 0 {
+				return d
+			}
+		}
+	}
+
+	return 12 * time.Second
 }
 
 func (s *Scenario) logSummary() {
@@ -262,15 +382,40 @@ type fixtureSpec struct {
 	address *common.Address
 }
 
+// fixtureSalt returns the deterministic CREATE2 salt for a named fixture contract.
+func fixtureSalt(name string) [32]byte {
+	return sha256.Sum256([]byte("selfdelegate/" + name + "/v1"))
+}
+
+// deriveProbeKey deterministically derives the read-only EIP-7702 probe EOA key from the
+// deployer private key and delegateA address so daemon restarts reuse the existing probe EOA.
+func deriveProbeKey(deployer *spamoor.Wallet, delegateA common.Address) (*ecdsa.PrivateKey, error) {
+	h := sha256.New()
+	h.Write([]byte("selfdelegate/probe-eoa/v1"))
+	h.Write(crypto.FromECDSA(deployer.GetPrivateKey()))
+	h.Write(delegateA.Bytes())
+
+	return crypto.ToECDSA(h.Sum(nil))
+}
+
 func (s *Scenario) deployFixtures(ctx context.Context) error {
 	deployer := s.walletPool.GetWellKnownWallet("selfdelegate-deployer")
 	if deployer == nil {
-		return fmt.Errorf("deployer wallet not found")
+		return scenario.ErrNoWallet
 	}
 
 	client := s.client()
 	if client == nil {
 		return scenario.ErrNoClients
+	}
+
+	if err := deployer.ResetNoncesIfNeeded(ctx, client); err != nil {
+		return fmt.Errorf("resetting deployer nonces: %w", err)
+	}
+
+	feeCap, tipCap, err := s.fees(client)
+	if err != nil {
+		return fmt.Errorf("getting deployer fees: %w", err)
 	}
 
 	delegateACode, err := delegateInitCode(s.opcode, delegateTagA)
@@ -313,38 +458,79 @@ func (s *Scenario) deployFixtures(ctx context.Context) error {
 
 	var lastBlock uint64
 
+	factory := s.walletPool.GetDeploymentFactory()
+	txpool := s.walletPool.GetTxPool()
+
 	for _, fixture := range fixtures {
-		receipt, err := s.send(ctx, client, deployer, nil, nil, fixture.code, nil)
+		salt := fixtureSalt(fixture.name)
+
+		addr, tx, err := factory.GetContractDeployment(ctx, fixture.code, salt, client, deployer, feeCap.ToBig(), tipCap.ToBig(), false)
 		if err != nil {
+			return fmt.Errorf("prepare %s deployment: %w", fixture.name, err)
+		}
+
+		if tx == nil {
+			s.logger.Infof("using existing %s at %s", fixture.name, addr.Hex())
+			*fixture.address = addr
+
+			continue
+		}
+
+		receipt, err := txpool.SendAndAwaitTransaction(ctx, deployer, tx, &spamoor.SendTransactionOptions{
+			Client:      client,
+			ClientGroup: s.options.ClientGroup,
+			Rebroadcast: s.options.Rebroadcast > 0,
+		})
+		if err != nil {
+			deployer.MarkSkippedNonce(tx.Nonce())
+
 			return fmt.Errorf("deploying %s: %w", fixture.name, err)
 		}
 
-		*fixture.address = receipt.ContractAddress
-		lastBlock = receipt.BlockNumber.Uint64()
+		if receipt == nil || receipt.Status != txtypes.ReceiptStatusSuccessful {
+			return fmt.Errorf("deploying %s reverted (tx %s)", fixture.name, tx.Hash().Hex())
+		}
+
+		*fixture.address = addr
+		if bn := receipt.BlockNumber.Uint64(); bn > lastBlock {
+			lastBlock = bn
+		}
+
+		s.logger.Infof("deployed %s at %s", fixture.name, addr.Hex())
 	}
 
-	// Bootstrap a dedicated EIP-7702 probe EOA delegated to delegateA so awaitActivation
-	// and read-only precondition checks can probe SETSELFDELEGATE via eth_call without
-	// mutating on-chain state.
-	probeKey, err := crypto.GenerateKey()
+	// Bootstrap (or reuse) a deterministic EIP-7702 probe EOA delegated to delegateA so
+	// awaitActivation and read-only precondition checks can probe SETSELFDELEGATE via
+	// eth_call without mutating on-chain state.
+	probeKey, err := deriveProbeKey(deployer, s.delegateA)
 	if err != nil {
-		return fmt.Errorf("generating probe key: %w", err)
+		return fmt.Errorf("deriving probe key: %w", err)
 	}
 
 	s.probeEOA = crypto.PubkeyToAddress(probeKey.PublicKey)
 
-	auth, err := s.signAuth(probeKey, s.delegateA, 0)
-	if err != nil {
-		return fmt.Errorf("signing probe authorization: %w", err)
-	}
+	wantProbeCode := delegationIndicator(ecdsaEnabledPrefix, s.delegateA)
+	if existingCode, codeErr := client.GetCodeAt(ctx, s.probeEOA); codeErr == nil && bytes.Equal(existingCode, wantProbeCode) {
+		s.logger.Infof("using existing probeEOA at %s", s.probeEOA.Hex())
+	} else {
+		probeNonce, err := client.GetNonceAt(ctx, s.probeEOA, nil)
+		if err != nil {
+			return fmt.Errorf("reading probe EOA nonce: %w", err)
+		}
 
-	receipt, err := s.send(ctx, client, deployer, &s.probeEOA, nil, nil, []txtypes.SetCodeAuthorization{auth})
-	if err != nil {
-		return fmt.Errorf("delegating probe EOA: %w", err)
-	}
+		auth, err := s.signAuth(probeKey, s.delegateA, probeNonce)
+		if err != nil {
+			return fmt.Errorf("signing probe authorization: %w", err)
+		}
 
-	if bn := receipt.BlockNumber.Uint64(); bn > lastBlock {
-		lastBlock = bn
+		receipt, err := s.send(ctx, client, deployer, &s.probeEOA, nil, nil, []txtypes.SetCodeAuthorization{auth})
+		if err != nil {
+			return fmt.Errorf("delegating probe EOA: %w", err)
+		}
+
+		if bn := receipt.BlockNumber.Uint64(); bn > lastBlock {
+			lastBlock = bn
+		}
 	}
 
 	s.fixtureBlock = lastBlock
@@ -386,7 +572,7 @@ func (s *Scenario) awaitActivation(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(12 * time.Second):
+		case <-time.After(s.slotDuration()):
 		}
 	}
 }

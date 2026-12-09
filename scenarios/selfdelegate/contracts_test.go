@@ -93,11 +93,11 @@ func TestDelegateContractsCompileAndRespectOpcode(t *testing.T) {
 			t.Fatalf("delegateA and delegateB bytecodes must differ by tag")
 		}
 
-		// Delegate helper must emit the configured SETSELFDELEGATE byte in all 7 handler sites
-		// (op_set, op_set_deferred, op_set_twice x2, op_set_revert, op_set_return, op_gas)
+		// Delegate helper must emit the configured SETSELFDELEGATE byte in all 8 handler sites
+		// (verify, op_set, op_set_deferred, op_set_twice x2, op_set_revert, op_set_return, op_gas)
 		// plus EIP-8141 opcodes.
-		if count := bytes.Count(runtimeA, []byte{opcode}); count < 7 {
-			t.Errorf("opcode 0x%02x appears %d times in delegateA runtime, want at least 7", opcode, count)
+		if count := bytes.Count(runtimeA, []byte{opcode}); count < 8 {
+			t.Errorf("opcode 0x%02x appears %d times in delegateA runtime, want at least 8", opcode, count)
 		}
 
 		for _, frameOp := range []byte{0xaa, 0xb0, 0xb3, 0xb4} {
@@ -126,10 +126,32 @@ func TestDelegateContractsCompileAndRespectOpcode(t *testing.T) {
 		}
 	}
 
-	// Verify changing the opcode updates exactly the 7 SETSELFDELEGATE instruction sites.
+	// Verify changing the opcode updates exactly the 8 SETSELFDELEGATE instruction sites,
+	// and cached calls return independent slices.
 	codeA7, err := delegateRuntimeCode(0xa7, delegateTagA)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	codeA7Again, err := delegateRuntimeCode(0xa7, delegateTagA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(codeA7, codeA7Again) {
+		t.Fatal("cached delegateRuntimeCode returned differing bytes")
+	}
+
+	// Mutating a returned slice must not corrupt the cache.
+	codeA7Again[0] ^= 0xff
+
+	codeA7Fresh, err := delegateRuntimeCode(0xa7, delegateTagA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(codeA7, codeA7Fresh) {
+		t.Fatal("mutating returned slice corrupted delegateRuntimeCode cache")
 	}
 
 	codeA8, err := delegateRuntimeCode(0xa8, delegateTagA)
@@ -152,8 +174,8 @@ func TestDelegateContractsCompileAndRespectOpcode(t *testing.T) {
 		}
 	}
 
-	if diffs != 7 {
-		t.Fatalf("expected exactly 7 SETSELFDELEGATE instruction sites, got %d diffs", diffs)
+	if diffs != 8 {
+		t.Fatalf("expected exactly 8 SETSELFDELEGATE instruction sites, got %d diffs", diffs)
 	}
 }
 
@@ -191,34 +213,36 @@ func TestProbeAndPureVerifiersCompileAndExecute(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Execute ecRecover probe on standard EVM: 10000 gas recovers signer, 2999 gas OOGs,
-	// and invalid signature at 3000 gas returns (1, 0, 0).
-	out, _, err := runtime.Execute(probeRuntime, ecrecoverProbeCalldata(10_000, validInput), &runtime.Config{GasLimit: 1_000_000})
-	if err != nil {
-		t.Fatalf("ecrecoverProbe(10000): %v", err)
+	// Execute ecRecover probe on standard EVM in both cold (warm=false) and warm (warm=true)
+	// modes: 10000/3000 gas recovers signer, 2999 gas OOGs, invalid sig returns (1, 0, 0).
+	for _, warm := range []bool{false, true} {
+		out, _, err := runtime.Execute(probeRuntime, ecrecoverProbeCalldata(EcrecoverSufficientGas, validInput, warm), &runtime.Config{GasLimit: 1_000_000})
+		if err != nil {
+			t.Fatalf("ecrecoverProbe(10000, warm=%v): %v", warm, err)
+		}
+
+		res, ok := parseEcrecoverProbe(out)
+		if !ok || res.success != 1 || res.returnSize != 32 || !bytes.Equal(res.recovered, common.LeftPadBytes(signer.Bytes(), 32)) {
+			t.Fatalf("ecrecoverProbe(10000, warm=%v) = %+v (ok=%v), want signer %s", warm, res, ok, signer)
+		}
+
+		out, _, err = runtime.Execute(probeRuntime, ecrecoverProbeCalldata(2_999, validInput, warm), &runtime.Config{GasLimit: 1_000_000})
+		if err != nil {
+			t.Fatalf("ecrecoverProbe(2999, warm=%v): %v", warm, err)
+		}
+
+		res, ok = parseEcrecoverProbe(out)
+		if !ok || res.success != 0 || res.returnSize != 0 {
+			t.Fatalf("ecrecoverProbe(2999, warm=%v) = %+v (ok=%v), want OOG (0, 0)", warm, res, ok)
+		}
 	}
 
-	res, ok := parseEcrecoverProbe(out)
-	if !ok || res.success != 1 || res.returnSize != 32 || !bytes.Equal(res.recovered, common.LeftPadBytes(signer.Bytes(), 32)) {
-		t.Fatalf("ecrecoverProbe(10000) = %+v (ok=%v), want signer %s", res, ok, signer)
-	}
-
-	out, _, err = runtime.Execute(probeRuntime, ecrecoverProbeCalldata(2_999, validInput), &runtime.Config{GasLimit: 1_000_000})
-	if err != nil {
-		t.Fatalf("ecrecoverProbe(2999): %v", err)
-	}
-
-	res, ok = parseEcrecoverProbe(out)
-	if !ok || res.success != 0 || res.returnSize != 0 {
-		t.Fatalf("ecrecoverProbe(2999) = %+v (ok=%v), want OOG (0, 0)", res, ok)
-	}
-
-	out, _, err = runtime.Execute(probeRuntime, ecrecoverProbeCalldata(3_000, invalidEcrecoverInput()), &runtime.Config{GasLimit: 1_000_000})
+	out, _, err := runtime.Execute(probeRuntime, ecrecoverProbeCalldata(EcrecoverBaseGas, invalidEcrecoverInput(), false), &runtime.Config{GasLimit: 1_000_000})
 	if err != nil {
 		t.Fatalf("ecrecoverProbe(invalid): %v", err)
 	}
 
-	res, ok = parseEcrecoverProbe(out)
+	res, ok := parseEcrecoverProbe(out)
 	if !ok || res.success != 1 || res.returnSize != 0 {
 		t.Fatalf("ecrecoverProbe(invalid) = %+v (ok=%v), want (1, 0)", res, ok)
 	}
@@ -285,13 +309,53 @@ func TestDelegateBytecodeRuntimeBehavior(t *testing.T) {
 		t.Fatalf("delegateB ping: out=%x err=%v", out, err)
 	}
 
-	// requireTag succeeds on matching tag and reverts on mismatch.
-	if _, _, err := runtime.Execute(runtimeA, requireTagCalldata(delegateTagA), &runtime.Config{GasLimit: 1_000_000}); err != nil {
+	// requireTag succeeds on matching tag, records tag in slot 6, and reverts on mismatch.
+	keyHash := common.HexToHash("0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+	contractAddr := common.HexToAddress("0x000000000000000000000000000000000000c0de")
+	callerAddr := common.HexToAddress("0x000000000000000000000000000000000000ca11")
+
+	_, state, err := runtime.Execute(runtimeA, nil, &runtime.Config{GasLimit: 1_000_000})
+	if err != nil {
+		t.Fatalf("init state: %v", err)
+	}
+
+	state.CreateAccount(contractAddr)
+	state.SetCode(contractAddr, runtimeA, 0)
+	state.AddBalance(contractAddr, uint256.NewInt(1_000_000), 0)
+
+	if _, _, err := runtime.Call(contractAddr, requireTagCalldata(delegateTagA), &runtime.Config{
+		Origin:   callerAddr,
+		State:    state,
+		GasLimit: 1_000_000,
+	}); err != nil {
 		t.Fatalf("delegateA requireTag(A): %v", err)
 	}
 
-	if _, _, err := runtime.Execute(runtimeA, requireTagCalldata(delegateTagB), &runtime.Config{GasLimit: 1_000_000}); err == nil {
+	if got := state.GetState(contractAddr, slotKey(slotVerifiedTag)); got != slotKey(uint64(delegateTagA)) {
+		t.Fatalf("slot 6 after requireTag(A) = %s, want %s", got, slotKey(uint64(delegateTagA)))
+	}
+
+	if _, _, err := runtime.Call(contractAddr, requireTagCalldata(delegateTagB), &runtime.Config{
+		Origin:   callerAddr,
+		State:    state,
+		GasLimit: 1_000_000,
+	}); err == nil {
 		t.Fatal("delegateA requireTag(B) unexpectedly succeeded")
+	}
+
+	// op_inspect_code returns EXTCODESIZE || EXTCODEHASH || EXTCODECOPY(0..23).
+	out, _, err = runtime.Call(contractAddr, inspectCodeCalldata(), &runtime.Config{
+		Origin:   callerAddr,
+		State:    state,
+		GasLimit: 1_000_000,
+	})
+	if err != nil {
+		t.Fatalf("op_inspect_code: %v", err)
+	}
+
+	insp, ok := parseCodeInspection(out)
+	if !ok || insp.size != uint64(len(runtimeA)) || insp.hash != crypto.Keccak256Hash(runtimeA) || !bytes.Equal(insp.code, runtimeA[:23]) {
+		t.Fatalf("op_inspect_code mismatch: insp=%+v (ok=%v)", insp, ok)
 	}
 
 	// Unknown selector reverts.
@@ -300,20 +364,6 @@ func TestDelegateBytecodeRuntimeBehavior(t *testing.T) {
 	}
 
 	// setP256Key writes slot 0.
-	keyHash := common.HexToHash("0x0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
-	contractAddr := common.HexToAddress("0x000000000000000000000000000000000000c0de")
-	callerAddr := common.HexToAddress("0x000000000000000000000000000000000000ca11")
-
-	_, state, err := runtime.Execute(runtimeA, setP256KeyCalldata(keyHash), &runtime.Config{GasLimit: 1_000_000})
-	if err != nil {
-		t.Fatalf("setP256Key: %v", err)
-	}
-
-	// runtime.Execute uses address 0x...00000000636f6465 ("code") by default; check via runtime.Call on explicit address.
-	state.CreateAccount(contractAddr)
-	state.SetCode(contractAddr, runtimeA, 0)
-	state.AddBalance(contractAddr, uint256.NewInt(1_000_000), 0)
-
 	if _, _, err := runtime.Call(contractAddr, setP256KeyCalldata(keyHash), &runtime.Config{
 		Origin:   callerAddr,
 		State:    state,
@@ -359,27 +409,36 @@ func TestDelegateBytecodeRuntimeBehavior(t *testing.T) {
 	}
 
 	// Substitute opcode 0x15 (ISZERO: 1-in, 1-out, 3 gas) to execute op_gas, op_subframe_revert,
-	// and op_set_deferred end-to-end on the standard EVM.
-	iszeroDelegate, err := delegateRuntimeCode(0x15, delegateTagA)
+	// op_set_deferred, and op_delegatecall_set end-to-end on the standard EVM.
+	iszeroDelegateA, err := delegateRuntimeCode(0x15, delegateTagA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	iszeroDelegateB, err := delegateRuntimeCode(0x15, delegateTagB)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// op_gas bracket proof: ISZERO (3) + gasProbeOverhead (7) = 10.
-	out, _, err = runtime.Execute(iszeroDelegate, gasProbeCalldata(target), &runtime.Config{GasLimit: 1_000_000})
+	out, _, err = runtime.Execute(iszeroDelegateA, gasProbeCalldata(target), &runtime.Config{GasLimit: 1_000_000})
 	if err != nil || word(out) != 3+gasProbeOverhead {
 		t.Fatalf("op_gas(ISZERO) = %d (err %v), want %d", word(out), err, 3+gasProbeOverhead)
 	}
 
-	// op_subframe_revert + op_set_deferred with ISZERO(0) == 1 on explicit state address.
+	// op_subframe_revert, op_set_deferred (160 bytes), and op_delegatecall_set on explicit state addresses.
 	simAddr := common.HexToAddress("0x00000000000000000000000000000000000051a0")
-	_, simState, err := runtime.Execute(iszeroDelegate, nil, &runtime.Config{GasLimit: 1_000_000})
+	helperAddr := common.HexToAddress("0x00000000000000000000000000000000000051b0")
+
+	_, simState, err := runtime.Execute(iszeroDelegateA, nil, &runtime.Config{GasLimit: 1_000_000})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	simState.CreateAccount(simAddr)
-	simState.SetCode(simAddr, iszeroDelegate, 0)
+	simState.SetCode(simAddr, iszeroDelegateA, 0)
+	simState.CreateAccount(helperAddr)
+	simState.SetCode(helperAddr, iszeroDelegateB, 0)
 
 	out, _, err = runtime.Call(simAddr, subframeRevertCalldata(common.Address{}), &runtime.Config{
 		Origin:   callerAddr,
@@ -399,12 +458,35 @@ func TestDelegateBytecodeRuntimeBehavior(t *testing.T) {
 		State:    simState,
 		GasLimit: 1_000_000,
 	})
-	if err != nil || len(out) != 96 || word(out[:32]) != 1 || word(out[64:96]) != uint64(delegateTagA) {
-		t.Fatalf("op_set_deferred(ISZERO): out=%x err=%v", out, err)
+	wantHash := crypto.Keccak256Hash(iszeroDelegateA)
+	if err != nil || len(out) != 160 ||
+		word(out[:32]) != 1 ||
+		word(out[64:96]) != uint64(delegateTagA) ||
+		word(out[96:128]) != uint64(len(iszeroDelegateA)) ||
+		common.BytesToHash(out[128:160]) != wantHash {
+		t.Fatalf("op_set_deferred(ISZERO): len=%d out=%x err=%v", len(out), out, err)
 	}
 
 	if gotTag := simState.GetState(simAddr, slotKey(slotReentrantTag)); gotTag != slotKey(uint64(delegateTagA)) {
 		t.Fatalf("op_set_deferred slot3=%s, want %s", gotTag, slotKey(uint64(delegateTagA)))
+	}
+
+	if gotSize := simState.GetState(simAddr, slotKey(slotDeferredCodeSize)); gotSize != slotKey(uint64(len(iszeroDelegateA))) {
+		t.Fatalf("op_set_deferred slot4=%s, want %s", gotSize, slotKey(uint64(len(iszeroDelegateA))))
+	}
+
+	if gotHash := simState.GetState(simAddr, slotKey(slotDeferredCodeHash)); gotHash != wantHash {
+		t.Fatalf("op_set_deferred slot5=%s, want %s", gotHash, wantHash)
+	}
+
+	// op_delegatecall_set into helperAddr with ISZERO(0) == 1 returns (1, 1).
+	out, _, err = runtime.Call(simAddr, delegatecallSetCalldata(helperAddr, common.Address{}), &runtime.Config{
+		Origin:   callerAddr,
+		State:    simState,
+		GasLimit: 1_000_000,
+	})
+	if err != nil || len(out) != 64 || word(out[:32]) != 1 || word(out[32:64]) != 1 {
+		t.Fatalf("op_delegatecall_set(ISZERO): out=%x err=%v", out, err)
 	}
 }
 
@@ -421,6 +503,10 @@ func TestCalldataEncoders(t *testing.T) {
 
 	if got := sweepCalldata(); !bytes.Equal(got, []byte{selSweep}) {
 		t.Fatalf("sweepCalldata = %x", got)
+	}
+
+	if got := inspectCodeCalldata(); !bytes.Equal(got, []byte{selInspectCode}) {
+		t.Fatalf("inspectCodeCalldata = %x", got)
 	}
 
 	if got := setSelfDelegateCalldata(addr1); len(got) != 33 || got[0] != selSetDelegate || !bytes.Equal(got[13:], addr1.Bytes()) {
@@ -448,6 +534,11 @@ func TestCalldataEncoders(t *testing.T) {
 		t.Fatalf("setTwiceCalldata = %x", got)
 	}
 
+	if got := delegatecallSetCalldata(addr1, addr2); len(got) != 65 || got[0] != selDelegatecall ||
+		!bytes.Equal(got[13:33], addr1.Bytes()) || !bytes.Equal(got[45:65], addr2.Bytes()) {
+		t.Fatalf("delegatecallSetCalldata = %x", got)
+	}
+
 	if got := subframeRevertCalldata(addr1); len(got) != 33 || got[0] != selSubframeRevert || !bytes.Equal(got[13:], addr1.Bytes()) {
 		t.Fatalf("subframeRevertCalldata = %x", got)
 	}
@@ -468,8 +559,12 @@ func TestCalldataEncoders(t *testing.T) {
 	probeIn[0] = 0xab
 	probeIn[127] = 0xcd
 
-	if got := ecrecoverProbeCalldata(3_000, probeIn); len(got) != 160 || word(got[:32]) != 3_000 || !bytes.Equal(got[32:], probeIn) {
-		t.Fatalf("ecrecoverProbeCalldata unexpected output: len=%d gas=%d", len(got), word(got[:32]))
+	if got := ecrecoverProbeCalldata(EcrecoverBaseGas, probeIn, false); len(got) != 160 || word(got[:32]) != EcrecoverBaseGas || !bytes.Equal(got[32:], probeIn) {
+		t.Fatalf("ecrecoverProbeCalldata(cold) unexpected output: len=%d gas=%d", len(got), word(got[:32]))
+	}
+
+	if got := ecrecoverProbeCalldata(EcrecoverWarmGas, probeIn, true); len(got) != 192 || word(got[:32]) != EcrecoverWarmGas || !bytes.Equal(got[32:160], probeIn) || word(got[160:192]) != 1 {
+		t.Fatalf("ecrecoverProbeCalldata(warm) unexpected output: len=%d gas=%d warm=%d", len(got), word(got[:32]), word(got[160:192]))
 	}
 
 	if got := slotKey(slotReentrantTag); got != common.BigToHash(big.NewInt(int64(slotReentrantTag))) {

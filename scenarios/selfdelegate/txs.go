@@ -19,18 +19,63 @@ import (
 )
 
 const (
-	p256VerifyGas        = 30_000
-	frameSelfDelegateGas = 50_000
-	frameRequireTagGas   = 50_000
-	pureVerifierProofGas = 60_000
-	frameTransferGas     = 30_000
-	ecdsaRefusedTxGas    = 100_000
-	ecdsaSelfTxMinGas    = 150_000
-	eoaSweepGas          = 21_000
-	setCodeEmptyMinGas   = 200_000
-	setCodeCallMinGas    = 500_000
-	txReceiptAwait       = 3 * time.Minute
+	p256VerifyGas            = 30_000
+	frameSelfDelegateGas     = 50_000
+	frameRequireTagGas       = 50_000
+	frameStorageSetStateGas  = txtypes.StateBytesPerStorageSet * txtypes.CostPerStateByte
+	pureVerifierProofGas     = 60_000
+	frameTransferGas         = 30_000
+	ecdsaRefusedTxGas        = 100_000
+	ecdsaSelfTxMinGas        = 150_000
+	eoaSweepGas              = 21_000
+	txIntrinsicBaseGas       = 21_000
+	setCodePerAuthLegacyGas  = 25_000
+	setCodePerAuthRegularGas = 7_500
+	setCodeEmptyHeadroom     = 50_000
+	setCodeCallHeadroom      = 200_000
+	setCodeLegacyEmptyMinGas = 100_000
+	setCodeLegacyCallMinGas  = 300_000
+	txReceiptAwait           = 3 * time.Minute
+	sweepTimeout             = 30 * time.Second
 )
+
+// setCodeGasFloor returns a safe minimum gas limit for an EIP-7702 SetCode transaction
+// with authCount authorizations, dynamically incorporating EIP-8037 state gas when
+// cpsb > 0 (matching scenarios/setcodetx). This prevents under-estimation on RPC nodes
+// that ignore authorizationList during eth_estimateGas.
+func setCodeGasFloor(authCount uint64, hasData bool, cpsb uint64) uint64 {
+	if authCount == 0 {
+		return 0
+	}
+
+	var perAuth uint64
+	if cpsb > 0 {
+		perAuth = setCodePerAuthRegularGas + (spamoor.AuthorizationCreationSize+spamoor.AccountCreationSize)*cpsb
+	} else {
+		perAuth = setCodePerAuthLegacyGas
+	}
+
+	intrinsic := txIntrinsicBaseGas + authCount*perAuth
+
+	if hasData {
+		// Cover delegated contract execution plus up to two cold storage slot writes
+		// (e.g. setTwiceCalldata writes slots 1 and 2).
+		storageStateGas := uint64(2) * txtypes.StateBytesPerStorageSet * cpsb
+		floor := intrinsic + setCodeCallHeadroom + storageStateGas
+		if cpsb == 0 && floor < setCodeLegacyCallMinGas {
+			return setCodeLegacyCallMinGas
+		}
+
+		return floor
+	}
+
+	floor := intrinsic + setCodeEmptyHeadroom
+	if cpsb == 0 && floor < setCodeLegacyEmptyMinGas {
+		return setCodeLegacyEmptyMinGas
+	}
+
+	return floor
+}
 
 // ecrecoverInput builds a valid 128-byte input (hash || v || r || s) for the
 // ecRecover precompile signed by key.
@@ -130,7 +175,7 @@ func (s *Scenario) prepareECDSATx(client *spamoor.Client, key *ecdsa.PrivateKey,
 }
 
 // sendECDSAAndAwait estimates gas, signs, submits, and awaits a self-signed ECDSA
-// transaction from key.
+// transaction from key via TxPool.WatchTransaction.
 func (s *Scenario) sendECDSAAndAwait(ctx context.Context, client *spamoor.Client, key *ecdsa.PrivateKey, nonce uint64, to common.Address, value *big.Int, data []byte) (*txtypes.Receipt, error) {
 	from := crypto.PubkeyToAddress(key.PublicKey)
 
@@ -151,11 +196,7 @@ func (s *Scenario) sendECDSAAndAwait(ctx context.Context, client *spamoor.Client
 		return nil, err
 	}
 
-	if err := client.SendRawTransaction(ctx, raw); err != nil {
-		return nil, err
-	}
-
-	receipt, err := s.awaitReceipt(ctx, client, tx.Hash())
+	receipt, err := s.sendRawAndAwait(ctx, client, tx, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -168,11 +209,15 @@ func (s *Scenario) sendECDSAAndAwait(ctx context.Context, client *spamoor.Client
 }
 
 // sweepEOABalance performs a best-effort ETH sweep from an undelegated throwaway EOA back
-// to recipient so long-running scenarios do not leak wallet funds.
+// to recipient using a bounded cleanup context derived from WithoutCancel so shutdown or
+// timeout does not permanently strand ETH.
 func (s *Scenario) sweepEOABalance(ctx context.Context, client *spamoor.Client, key *ecdsa.PrivateKey, recipient common.Address) {
+	sweepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sweepTimeout)
+	defer cancel()
+
 	account := crypto.PubkeyToAddress(key.PublicKey)
 
-	balance, err := client.GetBalanceAt(ctx, account)
+	balance, err := client.GetBalanceAt(sweepCtx, account)
 	if err != nil || balance.Sign() <= 0 {
 		return
 	}
@@ -187,7 +232,7 @@ func (s *Scenario) sweepEOABalance(ctx context.Context, client *spamoor.Client, 
 		return
 	}
 
-	nonce, err := client.GetNonceAt(ctx, account, nil)
+	nonce, err := client.GetNonceAt(sweepCtx, account, nil)
 	if err != nil {
 		return
 	}
@@ -199,12 +244,9 @@ func (s *Scenario) sweepEOABalance(ctx context.Context, client *spamoor.Client, 
 		return
 	}
 
-	if err := client.SendRawTransaction(ctx, raw); err != nil {
+	if _, err := s.sendRawAndAwait(sweepCtx, client, tx, raw); err != nil {
 		s.logger.Debugf("sweep EOA %s failed: %v", account, err)
-		return
 	}
-
-	_, _ = s.awaitReceipt(ctx, client, tx.Hash())
 }
 
 // buildRotateFrameTx builds a signed EIP-8141 frame transaction authenticated by a
@@ -212,8 +254,8 @@ func (s *Scenario) sweepEOABalance(ctx context.Context, client *spamoor.Client, 
 //   - Frame 0 (PROOF): P256Verifier proof over the canonical signature hash
 //   - Frame 1 (VERIFY): SelfVerifyFrame checking HASCLAIM(P256Verifier, slot 0, sig_hash)
 //   - Frame 2 (SENDER): calls sender with SETSELFDELEGATE(newDelegate) (commits at end of frame 2)
-//   - Frame 3 (SENDER): calls sender with requireTag(expectedTag) to prove frame 2's
-//     deferred write already took effect before frame 3 executed
+//   - Frame 3 (SENDER): calls sender with requireTag(expectedTag), asserting and recording
+//     expectedTag in slot 6 to prove frame 2's deferred write took effect before frame 3 ran
 func buildRotateFrameTx(
 	extensions txtypes.FrameExtensions,
 	chainID *big.Int,
@@ -232,8 +274,14 @@ func buildRotateFrameTx(
 	}
 
 	verify := txtypes.SelfVerifyFrame(txtypes.FrameLimits{Execution: p256VerifyGas})
-	rotate := txtypes.UserOpFrame(&sender, nil, setSelfDelegateCalldata(newDelegate), txtypes.FrameLimits{Execution: frameSelfDelegateGas})
-	checkTag := txtypes.UserOpFrame(&sender, nil, requireTagCalldata(expectedTag), txtypes.FrameLimits{Execution: frameRequireTagGas})
+	rotate := txtypes.UserOpFrame(&sender, nil, setSelfDelegateCalldata(newDelegate), txtypes.FrameLimits{
+		Execution: frameSelfDelegateGas,
+		State:     frameStorageSetStateGas,
+	})
+	checkTag := txtypes.UserOpFrame(&sender, nil, requireTagCalldata(expectedTag), txtypes.FrameLimits{
+		Execution: frameRequireTagGas,
+		State:     frameStorageSetStateGas,
+	})
 
 	frameTx := txtypes.NewFrameTxWithExtensions(
 		extensions,
@@ -242,6 +290,66 @@ func buildRotateFrameTx(
 		nonce,
 		txtypes.FrameFees{GasTipCap: tipCap, GasFeeCap: feeCap},
 		[]*txtypes.Frame{proof, verify, rotate, checkTag},
+	)
+
+	if err := frameTx.SignProofP256(0, p256Key); err != nil {
+		return nil, nil, fmt.Errorf("signing P-256 proof: %w", err)
+	}
+
+	if err := frameTx.ValidatePayload(); err != nil {
+		return nil, nil, fmt.Errorf("validating frame tx payload: %w", err)
+	}
+
+	if err := frameTx.VerifyProofs(); err != nil {
+		return nil, nil, fmt.Errorf("verifying frame tx proofs: %w", err)
+	}
+
+	if err := frameTx.ValidateMempoolPrefix(); err != nil {
+		return nil, nil, fmt.Errorf("validating frame tx mempool prefix: %w", err)
+	}
+
+	tx := txtypes.NewTx(frameTx)
+
+	raw, err := tx.MarshalNetwork()
+	if err != nil {
+		return nil, nil, fmt.Errorf("encoding frame tx: %w", err)
+	}
+
+	return tx, raw, nil
+}
+
+// buildVerifySetSelfDelegateFrameTx builds a signed EIP-8141 frame transaction whose
+// VERIFY frame passes non-empty target calldata so delegate.geas attempts
+// SETSELFDELEGATE inside the read-only VERIFY frame before calling APPROVE. Per
+// EIP-7851 + EIP-8141, SETSELFDELEGATE must halt in the static VERIFY context and the
+// transaction must be rejected.
+func buildVerifySetSelfDelegateFrameTx(
+	extensions txtypes.FrameExtensions,
+	chainID *big.Int,
+	sender common.Address,
+	nonce uint64,
+	p256Key *ecdsa.PrivateKey,
+	target common.Address,
+	feeCap, tipCap *uint256.Int,
+) (*txtypes.Transaction, []byte, error) {
+	signer := common.BytesToHash(txtypes.P256Signer(p256Key.X, p256Key.Y).Bytes())
+
+	proof, err := txtypes.ProtocolProofFrame(txtypes.P256Verifier, signer, common.Hash{}, false)
+	if err != nil {
+		return nil, nil, fmt.Errorf("building P-256 proof frame: %w", err)
+	}
+
+	verify := txtypes.SelfVerifyFrame(txtypes.FrameLimits{Execution: p256VerifyGas + SetSelfDelegateGas})
+	verify.Data = common.LeftPadBytes(target.Bytes(), 32)
+	noop := txtypes.UserOpFrame(&sender, nil, pingCalldata(), txtypes.FrameLimits{Execution: frameTransferGas})
+
+	frameTx := txtypes.NewFrameTxWithExtensions(
+		extensions,
+		uint256.MustFromBig(chainID),
+		sender,
+		nonce,
+		txtypes.FrameFees{GasTipCap: tipCap, GasFeeCap: feeCap},
+		[]*txtypes.Frame{proof, verify, noop},
 	)
 
 	if err := frameTx.SignProofP256(0, p256Key); err != nil {
@@ -325,20 +433,57 @@ func buildPureVerifierFrameTx(
 	return tx, raw, nil
 }
 
-func (s *Scenario) awaitReceipt(ctx context.Context, client *spamoor.Client, hash common.Hash) (*txtypes.Receipt, error) {
-	waitCtx, cancel := context.WithTimeout(ctx, txReceiptAwait)
+// sendRawAndAwait submits a raw signed transaction from an unregistered throwaway key
+// and awaits its confirmation through TxPool.WatchTransaction, falling back to a slow
+// receipt check only if the pool is unavailable or misses an inclusion event.
+func (s *Scenario) sendRawAndAwait(ctx context.Context, client *spamoor.Client, tx *txtypes.Transaction, raw []byte) (*txtypes.Receipt, error) {
+	watchCtx, cancel := context.WithTimeout(ctx, txReceiptAwait)
 	defer cancel()
 
-	for {
-		receipt, err := client.GetTransactionReceipt(waitCtx, hash)
-		if err == nil && receipt != nil {
-			return receipt, nil
-		}
+	receiptCh := make(chan *txtypes.Receipt, 1)
+	txHash := tx.Hash()
 
+	var txpool *spamoor.TxPool
+	if s.walletPool != nil {
+		txpool = s.walletPool.GetTxPool()
+	}
+
+	if txpool != nil {
+		txpool.WatchTransaction(watchCtx, txHash, func(_ *txtypes.Transaction, receipt *txtypes.Receipt) {
+			if receipt == nil {
+				return
+			}
+
+			select {
+			case receiptCh <- receipt:
+			default:
+			}
+		})
+	}
+
+	if err := client.SendRawTransaction(watchCtx, raw); err != nil {
+		return nil, err
+	}
+
+	fallbackInterval := s.slotDuration()
+	if txpool == nil {
+		fallbackInterval = 2 * time.Second
+	}
+
+	ticker := time.NewTicker(fallbackInterval)
+	defer ticker.Stop()
+
+	for {
 		select {
-		case <-waitCtx.Done():
-			return nil, fmt.Errorf("transaction %s not included: %w", hash, waitCtx.Err())
-		case <-time.After(2 * time.Second):
+		case receipt := <-receiptCh:
+			return receipt, nil
+		case <-watchCtx.Done():
+			return nil, fmt.Errorf("transaction %s not included: %w", txHash, watchCtx.Err())
+		case <-ticker.C:
+			receipt, err := client.GetTransactionReceipt(watchCtx, txHash)
+			if err == nil && receipt != nil {
+				return receipt, nil
+			}
 		}
 	}
 }

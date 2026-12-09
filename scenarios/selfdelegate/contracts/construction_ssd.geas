@@ -1,0 +1,11 @@
+;;; ConstructionSetSelfDelegate — creation initcode executing SETSELFDELEGATE on an
+;;; account under construction. Per EIP-7851, this must halt exceptionally.
+;;;
+;;; Template placeholders:
+;;;   {{TARGET_ADDR}}         target delegate address (0x...)
+;;;   {{SETSELFDELEGATE_OP}}  SETSELFDELEGATE opcode byte (e.g. 0xa7)
+
+	push {{TARGET_ADDR}}
+	#bytes {{SETSELFDELEGATE_OP}}
+	pop
+	stop

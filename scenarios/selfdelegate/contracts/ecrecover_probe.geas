@@ -1,0 +1,74 @@
+;;; EcRecoverProbe — EIP-8151 ecRecover gas and output probe.
+;;;
+;;; Calldata layout:
+;;;   bytes   0..32   gasLimit (uint256)
+;;;   bytes  32..160  128-byte ecRecover input (hash || v || r || s)
+;;;   bytes 160..192  optional warm flag: when calldatasize >= 192 and word != 0, runs a
+;;;                   preliminary STATICCALL(20000, 0x01) to warm the recovered signer in
+;;;                   the EVM access list before executing the measured STATICCALL.
+;;;
+;;; Returns 96 bytes:
+;;;   bytes  0..32  success (0 or 1)
+;;;   bytes 32..64  returndatasize (0 or 32)
+;;;   bytes 64..96  recovered 32-byte word (0 when empty)
+
+	push 128
+	push 32
+	push 0
+	calldatacopy
+
+	;; Check optional warm flag at calldata[160..192].
+	calldatasize
+	push 192
+	gt
+	push @measure
+	jumpi
+	push 160
+	calldataload
+	iszero
+	push @measure
+	jumpi
+
+	;; Warm the recovered signer via a full-gas ecRecover call, then clear output buffer.
+	push 32
+	push 128
+	push 128
+	push 0
+	push 1
+	push 20000
+	staticcall
+	iszero
+	push @fail
+	jumpi
+	push 0
+	push 128
+	mstore
+
+measure:
+	push 32
+	push 128
+	push 128
+	push 0
+	push 1
+	push 0
+	calldataload
+	staticcall
+
+	push 160
+	mstore
+	returndatasize
+	push 192
+	mstore
+	push 128
+	mload
+	push 224
+	mstore
+
+	push 96
+	push 160
+	return
+
+fail:
+	push 0
+	push 0
+	revert

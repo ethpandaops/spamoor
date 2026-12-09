@@ -1,0 +1,17 @@
+;;; PurePrecompileVerifier — minimal EIP-8141 PROOF frame contract verifier.
+;;;
+;;; Template placeholder:
+;;;   {{PRECOMPILE_ADDR}}  single-byte precompile address (e.g. 0x01 or 0x04)
+;;;
+;;; Per EIP-8151 / EELS #4140, STATICCALL to ecRecover (0x01) in pure context must halt
+;;; exceptionally even with empty input, while IDENTITY (0x04) must succeed.
+
+	push 0
+	push 0
+	push 0
+	push 0
+	push {{PRECOMPILE_ADDR}}
+	push 50000
+	staticcall
+	pop
+	stop

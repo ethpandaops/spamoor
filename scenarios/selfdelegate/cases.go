@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/holiman/uint256"
 	"github.com/sirupsen/logrus"
 
@@ -130,8 +132,12 @@ func (r *caseRun) expect(check string, ok bool, format string, args ...any) {
 }
 
 func (r *caseRun) ready() error {
-	if r.client == nil || r.wallet == nil {
+	if r.client == nil {
 		return scenario.ErrNoClients
+	}
+
+	if r.wallet == nil {
+		return scenario.ErrNoWallet
 	}
 
 	return nil
@@ -141,10 +147,36 @@ func (r *caseRun) send(ctx context.Context, to *common.Address, value *uint256.I
 	return r.s.send(ctx, r.client, r.wallet, to, value, data, auths)
 }
 
+// sweepDelegated performs a best-effort ETH sweep from a delegated throwaway account back
+// to the child wallet using a bounded cleanup context derived from WithoutCancel so
+// shutdown or cancellation does not permanently strand ETH.
 func (r *caseRun) sweepDelegated(ctx context.Context, account common.Address) {
-	if _, err := r.send(ctx, &account, nil, sweepCalldata(), nil); err != nil {
+	sweepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sweepTimeout)
+	defer cancel()
+
+	if _, err := r.send(sweepCtx, &account, nil, sweepCalldata(), nil); err != nil {
 		r.logger.Debugf("sweep delegated account %s failed: %v", account, err)
 	}
+}
+
+// isProtocolRejection classifies the error returned by an expected-rejected RPC call or
+// transaction submission. Context cancellation and transport/network errors abort the
+// case (abortErr != nil) rather than counting as a false-positive protocol rejection.
+func isProtocolRejection(ctx context.Context, err error) (rejected bool, abortErr error) {
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+
+	if err == nil {
+		return false, nil
+	}
+
+	var rpcErr rpc.Error
+	if !errors.As(err, &rpcErr) {
+		return false, err
+	}
+
+	return true, nil
 }
 
 func (s *Scenario) signAuth(key *ecdsa.PrivateKey, delegate common.Address, nonce uint64) (txtypes.SetCodeAuthorization, error) {
@@ -164,6 +196,10 @@ func (s *Scenario) send(ctx context.Context, client *spamoor.Client, wallet *spa
 		value = new(uint256.Int)
 	}
 
+	if err := wallet.ResetNoncesIfNeeded(ctx, client); err != nil {
+		return nil, fmt.Errorf("resetting nonces: %w", err)
+	}
+
 	est, err := client.EstimateGas(ctx, ethereum.CallMsg{
 		From:              wallet.GetAddress(),
 		To:                to,
@@ -177,15 +213,12 @@ func (s *Scenario) send(ctx context.Context, client *spamoor.Client, wallet *spa
 
 	gas := est*3/2 + 20_000
 	if len(auths) > 0 {
-		// Apply a floor for EIP-7702 transactions so delegated execution and EIP-8037
-		// state gas are covered even on RPC clients that ignore authorizationList during
-		// eth_estimateGas.
-		minGas := uint64(setCodeEmptyMinGas)
-		if len(data) > 0 {
-			minGas = setCodeCallMinGas
+		var cpsb uint64
+		if txpool := s.walletPool.GetTxPool(); txpool != nil {
+			cpsb = txpool.GetCostPerStateByte()
 		}
 
-		gas = max(gas, minGas)
+		gas = max(gas, setCodeGasFloor(uint64(len(auths)), len(data) > 0, cpsb))
 	}
 
 	feeCap, tipCap, err := s.fees(client)
@@ -230,13 +263,17 @@ func (s *Scenario) send(ctx context.Context, client *spamoor.Client, wallet *spa
 	receipt, err := s.walletPool.GetTxPool().SendAndAwaitTransaction(ctx, wallet, tx, &spamoor.SendTransactionOptions{
 		Client:      client,
 		ClientGroup: s.options.ClientGroup,
-		Rebroadcast: true,
+		Rebroadcast: s.options.Rebroadcast > 0,
 	})
 	if err != nil {
+		wallet.MarkSkippedNonce(tx.Nonce())
+
 		return nil, err
 	}
 
 	if receipt == nil {
+		wallet.MarkSkippedNonce(tx.Nonce())
+
 		return nil, fmt.Errorf("transaction %s was not confirmed", tx.Hash())
 	}
 
@@ -292,8 +329,8 @@ func parseEcrecoverProbe(out []byte) (ecrecoverProbeResult, bool) {
 	}, true
 }
 
-func (s *Scenario) probeEcrecover(ctx context.Context, client *spamoor.Client, gasLimit uint64, input []byte) (ecrecoverProbeResult, error) {
-	out, err := s.call(ctx, client, s.ecrecoverProbe, ecrecoverProbeCalldata(gasLimit, input))
+func (s *Scenario) probeEcrecover(ctx context.Context, client *spamoor.Client, gasLimit uint64, input []byte, warm bool) (ecrecoverProbeResult, error) {
+	out, err := s.call(ctx, client, s.ecrecoverProbe, ecrecoverProbeCalldata(gasLimit, input, warm))
 	if err != nil {
 		return ecrecoverProbeResult{}, err
 	}
@@ -304,6 +341,94 @@ func (s *Scenario) probeEcrecover(ctx context.Context, client *spamoor.Client, g
 	}
 
 	return res, nil
+}
+
+type codeInspection struct {
+	size uint64
+	hash common.Hash
+	code []byte
+}
+
+func parseCodeInspection(out []byte) (codeInspection, bool) {
+	if len(out) != 96 {
+		return codeInspection{}, false
+	}
+
+	return codeInspection{
+		size: word(out[:32]),
+		hash: common.BytesToHash(out[32:64]),
+		code: out[64:87],
+	}, true
+}
+
+// expectCodeInspection verifies EXTCODESIZE, EXTCODEHASH, and EXTCODECOPY against the
+// expected 23-byte delegation indicator via op_inspect_code.
+func (s *Scenario) expectCodeInspection(ctx context.Context, run *caseRun, account common.Address, wantCode []byte, label string) error {
+	out, err := s.call(ctx, run.client, account, inspectCodeCalldata())
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	insp, ok := parseCodeInspection(out)
+	wantHash := crypto.Keccak256Hash(wantCode)
+
+	run.expect(label+": EXTCODESIZE/EXTCODEHASH/EXTCODECOPY match indicator",
+		err == nil && ok && insp.size == uint64(len(wantCode)) && insp.hash == wantHash && bytes.Equal(insp.code, wantCode),
+		"size=%d hash=%s code=%x err=%v (want size=%d hash=%s code=%x)",
+		insp.size, insp.hash, insp.code, err, len(wantCode), wantHash, wantCode)
+
+	return nil
+}
+
+// expectEcrecoverGasBoundaries asserts the exact EIP-8151 + EIP-8038 cold (6099 OOG / 6100 OK)
+// and warm (3199 OOG / 3200 OK) gas boundaries for validInput. When wantAddr is non-nil,
+// successful calls must return the padded 32-byte address; when nil (0xef0101 disabled),
+// successful calls must return empty output (returnSize == 0).
+func (s *Scenario) expectEcrecoverGasBoundaries(ctx context.Context, run *caseRun, validInput []byte, wantAddr []byte, label string) error {
+	check := func(gas uint64, warm bool, expectSuccess bool, desc string) error {
+		res, err := s.probeEcrecover(ctx, run.client, gas, validInput, warm)
+		if err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		if !expectSuccess {
+			run.expect(fmt.Sprintf("%s: %s", label, desc), err == nil && res.success == 0, "res %+v err %v", res, err)
+
+			return nil
+		}
+
+		if wantAddr != nil {
+			run.expect(fmt.Sprintf("%s: %s", label, desc),
+				err == nil && res.success == 1 && res.returnSize == 32 && bytes.Equal(res.recovered, wantAddr),
+				"res %+v err %v", res, err)
+
+			return nil
+		}
+
+		run.expect(fmt.Sprintf("%s: %s", label, desc),
+			err == nil && res.success == 1 && res.returnSize == 0,
+			"res %+v err %v", res, err)
+
+		return nil
+	}
+
+	if err := check(EcrecoverColdGas-1, false, false, "cold ecRecover(6099 gas) halts OOG"); err != nil {
+		return err
+	}
+
+	if err := check(EcrecoverColdGas, false, true, "cold ecRecover(6100 gas) succeeds"); err != nil {
+		return err
+	}
+
+	if err := check(EcrecoverWarmGas-1, true, false, "warm ecRecover(3199 gas) halts OOG"); err != nil {
+		return err
+	}
+
+	if err := check(EcrecoverWarmGas, true, true, "warm ecRecover(3200 gas) succeeds"); err != nil {
+		return err
+	}
+
+	return nil
 }
 
 // checkPreconditions validates one-time EIP-7851 and EIP-8151 invariants against the
@@ -320,17 +445,54 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 
 	// 1. Calling SETSELFDELEGATE on a regular deployed contract must halt exceptionally.
 	out, err := s.call(ctx, run.client, s.delegateA, setSelfDelegateReturnCalldata(s.delegateB))
-	run.expect("SETSELFDELEGATE halts on non-delegated contract", err != nil, "got %x err %v", out, err)
+	rejected, abortErr := isProtocolRejection(ctx, err)
+	if abortErr != nil {
+		return abortErr
+	}
+
+	run.expect("SETSELFDELEGATE halts on non-delegated contract", rejected, "got %x err %v", out, err)
 
 	// 2. Positive control for storage-free op_set_return (0x09), then static-context halt check.
 	out, err = s.call(ctx, run.client, s.probeEOA, setSelfDelegateReturnCalldata(s.delegateB))
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	run.expect("SETSELFDELEGATE storage-free helper pushes 1 on delegated account", err == nil && word(out) == 1, "got %x err %v", out, err)
 
 	out, err = s.call(ctx, run.client, s.probeEOA, staticSelfDelegateCalldata(s.delegateB))
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	run.expect("SETSELFDELEGATE halts in static context", err == nil && word(out) == 0, "got %x err %v", out, err)
 
-	// 3. Zero address and 160-bit address masking (dirty high 96 bits).
+	// 3. DELEGATECALL into a helper running SETSELFDELEGATE uses the outer executing account:
+	//    succeeds on a delegated EOA (probeEOA) and halts on a regular contract (delegateA).
+	out, err = s.call(ctx, run.client, s.probeEOA, delegatecallSetCalldata(s.delegateB, s.delegateB))
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	run.expect("DELEGATECALL SETSELFDELEGATE succeeds on delegated account",
+		err == nil && len(out) == 64 && word(out[:32]) == 1 && word(out[32:64]) == 1,
+		"got %x err %v", out, err)
+
+	out, err = s.call(ctx, run.client, s.delegateA, delegatecallSetCalldata(s.delegateB, s.delegateB))
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	run.expect("DELEGATECALL SETSELFDELEGATE halts on non-delegated contract",
+		err == nil && len(out) == 64 && word(out[:32]) == 0,
+		"got %x err %v", out, err)
+
+	// 4. Zero address and 160-bit address masking (dirty high 96 bits).
 	out, err = s.call(ctx, run.client, s.probeEOA, setSelfDelegateReturnCalldata(common.Address{}))
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	run.expect("SETSELFDELEGATE(0) pushes 0", err == nil && word(out) == 0, "got %x err %v", out, err)
 
 	var dirtyDelegate common.Hash
@@ -341,6 +503,10 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 	copy(dirtyDelegate[12:], s.delegateB.Bytes())
 
 	out, err = s.call(ctx, run.client, s.probeEOA, setSelfDelegateReturnWordCalldata(dirtyDelegate))
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	run.expect("SETSELFDELEGATE masks dirty high 96 bits for non-zero target", err == nil && word(out) == 1, "got %x err %v", out, err)
 
 	var dirtyZero common.Hash
@@ -349,31 +515,56 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 	}
 
 	out, err = s.call(ctx, run.client, s.probeEOA, setSelfDelegateReturnWordCalldata(dirtyZero))
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	run.expect("SETSELFDELEGATE masks dirty high 96 bits to address(0) and pushes 0", err == nil && word(out) == 0, "got %x err %v", out, err)
 
-	// 4. Account under construction must halt exceptionally.
+	// 5. Account under construction must halt exceptionally.
 	initCode, err := constructionSetSelfDelegateInitCode(s.opcode, s.delegateB)
 	if err != nil {
 		return err
 	}
 
 	out, err = run.client.GetEthClient().CallContract(ctx, ethereum.CallMsg{Data: initCode}, nil)
-	run.expect("SETSELFDELEGATE halts in account under construction", err != nil, "got %x err %v", out, err)
+	rejected, abortErr = isProtocolRejection(ctx, err)
+	if abortErr != nil {
+		return abortErr
+	}
 
-	// 5. Static gas cost check (SETSELFDELEGATE_GAS = 9500 regular gas).
+	run.expect("SETSELFDELEGATE halts in account under construction", rejected, "got %x err %v", out, err)
+
+	// 6. Static gas cost check (SETSELFDELEGATE_GAS = 9500 regular gas).
 	expectedGas := SetSelfDelegateGas + gasProbeOverhead
 	out, err = s.call(ctx, run.client, s.probeEOA, gasProbeCalldata(s.delegateB))
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	run.expect("SETSELFDELEGATE charges 9500 regular gas", err == nil && word(out) == expectedGas,
 		"got %d (raw %x) err %v, want %d", word(out), out, err, expectedGas)
 
-	// 6. Deferred write: during the same call, EXTCODECOPY and re-entrant call still see old code.
+	// 7. Deferred write: during the same call, EXTCODECOPY, EXTCODESIZE, EXTCODEHASH, and
+	//    re-entrant call still observe the old 0xef0100 || delegateA code.
 	expectedOld := delegationIndicator(ecdsaEnabledPrefix, s.delegateA)
+	expectedOldHash := crypto.Keccak256Hash(expectedOld)
+
 	out, err = s.call(ctx, run.client, s.probeEOA, setDeferredCheckCalldata(s.delegateB))
-	run.expect("SETSELFDELEGATE deferred write keeps old code visible mid-call",
-		err == nil && len(out) == 96 && word(out[:32]) == 1 && bytes.Equal(out[32:55], expectedOld) && word(out[64:96]) == uint64(delegateTagA),
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	run.expect("SETSELFDELEGATE deferred write keeps old code/size/hash visible mid-call",
+		err == nil && len(out) == 160 &&
+			word(out[:32]) == 1 &&
+			bytes.Equal(out[32:55], expectedOld) &&
+			word(out[64:96]) == uint64(delegateTagA) &&
+			word(out[96:128]) == uint64(len(expectedOld)) &&
+			common.BytesToHash(out[128:160]) == expectedOldHash,
 		"got %x err %v", out, err)
 
-	// 7. EIP-8151 ecRecover gas checks: fixed 3000 gas runs OOG on valid sig, succeeds on invalid sig.
+	// 8. EIP-8151 + EIP-8038 ecRecover warm/cold gas boundaries and invalid-sig base gas.
 	probeKey, err := crypto.GenerateKey()
 	if err != nil {
 		return err
@@ -386,16 +577,15 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 		return err
 	}
 
-	res, err := s.probeEcrecover(ctx, run.client, 3_000, validInput)
-	run.expect("EIP-8151 ecRecover with 3000 gas halts OOG on valid signature",
-		err == nil && res.success == 0, "res %+v err %v", res, err)
+	if err := s.expectEcrecoverGasBoundaries(ctx, run, validInput, common.LeftPadBytes(probeAddr.Bytes(), 32), "precondition empty EOA"); err != nil {
+		return err
+	}
 
-	res, err = s.probeEcrecover(ctx, run.client, 10_000, validInput)
-	run.expect("EIP-8151 ecRecover with 10000 gas returns empty-code EOA",
-		err == nil && res.success == 1 && res.returnSize == 32 && bytes.Equal(res.recovered, common.LeftPadBytes(probeAddr.Bytes(), 32)),
-		"res %+v err %v", res, err)
+	res, err := s.probeEcrecover(ctx, run.client, EcrecoverBaseGas, invalidEcrecoverInput(), false)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 
-	res, err = s.probeEcrecover(ctx, run.client, 3_000, invalidEcrecoverInput())
 	run.expect("EIP-8151 ecRecover with 3000 gas succeeds with empty output on invalid signature",
 		err == nil && res.success == 1 && res.returnSize == 0, "res %+v err %v", res, err)
 
@@ -410,9 +600,9 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 //  3. SETSELFDELEGATE(address(0)) leaves 0xef0100 || delegateA unchanged.
 //  4. Reverting sub-frame runs SETSELFDELEGATE(delegateB) (reverts with 1) and leaves 0xef0100 || delegateA unchanged.
 //  5. SETSELFDELEGATE(delegateB) transitions to 0xef0101 || delegateB while verifying
-//     deferred EXTCODECOPY and re-entrant call (still running delegateA) on-chain.
+//     deferred EXTCODECOPY, EXTCODESIZE, EXTCODEHASH, and re-entrant call (still running delegateA) on-chain.
 //  6. After 0xef0101: ecRecover returns empty, ECDSA tx is refused, and an EIP-7702
-//     authorization signed by the disabled key is skipped.
+//     authorization signed by the disabled key is skipped without changing its nonce.
 //  7. Code-controlled rotation via SETSELFDELEGATE(delegateA) updates code to
 //     0xef0101 || delegateA while ECDSA stays permanently disabled.
 func (s *Scenario) caseLifecycle(ctx context.Context, run *caseRun) error {
@@ -448,6 +638,7 @@ func (s *Scenario) caseLifecycle(ctx context.Context, run *caseRun) error {
 	defer run.sweepDelegated(ctx, account)
 
 	enabledA := delegationIndicator(ecdsaEnabledPrefix, s.delegateA)
+	enabledAHash := crypto.Keccak256Hash(enabledA)
 
 	code, err := run.client.GetCodeAt(ctx, account)
 	run.expect("EIP-7702 bootstrap writes 0xef0100 || delegateA", err == nil && bytes.Equal(code, enabledA), "code %x err %v", code, err)
@@ -498,10 +689,20 @@ func (s *Scenario) caseLifecycle(ctx context.Context, run *caseRun) error {
 	slot3, err := run.client.GetStorageAt(ctx, account, slotKey(slotReentrantTag))
 	run.expect("re-entrant call during tx still executed delegateA", err == nil && slot3 == slotKey(uint64(delegateTagA)), "slot3 %s err %v", slot3, err)
 
+	slot4, err4 := run.client.GetStorageAt(ctx, account, slotKey(slotDeferredCodeSize))
+	slot5, err5 := run.client.GetStorageAt(ctx, account, slotKey(slotDeferredCodeHash))
+	run.expect("EXTCODESIZE and EXTCODEHASH during tx still observed 0xef0100 || delegateA",
+		err4 == nil && err5 == nil && slot4 == slotKey(uint64(len(enabledA))) && slot5 == enabledAHash,
+		"slot4 %s (err %v) slot5 %s (err %v, want %s)", slot4, err4, slot5, err5, enabledAHash)
+
 	disabledB := delegationIndicator(ecdsaDisabledPrefix, s.delegateB)
 
 	code, err = run.client.GetCodeAt(ctx, account)
 	run.expect("deferred write commits 0xef0101 || delegateB", err == nil && bytes.Equal(code, disabledB), "code %x err %v", code, err)
+
+	if err := s.expectCodeInspection(ctx, run, account, disabledB, "post-transition 0xef0101 || delegateB"); err != nil {
+		return err
+	}
 
 	out, err = s.call(ctx, run.client, account, pingCalldata())
 	run.expect("0xef0101 delegation executes delegateB", err == nil && word(out) == uint64(delegateTagB), "got %x err %v", out, err)
@@ -520,13 +721,18 @@ func (s *Scenario) caseLifecycle(ctx context.Context, run *caseRun) error {
 	}
 
 	err = run.client.SendRawTransaction(ctx, rawECDSA)
-	run.expect("ECDSA tx from 0xef0101 account is refused", err != nil, "node accepted ECDSA tx from disabled account")
+	rejected, abortErr := isProtocolRejection(ctx, err)
+	if abortErr != nil {
+		return abortErr
+	}
+
+	run.expect("ECDSA tx from 0xef0101 account is refused", rejected, "node accepted ECDSA tx from disabled account")
 
 	if err != nil {
 		run.logger.Debugf("ECDSA tx from disabled account refused: %v", err)
 	}
 
-	// EIP-7702 re-authorization signed by disabled ECDSA key must be skipped.
+	// EIP-7702 re-authorization signed by disabled ECDSA key must be skipped without changing nonce.
 	reAuth, err := s.signAuth(key, s.delegateA, nonce)
 	if err != nil {
 		return err
@@ -538,6 +744,10 @@ func (s *Scenario) caseLifecycle(ctx context.Context, run *caseRun) error {
 
 	code, err = run.client.GetCodeAt(ctx, account)
 	run.expect("disabled ECDSA key cannot authorize EIP-7702 redelegation", err == nil && bytes.Equal(code, disabledB), "code %x err %v", code, err)
+
+	nonceAfter, err := run.client.GetNonceAt(ctx, account, nil)
+	run.expect("skipped EIP-7702 re-authorization leaves disabled account nonce unchanged",
+		err == nil && nonceAfter == nonce, "nonce before %d after %d err %v", nonce, nonceAfter, err)
 
 	// Rotate delegate from code after ECDSA is disabled (delegateB -> delegateA).
 	if _, err := run.send(ctx, &account, nil, setSelfDelegateCalldata(s.delegateA), nil); err != nil {
@@ -595,6 +805,10 @@ func (s *Scenario) caseDeferredAndLastWins(ctx context.Context, run *caseRun) er
 	run.expect("same-tx 7702 bootstrap + last-write-wins commits 0xef0101 || delegateA",
 		err == nil && bytes.Equal(code, disabledA), "code %x err %v", code, err)
 
+	if err := s.expectCodeInspection(ctx, run, account, disabledA, "last-write-wins 0xef0101 || delegateA"); err != nil {
+		return err
+	}
+
 	// Next tx: SETSELFDELEGATE(delegateB) followed by SETSELFDELEGATE(address(0)).
 	// Zero address must push 0 without clearing the earlier pending delegateB.
 	if _, err := run.send(ctx, &account, nil, setTwiceCalldata(s.delegateB, common.Address{}), nil); err != nil {
@@ -612,6 +826,10 @@ func (s *Scenario) caseDeferredAndLastWins(ctx context.Context, run *caseRun) er
 	code, err = run.client.GetCodeAt(ctx, account)
 	run.expect("SETSELFDELEGATE(0) preserves earlier pending delegateB",
 		err == nil && bytes.Equal(code, disabledB), "code %x err %v", code, err)
+
+	if err := s.expectCodeInspection(ctx, run, account, disabledB, "zero-trailing 0xef0101 || delegateB"); err != nil {
+		return err
+	}
 
 	out, err := s.call(ctx, run.client, account, pingCalldata())
 	run.expect("delegateB executes after zero-trailing rotation", err == nil && word(out) == uint64(delegateTagB), "got %x err %v", out, err)
@@ -673,7 +891,12 @@ func (s *Scenario) caseSelfRetireECDSA(ctx context.Context, run *caseRun) error 
 	}
 
 	err = run.client.SendRawTransaction(ctx, rawECDSA)
-	run.expect("subsequent ECDSA tx after self-retirement is refused", err != nil, "node accepted post-retirement ECDSA tx")
+	rejected, abortErr := isProtocolRejection(ctx, err)
+	if abortErr != nil {
+		return abortErr
+	}
+
+	run.expect("subsequent ECDSA tx after self-retirement is refused", rejected, "node accepted post-retirement ECDSA tx")
 
 	if err != nil {
 		run.logger.Debugf("post-retirement ECDSA tx refused: %v", err)
@@ -682,8 +905,8 @@ func (s *Scenario) caseSelfRetireECDSA(ctx context.Context, run *caseRun) error 
 	return nil
 }
 
-// caseEcrecoverRestriction focuses on EIP-8151 ecRecover code checks and gas pricing
-// across empty, 0xef0100-delegated, and 0xef0101-disabled account states.
+// caseEcrecoverRestriction focuses on EIP-8151 + EIP-8038 ecRecover code checks and exact
+// cold/warm gas boundaries across empty, 0xef0100-delegated, and 0xef0101-disabled states.
 func (s *Scenario) caseEcrecoverRestriction(ctx context.Context, run *caseRun) error {
 	if err := run.ready(); err != nil {
 		return err
@@ -702,14 +925,10 @@ func (s *Scenario) caseEcrecoverRestriction(ctx context.Context, run *caseRun) e
 		return err
 	}
 
-	// Empty account: 3000 gas -> OOG; 10000 gas -> recovered address.
-	res, err := s.probeEcrecover(ctx, run.client, 3_000, validInput)
-	run.expect("empty EOA: ecRecover(3000 gas) halts OOG", err == nil && res.success == 0, "res %+v err %v", res, err)
-
-	res, err = s.probeEcrecover(ctx, run.client, 10_000, validInput)
-	run.expect("empty EOA: ecRecover(10000 gas) returns address",
-		err == nil && res.success == 1 && res.returnSize == 32 && bytes.Equal(res.recovered, paddedAccount),
-		"res %+v err %v", res, err)
+	// Empty account: cold 6099 OOG / 6100 OK, warm 3199 OOG / 3200 OK.
+	if err := s.expectEcrecoverGasBoundaries(ctx, run, validInput, paddedAccount, "empty EOA"); err != nil {
+		return err
+	}
 
 	// Delegate via EIP-7702 to delegateA (0xef0100).
 	auth, err := s.signAuth(key, s.delegateA, 0)
@@ -721,26 +940,18 @@ func (s *Scenario) caseEcrecoverRestriction(ctx context.Context, run *caseRun) e
 		return err
 	}
 
-	res, err = s.probeEcrecover(ctx, run.client, 3_000, validInput)
-	run.expect("0xef0100 EOA: ecRecover(3000 gas) halts OOG", err == nil && res.success == 0, "res %+v err %v", res, err)
-
-	res, err = s.probeEcrecover(ctx, run.client, 10_000, validInput)
-	run.expect("0xef0100 EOA: ecRecover(10000 gas) returns address",
-		err == nil && res.success == 1 && res.returnSize == 32 && bytes.Equal(res.recovered, paddedAccount),
-		"res %+v err %v", res, err)
+	if err := s.expectEcrecoverGasBoundaries(ctx, run, validInput, paddedAccount, "0xef0100 EOA"); err != nil {
+		return err
+	}
 
 	// Transition to 0xef0101 || delegateA via SETSELFDELEGATE.
 	if _, err := run.send(ctx, &account, nil, setSelfDelegateCalldata(s.delegateA), nil); err != nil {
 		return err
 	}
 
-	res, err = s.probeEcrecover(ctx, run.client, 3_000, validInput)
-	run.expect("0xef0101 account: ecRecover(3000 gas) still halts OOG before code rejection",
-		err == nil && res.success == 0, "res %+v err %v", res, err)
-
-	res, err = s.probeEcrecover(ctx, run.client, 10_000, validInput)
-	run.expect("0xef0101 account: ecRecover(10000 gas) succeeds with empty output",
-		err == nil && res.success == 1 && res.returnSize == 0, "res %+v err %v", res, err)
+	if err := s.expectEcrecoverGasBoundaries(ctx, run, validInput, nil, "0xef0101 account"); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -748,8 +959,11 @@ func (s *Scenario) caseEcrecoverRestriction(ctx context.Context, run *caseRun) e
 // caseFrameRotate verifies EIP-7851 with EIP-8141 frame transactions:
 //   - An EOA delegates to delegateA, stores a P-256 signer key, and disables ECDSA.
 //   - A P-256 authenticated frame transaction executes SETSELFDELEGATE(delegateB) in
-//     frame 2, and frame 3 asserts delegateB's tag (2), confirming per-frame deferred
-//     delegation commit under EIP-7851.
+//     frame 2, and frame 3 asserts and records delegateB's tag (2) in slot 6, confirming
+//     per-frame deferred delegation commit under EIP-7851 even if a client omits per-frame
+//     receipt extras.
+//   - A subsequent P-256 frame transaction attempting SETSELFDELEGATE inside its read-only
+//     VERIFY frame is rejected.
 func (s *Scenario) caseFrameRotate(ctx context.Context, run *caseRun) error {
 	if err := run.ready(); err != nil {
 		return err
@@ -796,18 +1010,14 @@ func (s *Scenario) caseFrameRotate(ctx context.Context, run *caseRun) error {
 		return err
 	}
 
-	tx, raw, err := buildRotateFrameTx(s.support.Extensions, s.walletPool.GetChainId(), account, nonce, p256Key, s.delegateB, delegateTagB, feeCap, tipCap)
+	tx, raw, err := buildRotateFrameTx(s.extensions, s.walletPool.GetChainId(), account, nonce, p256Key, s.delegateB, delegateTagB, feeCap, tipCap)
 	if err != nil {
 		return err
 	}
 
-	if err := run.client.SendRawTransaction(ctx, raw); err != nil {
+	receipt, err := s.sendRawAndAwait(ctx, run.client, tx, raw)
+	if err != nil {
 		return fmt.Errorf("sending P-256 rotate frame tx: %w", err)
-	}
-
-	receipt, err := s.awaitReceipt(ctx, run.client, tx.Hash())
-	if err != nil {
-		return err
 	}
 
 	if err := s.awaitBlock(ctx, run.client, receipt.BlockNumber.Uint64()); err != nil {
@@ -816,9 +1026,12 @@ func (s *Scenario) caseFrameRotate(ctx context.Context, run *caseRun) error {
 
 	run.expect("P-256 frame tx lands after ECDSA retirement", receipt.Status == txtypes.ReceiptStatusSuccessful, "receipt %s", receiptStatus(receipt))
 
-	extra := receipt.FrameExtra()
-	run.expect("frame tx receipt includes per-frame statuses", extra != nil && len(extra.Frames) == 4, "extra %+v", extra)
+	verifiedTag, err := run.client.GetStorageAt(ctx, account, slotKey(slotVerifiedTag))
+	run.expect("frame 3 recorded delegateB tag on-chain immediately after frame 2 SETSELFDELEGATE",
+		err == nil && verifiedTag == slotKey(uint64(delegateTagB)),
+		"slot6 %s err %v", verifiedTag, err)
 
+	extra := receipt.FrameExtra()
 	if extra != nil && len(extra.Frames) == 4 {
 		allOK := true
 		for _, fr := range extra.Frames {
@@ -827,7 +1040,7 @@ func (s *Scenario) caseFrameRotate(ctx context.Context, run *caseRun) error {
 			}
 		}
 
-		run.expect("frame 3 runs newly committed delegateB immediately after frame 2 SETSELFDELEGATE",
+		run.expect("frame tx receipt reports all 4 frames succeeded",
 			allOK && extra.Frames[3].Status == txtypes.FrameStatusSuccess,
 			"frame statuses: %+v", extra.Frames)
 	}
@@ -836,6 +1049,25 @@ func (s *Scenario) caseFrameRotate(ctx context.Context, run *caseRun) error {
 
 	code, err := run.client.GetCodeAt(ctx, account)
 	run.expect("frame tx rotated account to 0xef0101 || delegateB", err == nil && bytes.Equal(code, disabledB), "code %x err %v", code, err)
+
+	// Negative check: SETSELFDELEGATE inside an EIP-8141 VERIFY frame (static context) must
+	// halt and cause the transaction to be rejected.
+	_, verifyRaw, err := buildVerifySetSelfDelegateFrameTx(s.extensions, s.walletPool.GetChainId(), account, nonce+1, p256Key, s.delegateA, feeCap, tipCap)
+	if err != nil {
+		return err
+	}
+
+	err = run.client.SendRawTransaction(ctx, verifyRaw)
+	rejected, abortErr := isProtocolRejection(ctx, err)
+	if abortErr != nil {
+		return abortErr
+	}
+
+	run.expect("SETSELFDELEGATE inside EIP-8141 VERIFY frame is rejected", rejected, "node accepted VERIFY frame executing SETSELFDELEGATE")
+
+	if err != nil {
+		run.logger.Debugf("VERIFY frame SETSELFDELEGATE rejected: %v", err)
+	}
 
 	return nil
 }
@@ -871,18 +1103,14 @@ func (s *Scenario) casePureEcrecoverHalt(ctx context.Context, run *caseRun) erro
 	}
 
 	// Control: pure-context STATICCALL to IDENTITY (0x04) must succeed.
-	ctrlTx, ctrlRaw, err := buildPureVerifierFrameTx(s.support.Extensions, s.walletPool.GetChainId(), key, nonce, s.pureIdentityVerifier, run.wallet.GetAddress(), feeCap, tipCap)
+	ctrlTx, ctrlRaw, err := buildPureVerifierFrameTx(s.extensions, s.walletPool.GetChainId(), key, nonce, s.pureIdentityVerifier, run.wallet.GetAddress(), feeCap, tipCap)
 	if err != nil {
 		return err
 	}
 
-	if err := run.client.SendRawTransaction(ctx, ctrlRaw); err != nil {
+	receipt, err := s.sendRawAndAwait(ctx, run.client, ctrlTx, ctrlRaw)
+	if err != nil {
 		return fmt.Errorf("sending pure identity control frame tx: %w", err)
-	}
-
-	receipt, err := s.awaitReceipt(ctx, run.client, ctrlTx.Hash())
-	if err != nil {
-		return err
 	}
 
 	if err := s.awaitBlock(ctx, run.client, receipt.BlockNumber.Uint64()); err != nil {
@@ -893,14 +1121,19 @@ func (s *Scenario) casePureEcrecoverHalt(ctx context.Context, run *caseRun) erro
 		receipt.Status == txtypes.ReceiptStatusSuccessful, "receipt %s", receiptStatus(receipt))
 
 	// Target: pure-context STATICCALL to ecRecover (0x01) must halt and be rejected.
-	_, haltRaw, err := buildPureVerifierFrameTx(s.support.Extensions, s.walletPool.GetChainId(), key, nonce+1, s.pureEcrecoverVerifier, run.wallet.GetAddress(), feeCap, tipCap)
+	_, haltRaw, err := buildPureVerifierFrameTx(s.extensions, s.walletPool.GetChainId(), key, nonce+1, s.pureEcrecoverVerifier, run.wallet.GetAddress(), feeCap, tipCap)
 	if err != nil {
 		return err
 	}
 
 	err = run.client.SendRawTransaction(ctx, haltRaw)
+	rejected, abortErr := isProtocolRejection(ctx, err)
+	if abortErr != nil {
+		return abortErr
+	}
+
 	run.expect("pure-context PROOF frame STATICCALL to ecRecover (0x01) is rejected",
-		err != nil, "node accepted pure-context STATICCALL to ecRecover")
+		rejected, "node accepted pure-context STATICCALL to ecRecover")
 
 	if err != nil {
 		run.logger.Debugf("pure-context ecRecover frame tx rejected: %v", err)
