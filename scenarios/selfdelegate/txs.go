@@ -36,7 +36,7 @@ const (
 	setCodeLegacyEmptyMinGas = 100_000
 	setCodeLegacyCallMinGas  = 300_000
 	txReceiptAwait           = 3 * time.Minute
-	sweepTimeout             = 30 * time.Second
+	sweepTimeout             = 90 * time.Second
 )
 
 // setCodeGasFloor returns a safe minimum gas limit for an EIP-7702 SetCode transaction
@@ -232,7 +232,7 @@ func (s *Scenario) sweepEOABalance(ctx context.Context, client *spamoor.Client, 
 		return
 	}
 
-	nonce, err := client.GetNonceAt(sweepCtx, account, nil)
+	nonce, err := client.GetPendingNonceAt(sweepCtx, account)
 	if err != nil {
 		return
 	}
@@ -249,6 +249,34 @@ func (s *Scenario) sweepEOABalance(ctx context.Context, client *spamoor.Client, 
 	}
 }
 
+// finalizeFrameTx signs, locally validates, and network-encodes an EIP-8141 frame transaction.
+func finalizeFrameTx(frameTx *txtypes.FrameTx, sign func(*txtypes.FrameTx) error) (*txtypes.Transaction, []byte, error) {
+	if err := sign(frameTx); err != nil {
+		return nil, nil, err
+	}
+
+	if err := frameTx.ValidatePayload(); err != nil {
+		return nil, nil, fmt.Errorf("validating frame tx payload: %w", err)
+	}
+
+	if err := frameTx.VerifyProofs(); err != nil {
+		return nil, nil, fmt.Errorf("verifying frame tx proofs: %w", err)
+	}
+
+	if err := frameTx.ValidateMempoolPrefix(); err != nil {
+		return nil, nil, fmt.Errorf("validating frame tx mempool prefix: %w", err)
+	}
+
+	tx := txtypes.NewTx(frameTx)
+
+	raw, err := tx.MarshalNetwork()
+	if err != nil {
+		return nil, nil, fmt.Errorf("encoding frame tx: %w", err)
+	}
+
+	return tx, raw, nil
+}
+
 // buildRotateFrameTx builds a signed EIP-8141 frame transaction authenticated by a
 // P-256 PROOF frame that:
 //   - Frame 0 (PROOF): P256Verifier proof over the canonical signature hash
@@ -262,13 +290,12 @@ func buildRotateFrameTx(
 	sender common.Address,
 	nonce uint64,
 	p256Key *ecdsa.PrivateKey,
+	p256Signer common.Hash,
 	newDelegate common.Address,
 	expectedTag byte,
 	feeCap, tipCap *uint256.Int,
 ) (*txtypes.Transaction, []byte, error) {
-	signer := common.BytesToHash(txtypes.P256Signer(p256Key.X, p256Key.Y).Bytes())
-
-	proof, err := txtypes.ProtocolProofFrame(txtypes.P256Verifier, signer, common.Hash{}, false)
+	proof, err := txtypes.ProtocolProofFrame(txtypes.P256Verifier, p256Signer, common.Hash{}, false)
 	if err != nil {
 		return nil, nil, fmt.Errorf("building P-256 proof frame: %w", err)
 	}
@@ -292,30 +319,13 @@ func buildRotateFrameTx(
 		[]*txtypes.Frame{proof, verify, rotate, checkTag},
 	)
 
-	if err := frameTx.SignProofP256(0, p256Key); err != nil {
-		return nil, nil, fmt.Errorf("signing P-256 proof: %w", err)
-	}
+	return finalizeFrameTx(frameTx, func(ft *txtypes.FrameTx) error {
+		if err := ft.SignProofP256(0, p256Key); err != nil {
+			return fmt.Errorf("signing P-256 proof: %w", err)
+		}
 
-	if err := frameTx.ValidatePayload(); err != nil {
-		return nil, nil, fmt.Errorf("validating frame tx payload: %w", err)
-	}
-
-	if err := frameTx.VerifyProofs(); err != nil {
-		return nil, nil, fmt.Errorf("verifying frame tx proofs: %w", err)
-	}
-
-	if err := frameTx.ValidateMempoolPrefix(); err != nil {
-		return nil, nil, fmt.Errorf("validating frame tx mempool prefix: %w", err)
-	}
-
-	tx := txtypes.NewTx(frameTx)
-
-	raw, err := tx.MarshalNetwork()
-	if err != nil {
-		return nil, nil, fmt.Errorf("encoding frame tx: %w", err)
-	}
-
-	return tx, raw, nil
+		return nil
+	})
 }
 
 // buildVerifySetSelfDelegateFrameTx builds a signed EIP-8141 frame transaction whose
@@ -329,12 +339,11 @@ func buildVerifySetSelfDelegateFrameTx(
 	sender common.Address,
 	nonce uint64,
 	p256Key *ecdsa.PrivateKey,
+	p256Signer common.Hash,
 	target common.Address,
 	feeCap, tipCap *uint256.Int,
 ) (*txtypes.Transaction, []byte, error) {
-	signer := common.BytesToHash(txtypes.P256Signer(p256Key.X, p256Key.Y).Bytes())
-
-	proof, err := txtypes.ProtocolProofFrame(txtypes.P256Verifier, signer, common.Hash{}, false)
+	proof, err := txtypes.ProtocolProofFrame(txtypes.P256Verifier, p256Signer, common.Hash{}, false)
 	if err != nil {
 		return nil, nil, fmt.Errorf("building P-256 proof frame: %w", err)
 	}
@@ -352,34 +361,17 @@ func buildVerifySetSelfDelegateFrameTx(
 		[]*txtypes.Frame{proof, verify, noop},
 	)
 
-	if err := frameTx.SignProofP256(0, p256Key); err != nil {
-		return nil, nil, fmt.Errorf("signing P-256 proof: %w", err)
-	}
+	return finalizeFrameTx(frameTx, func(ft *txtypes.FrameTx) error {
+		if err := ft.SignProofP256(0, p256Key); err != nil {
+			return fmt.Errorf("signing P-256 proof: %w", err)
+		}
 
-	if err := frameTx.ValidatePayload(); err != nil {
-		return nil, nil, fmt.Errorf("validating frame tx payload: %w", err)
-	}
-
-	if err := frameTx.VerifyProofs(); err != nil {
-		return nil, nil, fmt.Errorf("verifying frame tx proofs: %w", err)
-	}
-
-	if err := frameTx.ValidateMempoolPrefix(); err != nil {
-		return nil, nil, fmt.Errorf("validating frame tx mempool prefix: %w", err)
-	}
-
-	tx := txtypes.NewTx(frameTx)
-
-	raw, err := tx.MarshalNetwork()
-	if err != nil {
-		return nil, nil, fmt.Errorf("encoding frame tx: %w", err)
-	}
-
-	return tx, raw, nil
+		return nil
+	})
 }
 
 // buildPureVerifierFrameTx builds a signed EIP-8141 frame transaction for an empty-code
-// EOA that leads with a contract-verifier PROOF frame (testing EELS #4140 pure-context
+// EOA that leads with a contract-verifier PROOF frame (testing EIP-8151 pure-context
 // STATICCALL rules) followed by a standard secp256k1 PROOF, default-code VERIFY, and a
 // 1-wei transfer SENDER frame.
 func buildPureVerifierFrameTx(
@@ -407,30 +399,13 @@ func buildPureVerifierFrameTx(
 		[]*txtypes.Frame{contractProof, ecdsaProof, verify, transfer},
 	)
 
-	if err := frameTx.SignProof(1, senderKey); err != nil {
-		return nil, nil, fmt.Errorf("signing secp256k1 proof: %w", err)
-	}
+	return finalizeFrameTx(frameTx, func(ft *txtypes.FrameTx) error {
+		if err := ft.SignProof(1, senderKey); err != nil {
+			return fmt.Errorf("signing secp256k1 proof: %w", err)
+		}
 
-	if err := frameTx.ValidatePayload(); err != nil {
-		return nil, nil, fmt.Errorf("validating frame tx payload: %w", err)
-	}
-
-	if err := frameTx.VerifyProofs(); err != nil {
-		return nil, nil, fmt.Errorf("verifying frame tx proofs: %w", err)
-	}
-
-	if err := frameTx.ValidateMempoolPrefix(); err != nil {
-		return nil, nil, fmt.Errorf("validating frame tx mempool prefix: %w", err)
-	}
-
-	tx := txtypes.NewTx(frameTx)
-
-	raw, err := tx.MarshalNetwork()
-	if err != nil {
-		return nil, nil, fmt.Errorf("encoding frame tx: %w", err)
-	}
-
-	return tx, raw, nil
+		return nil
+	})
 }
 
 // sendRawAndAwait submits a raw signed transaction from an unregistered throwaway key
@@ -443,34 +418,22 @@ func (s *Scenario) sendRawAndAwait(ctx context.Context, client *spamoor.Client, 
 	receiptCh := make(chan *txtypes.Receipt, 1)
 	txHash := tx.Hash()
 
-	var txpool *spamoor.TxPool
-	if s.walletPool != nil {
-		txpool = s.walletPool.GetTxPool()
-	}
+	s.walletPool.GetTxPool().WatchTransaction(watchCtx, txHash, func(_ *txtypes.Transaction, receipt *txtypes.Receipt) {
+		if receipt == nil {
+			return
+		}
 
-	if txpool != nil {
-		txpool.WatchTransaction(watchCtx, txHash, func(_ *txtypes.Transaction, receipt *txtypes.Receipt) {
-			if receipt == nil {
-				return
-			}
-
-			select {
-			case receiptCh <- receipt:
-			default:
-			}
-		})
-	}
+		select {
+		case receiptCh <- receipt:
+		default:
+		}
+	})
 
 	if err := client.SendRawTransaction(watchCtx, raw); err != nil {
 		return nil, err
 	}
 
-	fallbackInterval := s.slotDuration()
-	if txpool == nil {
-		fallbackInterval = 2 * time.Second
-	}
-
-	ticker := time.NewTicker(fallbackInterval)
+	ticker := time.NewTicker(s.slotDuration())
 	defer ticker.Stop()
 
 	for {

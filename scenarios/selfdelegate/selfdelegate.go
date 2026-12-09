@@ -177,35 +177,37 @@ func (s *Scenario) Init(options *scenario.Options) error {
 		return fmt.Errorf("neither total count nor throughput limit set, must define at least one of them (see --help for list of all flags)")
 	}
 
-	cases, names, requiresFrame, err := selectCases(s, s.options.Cases)
+	selected, err := selectCases(s, s.options.Cases)
 	if err != nil {
 		return err
 	}
 
-	s.cases = cases
-	s.caseNames = names
-	s.requiresFrame = requiresFrame
-
-	if s.walletPool != nil {
-		switch {
-		case s.options.MaxWallets > 0:
-			s.walletPool.SetWalletCount(s.options.MaxWallets)
-		case s.options.TotalCount > 0:
-			s.walletPool.SetWalletCount(min(max(s.options.TotalCount/10, 4), 200))
-		default:
-			s.walletPool.SetWalletCount(min(max(s.options.Throughput*3, 4), 200))
-		}
-
-		refillAmount, refillBalance := walletRefillAmounts(s.options.FundAmount)
-		s.walletPool.SetRefillAmount(refillAmount)
-		s.walletPool.SetRefillBalance(refillBalance)
-
-		s.walletPool.AddWellKnownWallet(&spamoor.WellKnownWalletConfig{
-			Name:          "selfdelegate-deployer",
-			RefillAmount:  utils.EtherToWei(uint256.NewInt(5)),
-			RefillBalance: utils.EtherToWei(uint256.NewInt(2)),
-		})
+	if selected.requiresFunding && s.options.FundAmount == 0 {
+		return fmt.Errorf("fund_amount must be > 0 for selected cases (%s)", strings.Join(selected.names, ", "))
 	}
+
+	s.cases = selected.fns
+	s.caseNames = selected.names
+	s.requiresFrame = selected.requiresFrame
+
+	switch {
+	case s.options.MaxWallets > 0:
+		s.walletPool.SetWalletCount(s.options.MaxWallets)
+	case s.options.TotalCount > 0:
+		s.walletPool.SetWalletCount(min(max(s.options.TotalCount/10, 4), 200))
+	default:
+		s.walletPool.SetWalletCount(min(max(s.options.Throughput*3, 4), 200))
+	}
+
+	refillAmount, refillBalance := walletRefillAmounts(s.options.FundAmount)
+	s.walletPool.SetRefillAmount(refillAmount)
+	s.walletPool.SetRefillBalance(refillBalance)
+
+	s.walletPool.AddWellKnownWallet(&spamoor.WellKnownWalletConfig{
+		Name:          "selfdelegate-deployer",
+		RefillAmount:  utils.EtherToWei(uint256.NewInt(5)),
+		RefillBalance: utils.EtherToWei(uint256.NewInt(2)),
+	})
 
 	return nil
 }
@@ -213,14 +215,7 @@ func (s *Scenario) Init(options *scenario.Options) error {
 // checkFrameTxSupport verifies the chain supports Amsterdam (EIP-8037) gas accounting and
 // EIP-8141 frame transactions, and resolves the active frame envelope.
 func (s *Scenario) checkFrameTxSupport(ctx context.Context) error {
-	var txpool *spamoor.TxPool
-	if s.walletPool != nil {
-		txpool = s.walletPool.GetTxPool()
-	}
-
-	if txpool == nil {
-		return fmt.Errorf("the scenario has no transaction pool")
-	}
+	txpool := s.walletPool.GetTxPool()
 
 	if !txpool.IsAmsterdam() {
 		return fmt.Errorf("frame transactions need the Amsterdam (EIP-8037) gas model, but --pre-amsterdam-fee-model is set")
@@ -353,11 +348,9 @@ func (s *Scenario) acquireWallet(ctx context.Context, txIdx uint64) (func(), err
 }
 
 func (s *Scenario) slotDuration() time.Duration {
-	if s.walletPool != nil {
-		if txpool := s.walletPool.GetTxPool(); txpool != nil {
-			if d := txpool.GetSlotDuration(); d > 0 {
-				return d
-			}
+	if txpool := s.walletPool.GetTxPool(); txpool != nil {
+		if d := txpool.GetSlotDuration(); d > 0 {
+			return d
 		}
 	}
 
@@ -459,7 +452,6 @@ func (s *Scenario) deployFixtures(ctx context.Context) error {
 	var lastBlock uint64
 
 	factory := s.walletPool.GetDeploymentFactory()
-	txpool := s.walletPool.GetTxPool()
 
 	for _, fixture := range fixtures {
 		salt := fixtureSalt(fixture.name)
@@ -476,18 +468,12 @@ func (s *Scenario) deployFixtures(ctx context.Context) error {
 			continue
 		}
 
-		receipt, err := txpool.SendAndAwaitTransaction(ctx, deployer, tx, &spamoor.SendTransactionOptions{
-			Client:      client,
-			ClientGroup: s.options.ClientGroup,
-			Rebroadcast: s.options.Rebroadcast > 0,
-		})
+		receipt, err := s.sendAndAwait(ctx, client, deployer, tx)
 		if err != nil {
-			deployer.MarkSkippedNonce(tx.Nonce())
-
 			return fmt.Errorf("deploying %s: %w", fixture.name, err)
 		}
 
-		if receipt == nil || receipt.Status != txtypes.ReceiptStatusSuccessful {
+		if receipt.Status != txtypes.ReceiptStatusSuccessful {
 			return fmt.Errorf("deploying %s reverted (tx %s)", fixture.name, tx.Hash().Hex())
 		}
 
@@ -556,7 +542,7 @@ func (s *Scenario) awaitActivation(ctx context.Context) error {
 		}
 
 		out, err := s.call(ctx, client, s.probeEOA, setSelfDelegateReturnCalldata(s.delegateB))
-		if err == nil && word(out) == 1 && s.awaitBlock(ctx, client, s.fixtureBlock) == nil {
+		if err == nil && wordEq(out, 1) && s.awaitBlock(ctx, client, s.fixtureBlock) == nil {
 			if waiting {
 				s.logger.Infof("SETSELFDELEGATE (0x%02x) is active", s.opcode)
 			}

@@ -51,9 +51,10 @@ Once active, it runs one-time precondition checks:
 | Warm `ecRecover` with `3199` / `3200` gas on valid empty-EOA signature | `3199` halts OOG; `3200` returns the address |
 | `ecRecover` with `3000` gas on invalid signature | succeeds with empty output |
 
-Each case then runs as one unit of throughput on a serialized child wallet, verifies post-transaction
-state from the node that confirmed its transactions, and sweeps leftover funds back to the child
-wallet (using a bounded cleanup context so shutdown does not strand ETH):
+Each case then runs as one unit of throughput on a serialized child wallet, waits for the case's
+selected client to reach the transaction's inclusion block (`awaitBlock`) before verifying
+post-transaction state, and sweeps leftover funds back to the child wallet (using a bounded cleanup
+context so shutdown does not strand ETH):
 
 | Case | What it checks |
 |---|---|

@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"encoding/binary"
 	"errors"
 	"fmt"
-	"math/big"
 	"strings"
 	"time"
 
@@ -26,18 +26,26 @@ import (
 type caseFn func(ctx context.Context, run *caseRun) error
 
 type caseSpec struct {
-	name          string
-	requiresFrame bool
-	fn            func(s *Scenario) caseFn
+	name            string
+	requiresFrame   bool
+	requiresFunding bool
+	fn              func(s *Scenario) caseFn
 }
 
 var caseTable = []caseSpec{
-	{name: "lifecycle", requiresFrame: false, fn: func(s *Scenario) caseFn { return s.caseLifecycle }},
-	{name: "deferred-and-last-wins", requiresFrame: false, fn: func(s *Scenario) caseFn { return s.caseDeferredAndLastWins }},
-	{name: "self-retire-ecdsa", requiresFrame: false, fn: func(s *Scenario) caseFn { return s.caseSelfRetireECDSA }},
-	{name: "ecrecover-restriction", requiresFrame: false, fn: func(s *Scenario) caseFn { return s.caseEcrecoverRestriction }},
-	{name: "frame-rotate", requiresFrame: true, fn: func(s *Scenario) caseFn { return s.caseFrameRotate }},
-	{name: "pure-ecrecover-halt", requiresFrame: true, fn: func(s *Scenario) caseFn { return s.casePureEcrecoverHalt }},
+	{name: "lifecycle", requiresFrame: false, requiresFunding: true, fn: func(s *Scenario) caseFn { return s.caseLifecycle }},
+	{name: "deferred-and-last-wins", requiresFrame: false, requiresFunding: false, fn: func(s *Scenario) caseFn { return s.caseDeferredAndLastWins }},
+	{name: "self-retire-ecdsa", requiresFrame: false, requiresFunding: true, fn: func(s *Scenario) caseFn { return s.caseSelfRetireECDSA }},
+	{name: "ecrecover-restriction", requiresFrame: false, requiresFunding: false, fn: func(s *Scenario) caseFn { return s.caseEcrecoverRestriction }},
+	{name: "frame-rotate", requiresFrame: true, requiresFunding: true, fn: func(s *Scenario) caseFn { return s.caseFrameRotate }},
+	{name: "pure-ecrecover-halt", requiresFrame: true, requiresFunding: true, fn: func(s *Scenario) caseFn { return s.casePureEcrecoverHalt }},
+}
+
+type selectedCases struct {
+	fns             []caseFn
+	names           []string
+	requiresFrame   bool
+	requiresFunding bool
 }
 
 func allCaseNames() []string {
@@ -49,7 +57,7 @@ func allCaseNames() []string {
 	return names
 }
 
-func selectCases(s *Scenario, spec string) ([]caseFn, []string, bool, error) {
+func selectCases(s *Scenario, spec string) (selectedCases, error) {
 	want := map[string]bool{}
 	if spec != "" && spec != "all" {
 		for _, name := range strings.Split(spec, ",") {
@@ -60,11 +68,7 @@ func selectCases(s *Scenario, spec string) ([]caseFn, []string, bool, error) {
 		}
 	}
 
-	var (
-		fns           []caseFn
-		names         []string
-		requiresFrame bool
-	)
+	var sel selectedCases
 
 	filter := len(want) > 0
 
@@ -74,23 +78,27 @@ func selectCases(s *Scenario, spec string) ([]caseFn, []string, bool, error) {
 		}
 
 		delete(want, c.name)
-		fns = append(fns, c.fn(s))
-		names = append(names, c.name)
+		sel.fns = append(sel.fns, c.fn(s))
+		sel.names = append(sel.names, c.name)
 
 		if c.requiresFrame {
-			requiresFrame = true
+			sel.requiresFrame = true
+		}
+
+		if c.requiresFunding {
+			sel.requiresFunding = true
 		}
 	}
 
 	for name := range want {
-		return nil, nil, false, fmt.Errorf("unknown case %q (known: %s)", name, strings.Join(allCaseNames(), ", "))
+		return selectedCases{}, fmt.Errorf("unknown case %q (known: %s)", name, strings.Join(allCaseNames(), ", "))
 	}
 
-	if len(fns) == 0 {
-		return nil, nil, false, fmt.Errorf("no cases selected (known: %s)", strings.Join(allCaseNames(), ", "))
+	if len(sel.fns) == 0 {
+		return selectedCases{}, fmt.Errorf("no cases selected (known: %s)", strings.Join(allCaseNames(), ", "))
 	}
 
-	return fns, names, requiresFrame, nil
+	return sel, nil
 }
 
 type caseRun struct {
@@ -159,9 +167,33 @@ func (r *caseRun) sweepDelegated(ctx context.Context, account common.Address) {
 	}
 }
 
-// isProtocolRejection classifies the error returned by an expected-rejected RPC call or
-// transaction submission. Context cancellation and transport/network errors abort the
-// case (abortErr != nil) rather than counting as a false-positive protocol rejection.
+// nonProtocolRejectionSubstrings lists RPC error message fragments that indicate an
+// operational, fee, balance, nonce, or RPC-layer failure rather than a protocol rule
+// rejection. Matching errors fail closed (abortErr != nil) instead of counting as a pass.
+var nonProtocolRejectionSubstrings = []string{
+	"nonce too low",
+	"insufficient funds",
+	"underpriced",
+	"already known",
+	"txpool is full",
+	"base fee",
+	"header not found",
+	"method not found",
+}
+
+func isJSONRPCProtocolErrorCode(code int) bool {
+	switch code {
+	case -32700, -32601, -32602, -32603:
+		return true
+	default:
+		return false
+	}
+}
+
+// isProtocolRejection classifies the error returned by an expected-rejected transaction
+// submission. Context cancellation, transport/network errors, and unrelated RPC errors
+// (such as nonce, fee, balance, or pool-capacity failures) abort the case (abortErr != nil)
+// rather than counting as a false-positive protocol rejection.
 func isProtocolRejection(ctx context.Context, err error) (rejected bool, abortErr error) {
 	if ctx.Err() != nil {
 		return false, ctx.Err()
@@ -173,6 +205,35 @@ func isProtocolRejection(ctx context.Context, err error) (rejected bool, abortEr
 
 	var rpcErr rpc.Error
 	if !errors.As(err, &rpcErr) {
+		return false, err
+	}
+
+	if rpcErr.ErrorCode() == -32601 || rpcErr.ErrorCode() == -32700 {
+		return false, err
+	}
+
+	lower := strings.ToLower(err.Error())
+	for _, sub := range nonProtocolRejectionSubstrings {
+		if strings.Contains(lower, sub) {
+			return false, err
+		}
+	}
+
+	return true, nil
+}
+
+// isCallHaltRejection classifies the error returned by an eth_call expected to halt
+// exceptionally. In addition to isProtocolRejection checks, it fails closed on JSON-RPC
+// protocol/internal error codes (-32700, -32601, -32602, -32603) that do not represent
+// an EVM execution halt.
+func isCallHaltRejection(ctx context.Context, err error) (rejected bool, abortErr error) {
+	rejected, abortErr = isProtocolRejection(ctx, err)
+	if !rejected || abortErr != nil {
+		return rejected, abortErr
+	}
+
+	var rpcErr rpc.Error
+	if errors.As(err, &rpcErr) && isJSONRPCProtocolErrorCode(rpcErr.ErrorCode()) {
 		return false, err
 	}
 
@@ -189,6 +250,52 @@ func (s *Scenario) signAuth(key *ecdsa.PrivateKey, delegate common.Address, nonc
 
 func (s *Scenario) fundAmount() *uint256.Int {
 	return new(uint256.Int).Mul(uint256.NewInt(s.options.FundAmount), uint256.NewInt(1e9))
+}
+
+// sendAndAwait submits a wallet-managed transaction and waits for its confirmation.
+// It marks the nonce as skipped only when SendTransaction itself fails before any client
+// accepts the transaction; once broadcast, cancellation or replacement leaves the nonce
+// tracked so it is never reused while an earlier transaction may still land.
+func (s *Scenario) sendAndAwait(ctx context.Context, client *spamoor.Client, wallet *spamoor.Wallet, tx *txtypes.Transaction) (*txtypes.Receipt, error) {
+	type txResult struct {
+		receipt *txtypes.Receipt
+		err     error
+	}
+
+	resultCh := make(chan txResult, 1)
+
+	err := s.walletPool.GetTxPool().SendTransaction(ctx, wallet, tx, &spamoor.SendTransactionOptions{
+		Client:      client,
+		ClientGroup: s.options.ClientGroup,
+		Rebroadcast: s.options.Rebroadcast > 0,
+		OnComplete: func(_ *txtypes.Transaction, receipt *txtypes.Receipt, err error) {
+			resultCh <- txResult{receipt: receipt, err: err}
+		},
+	})
+	if err != nil {
+		wallet.MarkSkippedNonce(tx.Nonce())
+
+		return nil, err
+	}
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-resultCh:
+		if res.err != nil {
+			return nil, res.err
+		}
+
+		if res.receipt == nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+
+			return nil, spamoor.ErrTransactionReplaced
+		}
+
+		return res.receipt, nil
+	}
 }
 
 func (s *Scenario) send(ctx context.Context, client *spamoor.Client, wallet *spamoor.Wallet, to *common.Address, value *uint256.Int, data []byte, auths []txtypes.SetCodeAuthorization) (*txtypes.Receipt, error) {
@@ -260,21 +367,9 @@ func (s *Scenario) send(ctx context.Context, client *spamoor.Client, wallet *spa
 		}
 	}
 
-	receipt, err := s.walletPool.GetTxPool().SendAndAwaitTransaction(ctx, wallet, tx, &spamoor.SendTransactionOptions{
-		Client:      client,
-		ClientGroup: s.options.ClientGroup,
-		Rebroadcast: s.options.Rebroadcast > 0,
-	})
+	receipt, err := s.sendAndAwait(ctx, client, wallet, tx)
 	if err != nil {
-		wallet.MarkSkippedNonce(tx.Nonce())
-
 		return nil, err
-	}
-
-	if receipt == nil {
-		wallet.MarkSkippedNonce(tx.Nonce())
-
-		return nil, fmt.Errorf("transaction %s was not confirmed", tx.Hash())
 	}
 
 	if receipt.Status != txtypes.ReceiptStatusSuccessful {
@@ -303,12 +398,24 @@ func (s *Scenario) call(ctx context.Context, client *spamoor.Client, to common.A
 	return client.GetEthClient().CallContract(ctx, ethereum.CallMsg{To: &to, Data: data}, nil)
 }
 
-func word(out []byte) uint64 {
+// wordEq reports whether out is a full 32-byte big-endian word equal to expected.
+func wordEq(out []byte, expected uint64) bool {
+	return len(out) == 32 && common.BytesToHash(out) == slotKey(expected)
+}
+
+// wordUint64 decodes a 32-byte big-endian word whose upper 24 bytes are zero.
+func wordUint64(out []byte) (uint64, bool) {
 	if len(out) != 32 {
-		return ^uint64(0)
+		return 0, false
 	}
 
-	return new(big.Int).SetBytes(out).Uint64()
+	for _, b := range out[:24] {
+		if b != 0 {
+			return 0, false
+		}
+	}
+
+	return binary.BigEndian.Uint64(out[24:32]), true
 }
 
 type ecrecoverProbeResult struct {
@@ -322,9 +429,15 @@ func parseEcrecoverProbe(out []byte) (ecrecoverProbeResult, bool) {
 		return ecrecoverProbeResult{}, false
 	}
 
+	success, ok1 := wordUint64(out[:32])
+	returnSize, ok2 := wordUint64(out[32:64])
+	if !ok1 || !ok2 {
+		return ecrecoverProbeResult{}, false
+	}
+
 	return ecrecoverProbeResult{
-		success:    word(out[:32]),
-		returnSize: word(out[32:64]),
+		success:    success,
+		returnSize: returnSize,
 		recovered:  out[64:96],
 	}, true
 }
@@ -354,8 +467,13 @@ func parseCodeInspection(out []byte) (codeInspection, bool) {
 		return codeInspection{}, false
 	}
 
+	size, ok := wordUint64(out[:32])
+	if !ok {
+		return codeInspection{}, false
+	}
+
 	return codeInspection{
-		size: word(out[:32]),
+		size: size,
 		hash: common.BytesToHash(out[32:64]),
 		code: out[64:87],
 	}, true
@@ -445,7 +563,7 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 
 	// 1. Calling SETSELFDELEGATE on a regular deployed contract must halt exceptionally.
 	out, err := s.call(ctx, run.client, s.delegateA, setSelfDelegateReturnCalldata(s.delegateB))
-	rejected, abortErr := isProtocolRejection(ctx, err)
+	rejected, abortErr := isCallHaltRejection(ctx, err)
 	if abortErr != nil {
 		return abortErr
 	}
@@ -458,14 +576,14 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 		return ctx.Err()
 	}
 
-	run.expect("SETSELFDELEGATE storage-free helper pushes 1 on delegated account", err == nil && word(out) == 1, "got %x err %v", out, err)
+	run.expect("SETSELFDELEGATE storage-free helper pushes 1 on delegated account", err == nil && wordEq(out, 1), "got %x err %v", out, err)
 
 	out, err = s.call(ctx, run.client, s.probeEOA, staticSelfDelegateCalldata(s.delegateB))
 	if err != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
 
-	run.expect("SETSELFDELEGATE halts in static context", err == nil && word(out) == 0, "got %x err %v", out, err)
+	run.expect("SETSELFDELEGATE halts in static context", err == nil && wordEq(out, 0), "got %x err %v", out, err)
 
 	// 3. DELEGATECALL into a helper running SETSELFDELEGATE uses the outer executing account:
 	//    succeeds on a delegated EOA (probeEOA) and halts on a regular contract (delegateA).
@@ -475,7 +593,7 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 	}
 
 	run.expect("DELEGATECALL SETSELFDELEGATE succeeds on delegated account",
-		err == nil && len(out) == 64 && word(out[:32]) == 1 && word(out[32:64]) == 1,
+		err == nil && len(out) == 64 && wordEq(out[:32], 1) && wordEq(out[32:64], 1),
 		"got %x err %v", out, err)
 
 	out, err = s.call(ctx, run.client, s.delegateA, delegatecallSetCalldata(s.delegateB, s.delegateB))
@@ -484,7 +602,7 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 	}
 
 	run.expect("DELEGATECALL SETSELFDELEGATE halts on non-delegated contract",
-		err == nil && len(out) == 64 && word(out[:32]) == 0,
+		err == nil && len(out) == 64 && wordEq(out[:32], 0),
 		"got %x err %v", out, err)
 
 	// 4. Zero address and 160-bit address masking (dirty high 96 bits).
@@ -493,7 +611,7 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 		return ctx.Err()
 	}
 
-	run.expect("SETSELFDELEGATE(0) pushes 0", err == nil && word(out) == 0, "got %x err %v", out, err)
+	run.expect("SETSELFDELEGATE(0) pushes 0", err == nil && wordEq(out, 0), "got %x err %v", out, err)
 
 	var dirtyDelegate common.Hash
 	for i := range 12 {
@@ -507,7 +625,7 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 		return ctx.Err()
 	}
 
-	run.expect("SETSELFDELEGATE masks dirty high 96 bits for non-zero target", err == nil && word(out) == 1, "got %x err %v", out, err)
+	run.expect("SETSELFDELEGATE masks dirty high 96 bits for non-zero target", err == nil && wordEq(out, 1), "got %x err %v", out, err)
 
 	var dirtyZero common.Hash
 	for i := range 12 {
@@ -519,7 +637,7 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 		return ctx.Err()
 	}
 
-	run.expect("SETSELFDELEGATE masks dirty high 96 bits to address(0) and pushes 0", err == nil && word(out) == 0, "got %x err %v", out, err)
+	run.expect("SETSELFDELEGATE masks dirty high 96 bits to address(0) and pushes 0", err == nil && wordEq(out, 0), "got %x err %v", out, err)
 
 	// 5. Account under construction must halt exceptionally.
 	initCode, err := constructionSetSelfDelegateInitCode(s.opcode, s.delegateB)
@@ -528,7 +646,7 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 	}
 
 	out, err = run.client.GetEthClient().CallContract(ctx, ethereum.CallMsg{Data: initCode}, nil)
-	rejected, abortErr = isProtocolRejection(ctx, err)
+	rejected, abortErr = isCallHaltRejection(ctx, err)
 	if abortErr != nil {
 		return abortErr
 	}
@@ -542,8 +660,9 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 		return ctx.Err()
 	}
 
-	run.expect("SETSELFDELEGATE charges 9500 regular gas", err == nil && word(out) == expectedGas,
-		"got %d (raw %x) err %v, want %d", word(out), out, err, expectedGas)
+	gotGas, gasOK := wordUint64(out)
+	run.expect("SETSELFDELEGATE charges 9500 regular gas", err == nil && wordEq(out, expectedGas),
+		"got %d (ok=%v raw=%x) err %v, want %d", gotGas, gasOK, out, err, expectedGas)
 
 	// 7. Deferred write: during the same call, EXTCODECOPY, EXTCODESIZE, EXTCODEHASH, and
 	//    re-entrant call still observe the old 0xef0100 || delegateA code.
@@ -557,10 +676,10 @@ func (s *Scenario) checkPreconditions(ctx context.Context) error {
 
 	run.expect("SETSELFDELEGATE deferred write keeps old code/size/hash visible mid-call",
 		err == nil && len(out) == 160 &&
-			word(out[:32]) == 1 &&
+			wordEq(out[:32], 1) &&
 			bytes.Equal(out[32:55], expectedOld) &&
-			word(out[64:96]) == uint64(delegateTagA) &&
-			word(out[96:128]) == uint64(len(expectedOld)) &&
+			wordEq(out[64:96], uint64(delegateTagA)) &&
+			wordEq(out[96:128], uint64(len(expectedOld))) &&
 			common.BytesToHash(out[128:160]) == expectedOldHash,
 		"got %x err %v", out, err)
 
@@ -644,7 +763,7 @@ func (s *Scenario) caseLifecycle(ctx context.Context, run *caseRun) error {
 	run.expect("EIP-7702 bootstrap writes 0xef0100 || delegateA", err == nil && bytes.Equal(code, enabledA), "code %x err %v", code, err)
 
 	out, err = s.call(ctx, run.client, account, pingCalldata())
-	run.expect("0xef0100 delegation executes delegateA", err == nil && word(out) == uint64(delegateTagA), "got %x err %v", out, err)
+	run.expect("0xef0100 delegation executes delegateA", err == nil && wordEq(out, uint64(delegateTagA)), "got %x err %v", out, err)
 
 	out, err = s.call(ctx, run.client, ecrecoverAddress, recoverInput)
 	run.expect("ecRecover permits 0xef0100 delegated account", err == nil && bytes.Equal(out, paddedAccount), "got %x err %v", out, err)
@@ -705,7 +824,7 @@ func (s *Scenario) caseLifecycle(ctx context.Context, run *caseRun) error {
 	}
 
 	out, err = s.call(ctx, run.client, account, pingCalldata())
-	run.expect("0xef0101 delegation executes delegateB", err == nil && word(out) == uint64(delegateTagB), "got %x err %v", out, err)
+	run.expect("0xef0101 delegation executes delegateB", err == nil && wordEq(out, uint64(delegateTagB)), "got %x err %v", out, err)
 
 	out, err = s.call(ctx, run.client, ecrecoverAddress, recoverInput)
 	run.expect("EIP-8151 ecRecover returns empty for 0xef0101 account", err == nil && len(out) == 0, "got %x err %v", out, err)
@@ -760,7 +879,7 @@ func (s *Scenario) caseLifecycle(ctx context.Context, run *caseRun) error {
 	run.expect("code-controlled rotation writes 0xef0101 || delegateA", err == nil && bytes.Equal(code, disabledA), "code %x err %v", code, err)
 
 	out, err = s.call(ctx, run.client, account, pingCalldata())
-	run.expect("rotated 0xef0101 delegation executes delegateA", err == nil && word(out) == uint64(delegateTagA), "got %x err %v", out, err)
+	run.expect("rotated 0xef0101 delegation executes delegateA", err == nil && wordEq(out, uint64(delegateTagA)), "got %x err %v", out, err)
 
 	out, err = s.call(ctx, run.client, ecrecoverAddress, recoverInput)
 	run.expect("EIP-8151 ecRecover still returns empty after rotation", err == nil && len(out) == 0, "got %x err %v", out, err)
@@ -832,7 +951,7 @@ func (s *Scenario) caseDeferredAndLastWins(ctx context.Context, run *caseRun) er
 	}
 
 	out, err := s.call(ctx, run.client, account, pingCalldata())
-	run.expect("delegateB executes after zero-trailing rotation", err == nil && word(out) == uint64(delegateTagB), "got %x err %v", out, err)
+	run.expect("delegateB executes after zero-trailing rotation", err == nil && wordEq(out, uint64(delegateTagB)), "got %x err %v", out, err)
 
 	return nil
 }
@@ -1010,7 +1129,7 @@ func (s *Scenario) caseFrameRotate(ctx context.Context, run *caseRun) error {
 		return err
 	}
 
-	tx, raw, err := buildRotateFrameTx(s.extensions, s.walletPool.GetChainId(), account, nonce, p256Key, s.delegateB, delegateTagB, feeCap, tipCap)
+	tx, raw, err := buildRotateFrameTx(s.extensions, s.walletPool.GetChainId(), account, nonce, p256Key, p256Signer, s.delegateB, delegateTagB, feeCap, tipCap)
 	if err != nil {
 		return err
 	}
@@ -1031,9 +1150,8 @@ func (s *Scenario) caseFrameRotate(ctx context.Context, run *caseRun) error {
 		err == nil && verifiedTag == slotKey(uint64(delegateTagB)),
 		"slot6 %s err %v", verifiedTag, err)
 
-	extra := receipt.FrameExtra()
-	if extra != nil && len(extra.Frames) == 4 {
-		allOK := true
+	if extra := receipt.FrameExtra(); extra != nil {
+		allOK := len(extra.Frames) == 4
 		for _, fr := range extra.Frames {
 			if fr.Status != txtypes.FrameStatusSuccess {
 				allOK = false
@@ -1041,8 +1159,8 @@ func (s *Scenario) caseFrameRotate(ctx context.Context, run *caseRun) error {
 		}
 
 		run.expect("frame tx receipt reports all 4 frames succeeded",
-			allOK && extra.Frames[3].Status == txtypes.FrameStatusSuccess,
-			"frame statuses: %+v", extra.Frames)
+			allOK,
+			"got %d frame receipts: %+v", len(extra.Frames), extra.Frames)
 	}
 
 	disabledB := delegationIndicator(ecdsaDisabledPrefix, s.delegateB)
@@ -1052,7 +1170,7 @@ func (s *Scenario) caseFrameRotate(ctx context.Context, run *caseRun) error {
 
 	// Negative check: SETSELFDELEGATE inside an EIP-8141 VERIFY frame (static context) must
 	// halt and cause the transaction to be rejected.
-	_, verifyRaw, err := buildVerifySetSelfDelegateFrameTx(s.extensions, s.walletPool.GetChainId(), account, nonce+1, p256Key, s.delegateA, feeCap, tipCap)
+	_, verifyRaw, err := buildVerifySetSelfDelegateFrameTx(s.extensions, s.walletPool.GetChainId(), account, nonce+1, p256Key, p256Signer, s.delegateA, feeCap, tipCap)
 	if err != nil {
 		return err
 	}
@@ -1072,9 +1190,10 @@ func (s *Scenario) caseFrameRotate(ctx context.Context, run *caseRun) error {
 	return nil
 }
 
-// casePureEcrecoverHalt exercises EELS #4140 (fbc5b8c9): in an EIP-8141 PROOF frame's
-// pure context, STATICCALL to IDENTITY (0x04) succeeds while STATICCALL to ecRecover
-// (0x01) halts exceptionally even with empty input, causing the transaction to be rejected.
+// casePureEcrecoverHalt exercises EIP-8151 (Specification / Pure-Context Restriction)
+// with EIP-8141 PROOF frames: in a PROOF frame's pure context, STATICCALL to IDENTITY
+// (0x04) succeeds while STATICCALL to ecRecover (0x01) halts exceptionally even with
+// empty input, causing the transaction to be rejected.
 func (s *Scenario) casePureEcrecoverHalt(ctx context.Context, run *caseRun) error {
 	if err := run.ready(); err != nil {
 		return err

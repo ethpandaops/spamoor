@@ -14,12 +14,12 @@ import (
 
 const (
 	// DefaultSetSelfDelegateOpcode is the provisional SETSELFDELEGATE opcode byte
-	// assigned in EELS eips/bogota/eip-7851 (eec70724), configurable via --opcode
-	// until ACDE #251 finalizes the opcode assignment.
+	// defined in EIP-7851 (Specification / Opcode), configurable via --opcode
+	// until the opcode assignment is finalized.
 	DefaultSetSelfDelegateOpcode byte = 0xa7
 
 	// SetSelfDelegateGas is the static regular execution gas cost specified in
-	// EIP-7851 (spec@2531ce09).
+	// EIP-7851 (Specification / Gas Cost).
 	SetSelfDelegateGas uint64 = 9_500
 
 	// gasProbeOverhead is the exact regular gas of the instructions bracketed between
@@ -30,10 +30,9 @@ const (
 	//   - BASE_GAS = 3000 (charged on invalid recovery with no code check)
 	//   - Cold account/code check = 3100 -> 6100 total (6099 OOG, 6100 OK)
 	//   - Warm account/code check = 200  -> 3200 total (3199 OOG, 3200 OK)
-	EcrecoverBaseGas       uint64 = 3_000
-	EcrecoverColdGas       uint64 = 6_100
-	EcrecoverWarmGas       uint64 = 3_200
-	EcrecoverSufficientGas uint64 = 10_000
+	EcrecoverBaseGas uint64 = 3_000
+	EcrecoverColdGas uint64 = 6_100
+	EcrecoverWarmGas uint64 = 3_200
 
 	// Command selectors dispatched by the delegate helper contract on byte 0 of calldata.
 	selPing        byte = 0x00

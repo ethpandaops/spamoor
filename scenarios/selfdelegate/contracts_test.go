@@ -12,6 +12,8 @@ import (
 	"github.com/holiman/uint256"
 )
 
+const ecrecoverSufficientGas uint64 = 10_000
+
 func TestParseOpcodeByte(t *testing.T) {
 	t.Parallel()
 
@@ -216,7 +218,7 @@ func TestProbeAndPureVerifiersCompileAndExecute(t *testing.T) {
 	// Execute ecRecover probe on standard EVM in both cold (warm=false) and warm (warm=true)
 	// modes: 10000/3000 gas recovers signer, 2999 gas OOGs, invalid sig returns (1, 0, 0).
 	for _, warm := range []bool{false, true} {
-		out, _, err := runtime.Execute(probeRuntime, ecrecoverProbeCalldata(EcrecoverSufficientGas, validInput, warm), &runtime.Config{GasLimit: 1_000_000})
+		out, _, err := runtime.Execute(probeRuntime, ecrecoverProbeCalldata(ecrecoverSufficientGas, validInput, warm), &runtime.Config{GasLimit: 1_000_000})
 		if err != nil {
 			t.Fatalf("ecrecoverProbe(10000, warm=%v): %v", warm, err)
 		}
@@ -300,12 +302,12 @@ func TestDelegateBytecodeRuntimeBehavior(t *testing.T) {
 
 	// Ping returns delegateTagA / delegateTagB.
 	out, _, err = runtime.Execute(runtimeA, pingCalldata(), &runtime.Config{GasLimit: 1_000_000})
-	if err != nil || word(out) != uint64(delegateTagA) {
+	if err != nil || !wordEq(out, uint64(delegateTagA)) {
 		t.Fatalf("delegateA ping: out=%x err=%v", out, err)
 	}
 
 	out, _, err = runtime.Execute(runtimeB, pingCalldata(), &runtime.Config{GasLimit: 1_000_000})
-	if err != nil || word(out) != uint64(delegateTagB) {
+	if err != nil || !wordEq(out, uint64(delegateTagB)) {
 		t.Fatalf("delegateB ping: out=%x err=%v", out, err)
 	}
 
@@ -422,8 +424,9 @@ func TestDelegateBytecodeRuntimeBehavior(t *testing.T) {
 
 	// op_gas bracket proof: ISZERO (3) + gasProbeOverhead (7) = 10.
 	out, _, err = runtime.Execute(iszeroDelegateA, gasProbeCalldata(target), &runtime.Config{GasLimit: 1_000_000})
-	if err != nil || word(out) != 3+gasProbeOverhead {
-		t.Fatalf("op_gas(ISZERO) = %d (err %v), want %d", word(out), err, 3+gasProbeOverhead)
+	if err != nil || !wordEq(out, 3+gasProbeOverhead) {
+		got, _ := wordUint64(out)
+		t.Fatalf("op_gas(ISZERO) = %d (raw %x, err %v), want %d", got, out, err, 3+gasProbeOverhead)
 	}
 
 	// op_subframe_revert, op_set_deferred (160 bytes), and op_delegatecall_set on explicit state addresses.
@@ -445,7 +448,7 @@ func TestDelegateBytecodeRuntimeBehavior(t *testing.T) {
 		State:    simState,
 		GasLimit: 1_000_000,
 	})
-	if err != nil || word(out) != 0 {
+	if err != nil || !wordEq(out, 0) {
 		t.Fatalf("op_subframe_revert(ISZERO): out=%x err=%v", out, err)
 	}
 
@@ -460,9 +463,9 @@ func TestDelegateBytecodeRuntimeBehavior(t *testing.T) {
 	})
 	wantHash := crypto.Keccak256Hash(iszeroDelegateA)
 	if err != nil || len(out) != 160 ||
-		word(out[:32]) != 1 ||
-		word(out[64:96]) != uint64(delegateTagA) ||
-		word(out[96:128]) != uint64(len(iszeroDelegateA)) ||
+		!wordEq(out[:32], 1) ||
+		!wordEq(out[64:96], uint64(delegateTagA)) ||
+		!wordEq(out[96:128], uint64(len(iszeroDelegateA))) ||
 		common.BytesToHash(out[128:160]) != wantHash {
 		t.Fatalf("op_set_deferred(ISZERO): len=%d out=%x err=%v", len(out), out, err)
 	}
@@ -485,7 +488,7 @@ func TestDelegateBytecodeRuntimeBehavior(t *testing.T) {
 		State:    simState,
 		GasLimit: 1_000_000,
 	})
-	if err != nil || len(out) != 64 || word(out[:32]) != 1 || word(out[32:64]) != 1 {
+	if err != nil || len(out) != 64 || !wordEq(out[:32], 1) || !wordEq(out[32:64], 1) {
 		t.Fatalf("op_delegatecall_set(ISZERO): out=%x err=%v", out, err)
 	}
 }
@@ -559,12 +562,12 @@ func TestCalldataEncoders(t *testing.T) {
 	probeIn[0] = 0xab
 	probeIn[127] = 0xcd
 
-	if got := ecrecoverProbeCalldata(EcrecoverBaseGas, probeIn, false); len(got) != 160 || word(got[:32]) != EcrecoverBaseGas || !bytes.Equal(got[32:], probeIn) {
-		t.Fatalf("ecrecoverProbeCalldata(cold) unexpected output: len=%d gas=%d", len(got), word(got[:32]))
+	if got := ecrecoverProbeCalldata(EcrecoverBaseGas, probeIn, false); len(got) != 160 || !wordEq(got[:32], EcrecoverBaseGas) || !bytes.Equal(got[32:], probeIn) {
+		t.Fatalf("ecrecoverProbeCalldata(cold) unexpected output: len=%d got=%x", len(got), got[:32])
 	}
 
-	if got := ecrecoverProbeCalldata(EcrecoverWarmGas, probeIn, true); len(got) != 192 || word(got[:32]) != EcrecoverWarmGas || !bytes.Equal(got[32:160], probeIn) || word(got[160:192]) != 1 {
-		t.Fatalf("ecrecoverProbeCalldata(warm) unexpected output: len=%d gas=%d warm=%d", len(got), word(got[:32]), word(got[160:192]))
+	if got := ecrecoverProbeCalldata(EcrecoverWarmGas, probeIn, true); len(got) != 192 || !wordEq(got[:32], EcrecoverWarmGas) || !bytes.Equal(got[32:160], probeIn) || !wordEq(got[160:192], 1) {
+		t.Fatalf("ecrecoverProbeCalldata(warm) unexpected output: len=%d gas=%x warm=%x", len(got), got[:32], got[160:192])
 	}
 
 	if got := slotKey(slotReentrantTag); got != common.BigToHash(big.NewInt(int64(slotReentrantTag))) {

@@ -28,6 +28,21 @@ type fakeRPCError struct {
 func (e fakeRPCError) Error() string  { return e.msg }
 func (e fakeRPCError) ErrorCode() int { return e.code }
 
+func newTestWalletPool(preAmsterdam bool) *spamoor.WalletPool {
+	poolCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	logger := logrus.New()
+	txpool := spamoor.NewTxPool(&spamoor.TxPoolOptions{
+		Context:              poolCtx,
+		Logger:               logrus.NewEntry(logger),
+		ClientPool:           spamoor.NewClientPool(poolCtx, logger),
+		PreAmsterdamFeeModel: preAmsterdam,
+	})
+
+	return spamoor.NewWalletPool(poolCtx, logger, nil, nil, txpool)
+}
+
 func TestScenarioFlagsAndInit(t *testing.T) {
 	t.Parallel()
 
@@ -38,6 +53,13 @@ func TestScenarioFlagsAndInit(t *testing.T) {
 		}
 
 		return s
+	}
+
+	newTestOpts := func(cfg string) *scenario.Options {
+		return &scenario.Options{
+			WalletPool: newTestWalletPool(false),
+			Config:     cfg,
+		}
 	}
 
 	t.Run("defaults and flags", func(t *testing.T) {
@@ -61,7 +83,7 @@ func TestScenarioFlagsAndInit(t *testing.T) {
 			t.Fatalf("Parse flags: %v", err)
 		}
 
-		if err := s.Init(&scenario.Options{}); err != nil {
+		if err := s.Init(newTestOpts("")); err != nil {
 			t.Fatalf("Init: %v", err)
 		}
 
@@ -94,7 +116,7 @@ func TestScenarioFlagsAndInit(t *testing.T) {
 		t.Parallel()
 
 		s := newTestScenario()
-		if err := s.Init(&scenario.Options{}); err != nil {
+		if err := s.Init(newTestOpts("")); err != nil {
 			t.Fatalf("Init with defaults: %v", err)
 		}
 
@@ -118,7 +140,7 @@ func TestScenarioFlagsAndInit(t *testing.T) {
 		s := newTestScenario()
 		cfg := "total_count: 5\nthroughput: 1\nrebroadcast: 1\nopcode: '0xaa'\nenvelope: keyed\ncases: frame-rotate,pure-ecrecover-halt\ntimeout: 30s\n"
 
-		if err := s.Init(&scenario.Options{Config: cfg}); err != nil {
+		if err := s.Init(newTestOpts(cfg)); err != nil {
 			t.Fatalf("Init with YAML config: %v", err)
 		}
 
@@ -128,34 +150,56 @@ func TestScenarioFlagsAndInit(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects zero fund_amount when ephemeral funding is required", func(t *testing.T) {
+		t.Parallel()
+
+		for _, caseName := range []string{"lifecycle", "self-retire-ecdsa", "frame-rotate", "pure-ecrecover-halt"} {
+			s := newTestScenario()
+			s.options.Cases = caseName
+			s.options.FundAmount = 0
+
+			if err := s.Init(newTestOpts("")); err == nil {
+				t.Errorf("expected error for fund_amount=0 with case %q", caseName)
+			}
+		}
+
+		s := newTestScenario()
+		s.options.Cases = "deferred-and-last-wins,ecrecover-restriction"
+		s.options.FundAmount = 0
+
+		if err := s.Init(newTestOpts("")); err != nil {
+			t.Fatalf("expected fund_amount=0 to succeed for cases without ephemeral funding: %v", err)
+		}
+	})
+
 	t.Run("rejects invalid opcode, envelope, unknown case, invalid timeout, and zero limits", func(t *testing.T) {
 		t.Parallel()
 
 		s := newTestScenario()
 		s.options.Opcode = "0x1ff"
 
-		if err := s.Init(&scenario.Options{}); err == nil {
+		if err := s.Init(newTestOpts("")); err == nil {
 			t.Fatal("expected error for out-of-range opcode")
 		}
 
 		s = newTestScenario()
 		s.options.Envelope = "invalid-envelope"
 
-		if err := s.Init(&scenario.Options{}); err == nil {
+		if err := s.Init(newTestOpts("")); err == nil {
 			t.Fatal("expected error for invalid envelope")
 		}
 
 		s = newTestScenario()
 		s.options.Cases = "nonexistent-case"
 
-		if err := s.Init(&scenario.Options{}); err == nil {
+		if err := s.Init(newTestOpts("")); err == nil {
 			t.Fatal("expected error for unknown case")
 		}
 
 		s = newTestScenario()
 		s.options.Timeout = "not-a-duration"
 
-		if err := s.Init(&scenario.Options{}); err == nil {
+		if err := s.Init(newTestOpts("")); err == nil {
 			t.Fatal("expected error for invalid timeout")
 		}
 
@@ -163,7 +207,7 @@ func TestScenarioFlagsAndInit(t *testing.T) {
 		s.options.TotalCount = 0
 		s.options.Throughput = 0
 
-		if err := s.Init(&scenario.Options{}); err == nil {
+		if err := s.Init(newTestOpts("")); err == nil {
 			t.Fatal("expected error when both count and throughput are zero")
 		}
 	})
@@ -177,27 +221,22 @@ func TestCheckFrameTxSupportGuards(t *testing.T) {
 		t.Fatal("newScenario did not return *Scenario")
 	}
 
-	// Nil walletPool / txpool must return an error rather than panicking.
-	if err := s.checkFrameTxSupport(context.Background()); err == nil {
-		t.Fatal("expected error when txpool is nil")
-	}
-
 	// Pre-Amsterdam fee model must be rejected with the standard Amsterdam error.
-	poolCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	logger := logrus.New()
-	preAmsterdamPool := spamoor.NewTxPool(&spamoor.TxPoolOptions{
-		Context:              poolCtx,
-		Logger:               logrus.NewEntry(logger),
-		ClientPool:           spamoor.NewClientPool(poolCtx, logger),
-		PreAmsterdamFeeModel: true,
-	})
-	s.walletPool = spamoor.NewWalletPool(poolCtx, logger, nil, nil, preAmsterdamPool)
+	s.walletPool = newTestWalletPool(true)
 
 	err := s.checkFrameTxSupport(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "--pre-amsterdam-fee-model") {
 		t.Fatalf("checkFrameTxSupport(pre-amsterdam) = %v, want --pre-amsterdam-fee-model error", err)
+	}
+
+	// Cancelled context on an Amsterdam pool must return context.Canceled without hanging.
+	s.walletPool = newTestWalletPool(false)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := s.checkFrameTxSupport(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("checkFrameTxSupport(canceled) = %v, want context.Canceled", err)
 	}
 }
 
@@ -304,9 +343,68 @@ func TestIsProtocolRejection(t *testing.T) {
 		t.Fatalf("nil err -> (%v, %v), want (false, nil)", rejected, abortErr)
 	}
 
-	// JSON-RPC error -> protocol rejection PASS.
-	if rejected, abortErr := isProtocolRejection(ctx, fakeRPCError{code: -32000, msg: "invalid sender"}); !rejected || abortErr != nil {
-		t.Fatalf("rpc.Error -> (%v, %v), want (true, nil)", rejected, abortErr)
+	if rejected, abortErr := isCallHaltRejection(ctx, nil); rejected || abortErr != nil {
+		t.Fatalf("call nil err -> (%v, %v), want (false, nil)", rejected, abortErr)
+	}
+
+	// Actual protocol/mempool rejections -> PASS.
+	protocolRejections := []fakeRPCError{
+		{code: -32000, msg: "invalid sender"},
+		{code: -32000, msg: "ECDSA disabled for delegated account"},
+		{code: -32003, msg: "transaction rejected: verify frame halted"},
+		{code: 3, msg: "execution reverted"},
+	}
+	for _, rpcErr := range protocolRejections {
+		if rejected, abortErr := isProtocolRejection(ctx, rpcErr); !rejected || abortErr != nil {
+			t.Errorf("isProtocolRejection(%+v) = (%v, %v), want (true, nil)", rpcErr, rejected, abortErr)
+		}
+	}
+
+	// Actual eth_call execution halts -> PASS.
+	callHalts := []fakeRPCError{
+		{code: -32000, msg: "invalid opcode: opcode 0xa7 not defined"},
+		{code: -32000, msg: "SETSELFDELEGATE called on non-delegated account"},
+		{code: 3, msg: "execution reverted"},
+	}
+	for _, rpcErr := range callHalts {
+		if rejected, abortErr := isCallHaltRejection(ctx, rpcErr); !rejected || abortErr != nil {
+			t.Errorf("isCallHaltRejection(%+v) = (%v, %v), want (true, nil)", rpcErr, rejected, abortErr)
+		}
+	}
+
+	// Unrelated RPC errors must fail closed (rejected=false, abortErr!=nil) instead of counting as PASS.
+	unrelatedTxErrors := []fakeRPCError{
+		{code: -32000, msg: "nonce too low: next nonce 5, tx nonce 4"},
+		{code: -32000, msg: "insufficient funds for gas * price + value"},
+		{code: -32000, msg: "max fee per gas less than block base fee"},
+		{code: -32000, msg: "replacement transaction underpriced"},
+		{code: -32000, msg: "already known"},
+		{code: -32000, msg: "txpool is full"},
+		{code: -32000, msg: "header not found"},
+		{code: -32601, msg: "the method eth_sendRawTransaction does not exist/is not available"},
+		{code: -32601, msg: "Method not found"},
+		{code: -32700, msg: "parse error"},
+	}
+	for _, rpcErr := range unrelatedTxErrors {
+		rejected, abortErr := isProtocolRejection(ctx, rpcErr)
+		if rejected || !errors.Is(abortErr, rpcErr) {
+			t.Errorf("isProtocolRejection(%+v) = (%v, %v), want (false, err)", rpcErr, rejected, abortErr)
+		}
+	}
+
+	// JSON-RPC protocol/internal error codes must also fail closed for eth_call halts.
+	callProtocolErrors := []fakeRPCError{
+		{code: -32601, msg: "method not found"},
+		{code: -32602, msg: "invalid argument 0: hex string without 0x prefix"},
+		{code: -32603, msg: "internal error"},
+		{code: -32700, msg: "parse error"},
+		{code: -32000, msg: "header not found"},
+	}
+	for _, rpcErr := range callProtocolErrors {
+		rejected, abortErr := isCallHaltRejection(ctx, rpcErr)
+		if rejected || !errors.Is(abortErr, rpcErr) {
+			t.Errorf("isCallHaltRejection(%+v) = (%v, %v), want (false, err)", rpcErr, rejected, abortErr)
+		}
 	}
 
 	// Non-RPC transport error -> abort case instead of false-positive PASS.
@@ -330,22 +428,24 @@ func TestSelectCasesAndWord(t *testing.T) {
 	s := &Scenario{}
 
 	cases := []struct {
-		spec      string
-		wantCount int
-		wantFrame bool
-		wantErr   bool
+		spec        string
+		wantCount   int
+		wantFrame   bool
+		wantFunding bool
+		wantErr     bool
 	}{
-		{"", len(caseTable), true, false},
-		{"all", len(caseTable), true, false},
-		{"lifecycle", 1, false, false},
-		{" lifecycle , lifecycle , self-retire-ecdsa ", 2, false, false},
-		{"frame-rotate", 1, true, false},
-		{", ,", len(caseTable), true, false},
-		{"lifecycle,unknown", 0, false, true},
+		{"", len(caseTable), true, true, false},
+		{"all", len(caseTable), true, true, false},
+		{"lifecycle", 1, false, true, false},
+		{"deferred-and-last-wins,ecrecover-restriction", 2, false, false, false},
+		{" lifecycle , lifecycle , self-retire-ecdsa ", 2, false, true, false},
+		{"frame-rotate", 1, true, true, false},
+		{", ,", len(caseTable), true, true, false},
+		{"lifecycle,unknown", 0, false, false, true},
 	}
 
 	for _, tc := range cases {
-		fns, names, reqFrame, err := selectCases(s, tc.spec)
+		sel, err := selectCases(s, tc.spec)
 		if tc.wantErr {
 			if err == nil {
 				t.Errorf("selectCases(%q) succeeded, want error", tc.spec)
@@ -359,21 +459,37 @@ func TestSelectCasesAndWord(t *testing.T) {
 			continue
 		}
 
-		if len(fns) != tc.wantCount || len(names) != tc.wantCount || reqFrame != tc.wantFrame {
-			t.Errorf("selectCases(%q) = (len=%d, frame=%v), want (len=%d, frame=%v)", tc.spec, len(fns), reqFrame, tc.wantCount, tc.wantFrame)
+		if len(sel.fns) != tc.wantCount || len(sel.names) != tc.wantCount || sel.requiresFrame != tc.wantFrame || sel.requiresFunding != tc.wantFunding {
+			t.Errorf("selectCases(%q) = (len=%d, frame=%v, funding=%v), want (len=%d, frame=%v, funding=%v)",
+				tc.spec, len(sel.fns), sel.requiresFrame, sel.requiresFunding, tc.wantCount, tc.wantFrame, tc.wantFunding)
 		}
 	}
 
-	if got := word(nil); got != ^uint64(0) {
-		t.Fatalf("word(nil) = %d, want max uint64", got)
+	if wordEq(nil, 0) {
+		t.Fatal("wordEq(nil, 0) = true, want false")
 	}
 
-	if got := word(make([]byte, 31)); got != ^uint64(0) {
-		t.Fatalf("word(31 bytes) = %d, want max uint64", got)
+	if wordEq(make([]byte, 31), 0) {
+		t.Fatal("wordEq(31 bytes, 0) = true, want false")
 	}
 
-	if got := word(slotKey(9507).Bytes()); got != 9507 {
-		t.Fatalf("word(9507) = %d, want 9507", got)
+	if !wordEq(slotKey(9507).Bytes(), 9507) {
+		t.Fatal("wordEq(9507, 9507) = false, want true")
+	}
+
+	if got, ok := wordUint64(slotKey(9507).Bytes()); !ok || got != 9507 {
+		t.Fatalf("wordUint64(9507) = (%d, %v), want (9507, true)", got, ok)
+	}
+
+	// Non-zero upper 24 bytes must NOT truncate to the low 64 bits.
+	dirty := slotKey(9507)
+	dirty[0] = 0x01
+	if wordEq(dirty.Bytes(), 9507) {
+		t.Fatal("wordEq matched word with non-zero high byte")
+	}
+
+	if got, ok := wordUint64(dirty.Bytes()); ok {
+		t.Fatalf("wordUint64(dirty) = (%d, true), want ok=false", got)
 	}
 }
 
@@ -486,6 +602,7 @@ func TestBuildRotateAndVerifyFrameTxs(t *testing.T) {
 			sender,
 			1,
 			p256Key,
+			p256Signer,
 			delegateB,
 			delegateTagB,
 			uint256.NewInt(20e9),
@@ -528,6 +645,7 @@ func TestBuildRotateAndVerifyFrameTxs(t *testing.T) {
 			sender,
 			2,
 			p256Key,
+			p256Signer,
 			delegateB,
 			uint256.NewInt(20e9),
 			uint256.NewInt(2e9),
@@ -618,6 +736,12 @@ func TestParseEcrecoverProbeAndCodeInspection(t *testing.T) {
 		t.Fatal("expected ok=false for short probe buffer")
 	}
 
+	dirtyBuf := append([]byte(nil), buf...)
+	dirtyBuf[0] = 0x01
+	if _, ok := parseEcrecoverProbe(dirtyBuf); ok {
+		t.Fatal("expected ok=false for dirty high byte in probe success word")
+	}
+
 	indicator := delegationIndicator(ecdsaDisabledPrefix, addr)
 	wantHash := crypto.Keccak256Hash(indicator)
 
@@ -633,5 +757,11 @@ func TestParseEcrecoverProbeAndCodeInspection(t *testing.T) {
 
 	if _, ok := parseCodeInspection(make([]byte, 64)); ok {
 		t.Fatal("expected ok=false for short inspection buffer")
+	}
+
+	dirtyInsp := append([]byte(nil), inspBuf...)
+	dirtyInsp[0] = 0x01
+	if _, ok := parseCodeInspection(dirtyInsp); ok {
+		t.Fatal("expected ok=false for dirty high byte in code inspection size word")
 	}
 }
