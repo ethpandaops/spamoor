@@ -454,12 +454,13 @@ Plugins can import the following pre-extracted packages:
 
 **Spamoor packages:**
 
-| Package   | Import Path                                | Purpose                                    |
-| --------- | ------------------------------------------ | ------------------------------------------ |
-| scenario  | `github.com/ethpandaops/spamoor/scenario`  | Core scenario interfaces and helpers       |
-| spamoor   | `github.com/ethpandaops/spamoor/spamoor`   | Client pool, wallet pool, transaction pool |
-| txbuilder | `github.com/ethpandaops/spamoor/txbuilder` | Transaction building utilities             |
-| utils     | `github.com/ethpandaops/spamoor/utils`     | Common utilities (e.g. EtherToWei)         |
+| Package   | Import Path                                | Purpose                                                                                             |
+| --------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------- |
+| scenario  | `github.com/ethpandaops/spamoor/scenario`  | Core scenario interfaces and helpers                                                                |
+| spamoor   | `github.com/ethpandaops/spamoor/spamoor`   | Client pool, wallet pool, transaction pool, RPC helpers (`Client.CallContract`, `Client.CallRPC`, `RPCErrorCode`) |
+| txbuilder | `github.com/ethpandaops/spamoor/txbuilder` | Transaction building utilities                                                                      |
+| txtypes   | `github.com/ethpandaops/spamoor/txtypes`   | Custom transaction types and encoders                                                               |
+| utils     | `github.com/ethpandaops/spamoor/utils`     | Common utilities (e.g. `EtherToWei`, `CompileGeas`)                                                 |
 
 **Ethereum packages:**
 
@@ -472,6 +473,7 @@ Plugins can import the following pre-extracted packages:
 | bind/v2 | `github.com/ethereum/go-ethereum/accounts/abi/bind/v2`   | Contract bindings v2           |
 | crypto  | `github.com/ethereum/go-ethereum/crypto`                 | Cryptographic functions        |
 | event   | `github.com/ethereum/go-ethereum/event`                  | Event subscriptions            |
+| rpc     | `github.com/ethereum/go-ethereum/rpc`                    | JSON-RPC client and error types |
 | -       | `github.com/ethereum/go-ethereum`                        | Core ethereum interfaces       |
 
 **Third-party packages:**

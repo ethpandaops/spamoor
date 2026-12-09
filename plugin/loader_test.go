@@ -572,6 +572,52 @@ func TestExtractTarZipSlip(t *testing.T) {
 	}
 }
 
+func TestResolveWithinDirZipSlip(t *testing.T) {
+	parentDir := t.TempDir()
+	destDir := filepath.Join(parentDir, "plugin")
+
+	rejected := []struct {
+		name    string
+		relPath string
+	}{
+		{name: "parent directory", relPath: ".."},
+		{name: "parent escape", relPath: "../../evil.txt"},
+		{name: "sibling prefix collision", relPath: "../plugin-evil/pwned.txt"},
+		{name: "nested escape to sibling prefix", relPath: "sub/../../plugin-evil/pwned.txt"},
+	}
+
+	for _, tc := range rejected {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			if got, err := resolveWithinDir(destDir, tc.relPath); err == nil {
+				t.Fatalf("resolveWithinDir(%q, %q) = %q, want error", destDir, tc.relPath, got)
+			}
+		})
+	}
+
+	accepted := []struct {
+		name    string
+		relPath string
+		want    string
+	}{
+		{name: "dest root", relPath: ".", want: filepath.Clean(destDir)},
+		{name: "root file", relPath: "plugin.go", want: filepath.Join(destDir, "plugin.go")},
+		{name: "nested file", relPath: "sub/scenario.go", want: filepath.Join(destDir, "sub", "scenario.go")},
+		{name: "subdir sharing sibling prefix name", relPath: "plugin-evil/ok.go", want: filepath.Join(destDir, "plugin-evil", "ok.go")},
+	}
+
+	for _, tc := range accepted {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			got, err := resolveWithinDir(destDir, tc.relPath)
+			if err != nil {
+				t.Fatalf("resolveWithinDir(%q, %q) failed: %v", destDir, tc.relPath, err)
+			}
+			if got != tc.want {
+				t.Fatalf("resolveWithinDir(%q, %q) = %q, want %q", destDir, tc.relPath, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestMissingPluginYAML(t *testing.T) {
 	archive := buildTarGz(t, map[string]string{
 		"plugin.go": "package testplugin\nvar Test = 1\n",

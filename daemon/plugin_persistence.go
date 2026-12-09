@@ -5,8 +5,6 @@ import (
 	"compress/gzip"
 	"encoding/base64"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"sort"
 
@@ -229,19 +227,9 @@ func (pp *PluginPersistence) ReloadPlugin(name string) (*plugin.LoadedPlugin, er
 
 // reloadFromURL re-downloads a URL plugin and updates the stored archive.
 func (pp *PluginPersistence) reloadFromURL(dbPlugin *db.Plugin) (*plugin.LoadedPlugin, error) {
-	resp, err := http.Get(dbPlugin.SourcePath)
+	archiveData, err := pp.pluginLoader.DownloadURL(dbPlugin.SourcePath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to download plugin: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to download plugin: HTTP %d", resp.StatusCode)
-	}
-
-	archiveData, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read plugin data: %w", err)
+		return nil, err
 	}
 
 	loaded, err := pp.pluginLoader.LoadFromBytes(archiveData, true)
@@ -435,21 +423,10 @@ func (pp *PluginPersistence) GetPluginStatus(name string) (*PluginStatus, error)
 
 // RegisterPluginFromURL downloads and registers a plugin from a URL.
 func (pp *PluginPersistence) RegisterPluginFromURL(url string) (*plugin.LoadedPlugin, error) {
-	// Download the plugin
-	resp, err := http.Get(url)
+	// Download the plugin using the loader's timeout-protected HTTP client
+	archiveData, err := pp.pluginLoader.DownloadURL(url)
 	if err != nil {
-		return nil, fmt.Errorf("failed to download plugin: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to download plugin: HTTP %d", resp.StatusCode)
-	}
-
-	// Read all data for storage
-	archiveData, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read plugin data: %w", err)
+		return nil, err
 	}
 
 	// Load the plugin

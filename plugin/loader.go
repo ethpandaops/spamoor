@@ -438,11 +438,9 @@ func resolveModulePath(pluginName string, metadata *PluginMetadata, goModData []
 	return modulePath, nil
 }
 
-// LoadFromURL loads a plugin from a remote URL (tar.gz).
-// The plugin name is determined from plugin.yaml inside the archive.
-func (l *PluginLoader) LoadFromURL(url string) (*LoadedPlugin, error) {
-	l.logger.Infof("downloading plugin from URL: %s", url)
-
+// DownloadURL downloads raw plugin archive bytes from a remote URL using the
+// loader's timeout-protected HTTP client.
+func (l *PluginLoader) DownloadURL(url string) ([]byte, error) {
 	httpClient := l.httpClient
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
@@ -458,8 +456,26 @@ func (l *PluginLoader) LoadFromURL(url string) (*LoadedPlugin, error) {
 		return nil, fmt.Errorf("failed to download plugin: HTTP %d", resp.StatusCode)
 	}
 
+	archiveData, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read plugin data: %w", err)
+	}
+
+	return archiveData, nil
+}
+
+// LoadFromURL loads a plugin from a remote URL (tar.gz).
+// The plugin name is determined from plugin.yaml inside the archive.
+func (l *PluginLoader) LoadFromURL(url string) (*LoadedPlugin, error) {
+	l.logger.Infof("downloading plugin from URL: %s", url)
+
+	archiveData, err := l.DownloadURL(url)
+	if err != nil {
+		return nil, err
+	}
+
 	// Plugin name will be determined from plugin.yaml
-	loaded, err := l.LoadFromReader(resp.Body, true)
+	loaded, err := l.LoadFromBytes(archiveData, true)
 	if err != nil {
 		return nil, err
 	}
@@ -585,11 +601,27 @@ func (l *PluginLoader) createTempDir(pluginName, modulePath string) (tempDir, pl
 	return tempDir, pluginPath, nil
 }
 
+// resolveWithinDir joins relPath onto destDir and enforces that the resulting
+// path stays within destDir, preventing path traversal and sibling-prefix zip-slip.
+func resolveWithinDir(destDir, relPath string) (string, error) {
+	cleanDestDir := filepath.Clean(destDir)
+	destPrefix := cleanDestDir
+	if !strings.HasSuffix(destPrefix, string(os.PathSeparator)) {
+		destPrefix += string(os.PathSeparator)
+	}
+
+	targetPath := filepath.Clean(filepath.Join(cleanDestDir, filepath.FromSlash(relPath)))
+	if targetPath != cleanDestDir && !strings.HasPrefix(targetPath, destPrefix) {
+		return "", fmt.Errorf("path escapes destination directory: %s", relPath)
+	}
+
+	return targetPath, nil
+}
+
 // extractTar extracts a tar archive to the given destination directory,
 // optionally stripping a single top-level directory prefix.
 func (l *PluginLoader) extractTar(tarReader io.Reader, destDir, stripPrefix string) error {
 	cleanDestDir := filepath.Clean(destDir)
-	destPrefix := cleanDestDir + string(os.PathSeparator)
 
 	// Create destination directory
 	err := os.MkdirAll(cleanDestDir, 0755)
@@ -623,10 +655,9 @@ func (l *PluginLoader) extractTar(tarReader io.Reader, destDir, stripPrefix stri
 			continue
 		}
 
-		targetPath := filepath.Clean(filepath.Join(cleanDestDir, filepath.FromSlash(cleanPath)))
-
 		// Ensure the target path is within cleanDestDir (prevent path traversal / zip-slip)
-		if targetPath != cleanDestDir && !strings.HasPrefix(targetPath, destPrefix) {
+		targetPath, err := resolveWithinDir(cleanDestDir, cleanPath)
+		if err != nil {
 			return fmt.Errorf("invalid tar path: %s", header.Name)
 		}
 
