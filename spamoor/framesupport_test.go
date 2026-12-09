@@ -579,3 +579,174 @@ func TestFrameSupportKeyedNonceProbeTransientErrors(t *testing.T) {
 		})
 	})
 }
+
+// TestFrameSupportGenesisNonceManagerCachesNegativeProbe checks that once an active
+// EIP-8141 chain with NONCE_MANAGER in genesis definitively rejects EIP-8250 keyed
+// nonces, repeated GetFrameSupportWithInit calls across retry intervals do NOT
+// re-submit eth_sendRawTransaction probe transactions, while pre-fork chains still
+// re-probe and late RECENT_ROOT_ADDRESS deployment is still picked up.
+func TestFrameSupportGenesisNonceManagerCachesNegativeProbe(t *testing.T) {
+	t.Run("definitive_negative_stops_raw_tx_resubmission", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			node := newFrameSupportNode()
+			node.deploy(txtypes.ExpiryVerifier)
+			node.deploy(txtypes.NonceManager)
+			node.setSendRawTxHandler(func(_ []byte, ftx *txtypes.FrameTx, _ common.Hash) error {
+				if len(ftx.NonceKeys) > 0 {
+					return rpcTestError{code: -32000, msg: "Invalid frame transaction: nonce_keys must be empty"}
+				}
+
+				return rpcTestError{code: -32000, msg: "Frame transaction validation-prefix simulation failed: validation prefix frame reverted"}
+			})
+
+			pool, _, cleanup := newFrameSupportTestHarness(t, node)
+			defer cleanup()
+
+			ctx := context.Background()
+
+			// Initial probe runs the behavioral check once (2 raw txs) and caches negative.
+			got, err := pool.GetFrameSupportWithInit(ctx)
+			if err != nil {
+				t.Fatalf("initial probe failed: %v", err)
+			}
+
+			if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) || got.RecentRoots {
+				t.Fatalf("initial got %+v, want Active=true Extensions=0 RecentRoots=false", got)
+			}
+
+			if node.rawTxCount() != 2 || node.chainIDCount() != 1 || node.queryCount(txtypes.NonceManager) != 1 {
+				t.Fatalf("initial probe counts: rawTx=%d chainID=%d nonceManager=%d, want 2/1/1",
+					node.rawTxCount(), node.chainIDCount(), node.queryCount(txtypes.NonceManager))
+			}
+
+			// Repeated calls past frameSupportRetryInterval must NOT re-probe NONCE_MANAGER
+			// or re-submit eth_sendRawTransaction.
+			for i := 0; i < 3; i++ {
+				time.Sleep(frameSupportRetryInterval)
+
+				got, err = pool.GetFrameSupportWithInit(ctx)
+				if err != nil {
+					t.Fatalf("repeat probe %d failed: %v", i, err)
+				}
+
+				if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) || got.RecentRoots {
+					t.Fatalf("repeat probe %d got %+v, want Active=true Extensions=0 RecentRoots=false", i, got)
+				}
+			}
+
+			if node.rawTxCount() != 2 || node.chainIDCount() != 1 || node.queryCount(txtypes.NonceManager) != 1 {
+				t.Fatalf("cached negative triggered extra EIP-8250 probes: rawTx=%d chainID=%d nonceManager=%d, want 2/1/1",
+					node.rawTxCount(), node.chainIDCount(), node.queryCount(txtypes.NonceManager))
+			}
+
+			// Deploying RECENT_ROOT_ADDRESS later is still discovered without re-probing EIP-8250.
+			node.deploy(txtypes.RecentRootAddress)
+			time.Sleep(frameSupportRetryInterval)
+
+			got, err = pool.GetFrameSupportWithInit(ctx)
+			if err != nil {
+				t.Fatalf("recent root deploy probe failed: %v", err)
+			}
+
+			if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) || !got.RecentRoots {
+				t.Fatalf("after RECENT_ROOT_ADDRESS deploy: got %+v, want Active=true Extensions=0 RecentRoots=true", got)
+			}
+
+			if node.rawTxCount() != 2 {
+				t.Fatalf("rawTxCount = %d after RECENT_ROOT_ADDRESS deploy, want 2", node.rawTxCount())
+			}
+
+			// Once RECENT_ROOT_ADDRESS is also observed, all capabilities are resolved and no
+			// further RPC queries happen at all.
+			recentRootQueries := node.queryCount(txtypes.RecentRootAddress)
+			time.Sleep(2 * frameSupportRetryInterval)
+
+			got, err = pool.GetFrameSupportWithInit(ctx)
+			if err != nil {
+				t.Fatalf("complete negative cached probe failed: %v", err)
+			}
+
+			if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) || !got.RecentRoots {
+				t.Fatalf("complete cached support = %+v, want Active=true Extensions=0 RecentRoots=true", got)
+			}
+
+			if node.queryCount(txtypes.RecentRootAddress) != recentRootQueries || node.rawTxCount() != 2 {
+				t.Fatalf("complete negative cache triggered unexpected RPC queries: recentRoot=%d (want %d), rawTx=%d (want 2)",
+					node.queryCount(txtypes.RecentRootAddress), recentRootQueries, node.rawTxCount())
+			}
+		})
+	})
+
+	t.Run("prefork_reprobes_then_caches_base_fork_negative", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			node := newFrameSupportNode()
+			node.deploy(txtypes.ExpiryVerifier)
+			node.deploy(txtypes.NonceManager)
+
+			forkActive := false
+			node.setSendRawTxHandler(func(_ []byte, ftx *txtypes.FrameTx, _ common.Hash) error {
+				if !forkActive {
+					return rpcTestError{code: -32000, msg: "transaction type not supported"}
+				}
+
+				if len(ftx.NonceKeys) > 0 {
+					return rpcTestError{code: -32602, msg: "Invalid params"}
+				}
+
+				return rpcTestError{code: -32000, msg: "Frame transaction violates the transaction pool policy (sender balance 0x0 is below the max fee 0x2c367db45bdd000)"}
+			})
+
+			pool, _, cleanup := newFrameSupportTestHarness(t, node)
+			defer cleanup()
+
+			ctx := context.Background()
+
+			// Pre-fork: baseline fails with unsupported type (1 raw tx); must NOT cache negative.
+			got, err := pool.GetFrameSupportWithInit(ctx)
+			if err != nil {
+				t.Fatalf("pre-fork probe failed: %v", err)
+			}
+
+			if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) {
+				t.Fatalf("pre-fork got %+v, want Active=true FrameExtKeyedNonces=false", got)
+			}
+
+			if node.rawTxCount() != 1 {
+				t.Fatalf("pre-fork rawTxCount = %d, want 1", node.rawTxCount())
+			}
+
+			// Activate base EIP-8141 fork (without EIP-8250): re-probes (2 more raw txs) and latches negative.
+			forkActive = true
+			time.Sleep(frameSupportRetryInterval)
+
+			got, err = pool.GetFrameSupportWithInit(ctx)
+			if err != nil {
+				t.Fatalf("post-fork base probe failed: %v", err)
+			}
+
+			if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) {
+				t.Fatalf("post-fork base got %+v, want Active=true FrameExtKeyedNonces=false", got)
+			}
+
+			if node.rawTxCount() != 3 {
+				t.Fatalf("post-fork base rawTxCount = %d, want 3", node.rawTxCount())
+			}
+
+			// Subsequent retry window must NOT re-submit raw probe transactions.
+			time.Sleep(frameSupportRetryInterval)
+
+			got, err = pool.GetFrameSupportWithInit(ctx)
+			if err != nil {
+				t.Fatalf("post-latch probe failed: %v", err)
+			}
+
+			if !got.Active || got.Extensions.Has(txtypes.FrameExtKeyedNonces) {
+				t.Fatalf("post-latch got %+v, want Active=true FrameExtKeyedNonces=false", got)
+			}
+
+			if node.rawTxCount() != 3 {
+				t.Fatalf("post-latch rawTxCount = %d, want 3 (no extra eth_sendRawTransaction calls)", node.rawTxCount())
+			}
+		})
+	})
+}
