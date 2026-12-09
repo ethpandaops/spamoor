@@ -51,6 +51,7 @@ This guide covers the complete plugin system for Spamoor: how to develop plugins
 Plugins provide a way to extend Spamoor without modifying the core codebase or recompiling. They are useful for:
 
 - **Rapid prototyping**: Test new transaction patterns quickly without a full build cycle
+- **Devnet-only and experimental EIP workflows**: Ship experimental or short-lived EIP scenarios without adding them to built-in `scenarios/` (use `replay-eest` for EEST conformance fixtures)
 - **Custom deployments**: Add organization-specific scenarios
 - **External contributions**: Share scenarios without core integration
 - **Runtime management**: Add, reload, and remove plugins while the daemon is running

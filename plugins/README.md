@@ -2,6 +2,8 @@
 
 This directory contains dynamically-loaded plugins that extend spamoor with custom transaction scenarios. Plugins are interpreted at runtime using the [Yaegi](https://github.com/traefik/yaegi) Go interpreter.
 
+- **Devnet-only and experimental EIP workflows**: Plugins are the preferred home for experimental, short-lived, or devnet-only EIP scenarios that should not live in built-in `scenarios/`. For EEST conformance fixtures and spec test vectors, use `replay-eest` instead.
+
 ## Plugin Structure
 
 A plugin is a Go package that exports a `PluginDescriptor` variable and contains one or more scenario implementations.
