@@ -326,13 +326,13 @@ func (s *Scenario) checkFrameTxSupport(ctx context.Context) error {
 	}
 
 	if !s.autoDetect {
-		s.logger.Infof("using pinned frame transaction envelope: %s", s.extensions)
+		s.logger.Infof("using pinned frame transaction extensions: %s", s.extensions)
 
 		return nil
 	}
 
 	s.extensions = support.Extensions
-	s.logger.Infof("detected frame transaction envelope: %s", support.Extensions)
+	s.logger.Infof("detected frame transaction extensions: %s", support.Extensions)
 
 	return nil
 }

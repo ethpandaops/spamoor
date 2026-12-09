@@ -935,23 +935,122 @@ func TestFrameEnvelopeShapes(t *testing.T) {
 				t.Fatalf("nonce keys length = %d, want %d", len(back.NonceKeys), len(shape.nonceKeys))
 			}
 
-			// Restore chain extensions for gas checks: empty nonce_keys is wire-identical
-			// between base EIP-8141 and EIP-8250, so callers set Extensions from chain
-			// support before computing EIP-8250 gas on an empty-key decoded transaction.
-			back.Extensions = shape.extensions
-
-			if back.IntrinsicGas() != inner.IntrinsicGas() {
-				t.Fatalf("intrinsic gas = %d, want %d", back.IntrinsicGas(), inner.IntrinsicGas())
+			// Fork-parameterized helpers compute exact gas and validation without mutating back.
+			if got := back.IntrinsicGasFor(shape.extensions); got != inner.IntrinsicGas() {
+				t.Fatalf("IntrinsicGasFor(%s) = %d, want %d", shape.extensions, got, inner.IntrinsicGas())
 			}
 
-			if back.CalldataFloorGas() != inner.CalldataFloorGas() {
-				t.Fatalf("calldata floor gas = %d, want %d", back.CalldataFloorGas(), inner.CalldataFloorGas())
+			if got := back.CalldataFloorGasFor(shape.extensions); got != inner.CalldataFloorGas() {
+				t.Fatalf("CalldataFloorGasFor(%s) = %d, want %d", shape.extensions, got, inner.CalldataFloorGas())
 			}
 
-			if back.MaxGas() != inner.MaxGas() {
-				t.Fatalf("max gas = %d, want %d", back.MaxGas(), inner.MaxGas())
+			if got := back.ExecutionGasFor(shape.extensions); got != inner.ExecutionGas() {
+				t.Fatalf("ExecutionGasFor(%s) = %d, want %d", shape.extensions, got, inner.ExecutionGas())
+			}
+
+			if got := back.MaxGasFor(shape.extensions); got != inner.MaxGas() {
+				t.Fatalf("MaxGasFor(%s) = %d, want %d", shape.extensions, got, inner.MaxGas())
+			}
+
+			if err := back.ValidatePayloadFor(shape.extensions); err != nil {
+				t.Fatalf("ValidatePayloadFor(%s) rejected valid payload: %v", shape.extensions, err)
+			}
+
+			// DecodeFrameTxWithExtensions binds the chain's active extensions at decode time,
+			// so gas and validation match the build path directly without manual mutation.
+			decodedExt, err := DecodeFrameTxWithExtensions(encoded, shape.extensions)
+			if err != nil {
+				t.Fatalf("DecodeFrameTxWithExtensions failed: %v", err)
+			}
+
+			backExt, ok := decodedExt.Inner().(*FrameTx)
+			if !ok {
+				t.Fatalf("decoded to %T", decodedExt.Inner())
+			}
+
+			if backExt.Extensions != shape.extensions {
+				t.Fatalf("decoded extensions = %s, want %s", backExt.Extensions, shape.extensions)
+			}
+
+			if decodedExt.Hash() != signed.Hash() {
+				t.Fatalf("hash changed: %s != %s", decodedExt.Hash(), signed.Hash())
+			}
+
+			if backExt.IntrinsicGas() != inner.IntrinsicGas() {
+				t.Fatalf("intrinsic gas = %d, want %d", backExt.IntrinsicGas(), inner.IntrinsicGas())
+			}
+
+			if backExt.CalldataFloorGas() != inner.CalldataFloorGas() {
+				t.Fatalf("calldata floor gas = %d, want %d", backExt.CalldataFloorGas(), inner.CalldataFloorGas())
+			}
+
+			if backExt.MaxGas() != inner.MaxGas() {
+				t.Fatalf("max gas = %d, want %d", backExt.MaxGas(), inner.MaxGas())
+			}
+
+			if err := backExt.ValidatePayload(); err != nil {
+				t.Fatalf("ValidatePayload after DecodeFrameTxWithExtensions: %v", err)
+			}
+
+			// WithExtensions on a JSON-decoded tx yields identical gas math too.
+			asJSON, err := signed.MarshalJSON()
+			if err != nil {
+				t.Fatalf("MarshalJSON failed: %v", err)
+			}
+
+			fromJSON, err := UnmarshalJSONTx(asJSON)
+			if err != nil {
+				t.Fatalf("UnmarshalJSONTx failed: %v", err)
+			}
+
+			jsonInner := fromJSON.Inner().(*FrameTx).WithExtensions(shape.extensions)
+			if jsonInner.IntrinsicGas() != inner.IntrinsicGas() || jsonInner.CalldataFloorGas() != inner.CalldataFloorGas() {
+				t.Fatalf("JSON decoded gas mismatch: intrinsic=%d/%d floor=%d/%d",
+					jsonInner.IntrinsicGas(), inner.IntrinsicGas(),
+					jsonInner.CalldataFloorGas(), inner.CalldataFloorGas())
+			}
+
+			// Under base EIP-8141, non-empty nonce_keys must be rejected even though generic
+			// DecodeTx inferred FrameExtKeyedNonces from the wire.
+			if len(shape.nonceKeys) > 0 {
+				if err := back.ValidatePayloadFor(0); err == nil {
+					t.Fatal("ValidatePayloadFor(0) accepted non-empty nonce_keys")
+				}
+
+				baseDecoded, err := DecodeFrameTxWithExtensions(encoded, 0)
+				if err != nil {
+					t.Fatalf("DecodeFrameTxWithExtensions(0) failed: %v", err)
+				}
+
+				if err := baseDecoded.Inner().(*FrameTx).ValidatePayload(); err == nil {
+					t.Fatal("ValidatePayload after DecodeFrameTxWithExtensions(0) accepted non-empty nonce_keys")
+				}
+			}
+
+			// On EIP-8250 with empty nonce_keys, rlp([]) || rlp(7) = 0xc0 0x07 (2 non-zero bytes)
+			// adds 32 execution gas to intrinsic and 128 gas to calldata floor compared to base 8141.
+			if shape.extensions.Has(FrameExtKeyedNonces) && len(shape.nonceKeys) == 0 {
+				if diff := back.IntrinsicGasFor(FrameExtKeyedNonces) - back.IntrinsicGasFor(0); diff != 32 {
+					t.Fatalf("EIP-8250 empty-key intrinsic delta = %d, want 32", diff)
+				}
+
+				if diff := back.CalldataFloorGasFor(FrameExtKeyedNonces) - back.CalldataFloorGasFor(0); diff != 128 {
+					t.Fatalf("EIP-8250 empty-key floor delta = %d, want 128", diff)
+				}
 			}
 		})
+	}
+
+	if _, err := DecodeFrameTxWithExtensions(nil, 0); err == nil {
+		t.Fatal("DecodeFrameTxWithExtensions accepted empty input")
+	}
+
+	if _, err := DecodeFrameTxWithExtensions([]byte{FrameTxType}, 0); err == nil {
+		t.Fatal("DecodeFrameTxWithExtensions accepted type-only input")
+	}
+
+	if _, err := DecodeFrameTxWithExtensions([]byte{DynamicFeeTxType, 0xc0}, 0); err == nil {
+		t.Fatal("DecodeFrameTxWithExtensions accepted non-frame tx type")
 	}
 
 	// Pre-EIPs#12852 6-field payloads (without nonce_keys) and 8-field payloads must be rejected.

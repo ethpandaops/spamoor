@@ -204,9 +204,9 @@ func (s *Scenario) setupEnvironment(ctx context.Context) (*environment, error) {
 
 	if s.pinnedExtensions != nil {
 		env.extensions = *s.pinnedExtensions
-		s.logger.Infof("using pinned frame transaction envelope: %s", env.extensions)
+		s.logger.Infof("using pinned frame transaction extensions: %s", env.extensions)
 	} else {
-		s.logger.Infof("detected frame transaction envelope: %s", env.extensions)
+		s.logger.Infof("detected frame transaction extensions: %s", env.extensions)
 	}
 
 	total := int(s.walletPool.GetWalletCount())

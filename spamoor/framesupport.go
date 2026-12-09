@@ -36,7 +36,7 @@ type FrameSupport struct {
 	// Active reports whether the chain implements frame transactions.
 	Active bool
 
-	// Extensions are the envelope extensions the chain activates.
+	// Extensions are the protocol extensions the chain activates.
 	Extensions txtypes.FrameExtensions
 
 	// RecentRoots reports whether the EIP-8272 recent root contract is installed, so a
@@ -96,7 +96,7 @@ func (pool *TxPool) GetFrameSupportWithInit(ctx context.Context) (FrameSupport, 
 	pool.frameSupport.lastProbe = time.Now()
 
 	if support.Active {
-		logrus.Infof("detected frame transaction support: envelope %s, recent roots %v", support.Extensions, support.RecentRoots)
+		logrus.Infof("detected frame transaction support: extensions %s, recent roots %v", support.Extensions, support.RecentRoots)
 	}
 
 	return support, nil

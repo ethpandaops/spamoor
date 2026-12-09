@@ -41,10 +41,10 @@ var defaultShapes = []shapeName{
 
 // optInShapes need an EIP beyond EIP-8141 and are excluded from "all".
 //
-// EIP-7906 installs no predeploy, so unlike the envelope extensions there is no chain
-// state that says whether it is active. Rather than guess, these are selected by name:
-// a chain without EIP-7906 rejects mode 4, and quietly sending transactions that
-// cannot succeed is worse than requiring one word of configuration.
+// EIP-7906 installs no predeploy, so unlike the predeploy-advertised protocol extensions
+// there is no chain state that says whether it is active. Rather than guess, these are
+// selected by name: a chain without EIP-7906 rejects mode 4, and quietly sending
+// transactions that cannot succeed is worse than requiring one word of configuration.
 var optInShapes = []shapeName{
 	shapeAssert,
 	shapeAssertRevert,
@@ -366,11 +366,11 @@ func (w *weightedShapes) requiresAssert() bool {
 	return false
 }
 
-// envelopeChoice maps the --envelope option to a set of extensions.
+// envelopeChoices maps the --envelope option to a set of protocol extensions.
 //
-// The zero-extension "base" shape is EIP-8141 on its own; "keyed" adds EIP-8250 keyed
+// The zero-extension "base" mode is EIP-8141 on its own; "keyed" adds EIP-8250 keyed
 // nonces. "full" is kept as the name for every extension there is, which is currently
-// the same thing. EIP-8272 is not an envelope choice: its verifier is an ordinary frame.
+// the same thing. EIP-8272 is not selected here: its verifier is an ordinary frame.
 var envelopeChoices = map[string]txtypes.FrameExtensions{
 	"base":  0,
 	"keyed": txtypes.FrameExtKeyedNonces,

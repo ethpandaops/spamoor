@@ -6,7 +6,10 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 
 	"github.com/ethpandaops/spamoor/txtypes"
@@ -182,6 +185,7 @@ func TestRewriteViolationsReportWhenNotApplicable(t *testing.T) {
 
 	// The baseline carries one secp256k1 sender signature and no P256 entry.
 	for name, wantApplicable := range map[string]bool{
+		"legacy-six-field-payload":       true,
 		"high-s-signature":               true,
 		"p256-signature-does-not-verify": false,
 	} {
@@ -221,4 +225,111 @@ func TestAssertLastKeepsTheSuffix(t *testing.T) {
 			t.Fatalf("frame %d is out of place", i)
 		}
 	}
+}
+
+// TestLegacySixFieldPayloadViolation checks that legacy-six-field-payload strips
+// nonce_keys to emit a pre-EIPs#12852 6-field RLP payload (both bare and sidecar-wrapped)
+// that txtypes.DecodeTx rejects.
+func TestLegacySixFieldPayloadViolation(t *testing.T) {
+	violator := findViolation("legacy-six-field-payload")
+	if violator == nil {
+		t.Fatal("missing legacy-six-field-payload violation")
+	}
+
+	if !violator.alwaysInvalid {
+		t.Fatal("legacy-six-field-payload must be marked alwaysInvalid")
+	}
+
+	for _, ext := range []txtypes.FrameExtensions{0, txtypes.FrameExtAll} {
+		t.Run(ext.String(), func(t *testing.T) {
+			frameTx := validFrameTx(ext)
+			if ext.Has(txtypes.FrameExtKeyedNonces) {
+				frameTx.WithNonceKeys([]*uint256.Int{uint256.NewInt(7)}, 1)
+			}
+
+			signTestTx(t, frameTx, testKey)
+
+			tx := txtypes.NewTx(frameTx)
+
+			raw, err := tx.MarshalNetwork()
+			if err != nil {
+				t.Fatalf("MarshalNetwork: %v", err)
+			}
+
+			mutated, applicable := violator.mutateSigned(tx, raw)
+			if !applicable {
+				t.Fatal("legacy-six-field-payload reported not applicable")
+			}
+
+			if len(mutated) <= 1 || mutated[0] != txtypes.FrameTxType {
+				t.Fatalf("unexpected type byte: %x", mutated)
+			}
+
+			var origFields, sixFields []rlp.RawValue
+			if err := rlp.DecodeBytes(raw[1:], &origFields); err != nil {
+				t.Fatalf("decode original fields: %v", err)
+			}
+
+			if err := rlp.DecodeBytes(mutated[1:], &sixFields); err != nil {
+				t.Fatalf("decode mutated fields: %v", err)
+			}
+
+			if len(sixFields) != 6 {
+				t.Fatalf("mutated payload has %d fields, want 6", len(sixFields))
+			}
+
+			if string(sixFields[0]) != string(origFields[0]) || string(sixFields[1]) != string(origFields[2]) {
+				t.Fatal("mutated payload did not preserve chain_id and nonce after dropping nonce_keys")
+			}
+
+			if _, err := txtypes.DecodeTx(mutated); err == nil {
+				t.Fatal("txtypes.DecodeTx accepted legacy 6-field payload")
+			}
+		})
+	}
+
+	t.Run("sidecar-wrapper", func(t *testing.T) {
+		frameTx := validFrameTx(0)
+		frameTx.BlobHashes = []common.Hash{{txtypes.VersionedHashVersionKZG, 0x01}}
+		frameTx.SetBlobSidecar(&txtypes.BlobSidecar{
+			Version:     txtypes.FrameBlobSidecarVersion1,
+			Blobs:       []kzg4844.Blob{{}},
+			Commitments: []kzg4844.Commitment{{}},
+			Proofs:      []kzg4844.Proof{{}},
+		})
+		signTestTx(t, frameTx, testKey)
+
+		tx := txtypes.NewTx(frameTx)
+
+		raw, err := tx.MarshalNetwork()
+		if err != nil {
+			t.Fatalf("MarshalNetwork: %v", err)
+		}
+
+		mutated, applicable := violator.mutateSigned(tx, raw)
+		if !applicable {
+			t.Fatal("legacy-six-field-payload reported not applicable for sidecar tx")
+		}
+
+		var wrapper []rlp.RawValue
+		if err := rlp.DecodeBytes(mutated[1:], &wrapper); err != nil || len(wrapper) != 5 {
+			t.Fatalf("sidecar wrapper malformed after mutation: len=%d err=%v", len(wrapper), err)
+		}
+
+		var sixFields []rlp.RawValue
+		if err := rlp.DecodeBytes(wrapper[0], &sixFields); err != nil || len(sixFields) != 6 {
+			t.Fatalf("inner sidecar tx has %d fields (err=%v), want 6", len(sixFields), err)
+		}
+
+		if _, err := txtypes.DecodeTx(mutated); err == nil {
+			t.Fatal("txtypes.DecodeTx accepted sidecar-wrapped legacy 6-field payload")
+		}
+	})
+
+	t.Run("non-frame-not-applicable", func(t *testing.T) {
+		nonFrame := []byte{txtypes.DynamicFeeTxType, 0xc0}
+		if _, applicable := violator.mutateSigned(nil, nonFrame); applicable {
+			t.Fatal("legacy-six-field-payload reported applicable for non-frame tx")
+		}
+	})
 }

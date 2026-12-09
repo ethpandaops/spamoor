@@ -101,7 +101,7 @@ func TestFrameFeeBudgetRoundTrip(t *testing.T) {
 	}
 }
 
-// TestFrameSigHashCommitsToProofLength checks that an uncommitted proof's bytes are
+// TestFrameSigHashCommitsToProofLength checks that a PROOF frame's proof bytes are
 // elided to their length: rewriting proof bytes keeps the hash, changing length does not.
 func TestFrameSigHashCommitsToProofLength(t *testing.T) {
 	sender := crypto.PubkeyToAddress(mustKey(t).PublicKey)
@@ -111,7 +111,7 @@ func TestFrameSigHashCommitsToProofLength(t *testing.T) {
 
 	copy(tx.Frames[0].Data[ProofClaimLength:], bytes.Repeat([]byte{0x02}, Secp256k1ProofLength))
 	if sigHash(t, tx) != base {
-		t.Fatal("rewriting uncommitted proof bytes changed the signature hash")
+		t.Fatal("rewriting proof bytes changed the signature hash")
 	}
 
 	tx.Frames[0].Data = append(tx.Frames[0].Data, 0x03)

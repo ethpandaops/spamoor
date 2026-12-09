@@ -116,13 +116,9 @@ func (tx *FrameTx) WithSingleUseNonceKeys(keys []*uint256.Int) *FrameTx {
 	return tx.WithNonceKeys(keys, MaxNonceSeq)
 }
 
-// WithLegacyNonce selects the sender's account nonce (an empty key set when EIP-8250
-// is active). NonceSeq is left for the caller to set.
+// WithLegacyNonce clears NonceKeys so the transaction uses the sender's account nonce
+// (empty nonce_keys). NonceSeq and Extensions are left unchanged.
 func (tx *FrameTx) WithLegacyNonce() *FrameTx {
-	if !tx.HasKeyedNonces() {
-		return tx
-	}
-
 	tx.NonceKeys = nil
 
 	return tx

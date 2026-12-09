@@ -8,6 +8,7 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 
 	"github.com/ethpandaops/spamoor/spamoor"
@@ -411,6 +412,14 @@ var violations = []violation{
 		},
 	},
 	{
+		// Pre-EIPs#12852 6-field payload omitting nonce_keys: every conformant client
+		// must reject it at RLP decode, catching clients still accepting the legacy
+		// 6-field layout.
+		name:          "legacy-six-field-payload",
+		alwaysInvalid: true,
+		rewrite:       stripNonceKeysField,
+	},
+	{
 		// Flipping s to its high form keeps the signature recoverable but
 		// non-canonical, which the protocol excludes so that each signature has
 		// exactly one valid encoding.
@@ -438,9 +447,9 @@ func insertAfterProofs(tx *txtypes.FrameTx, frame *txtypes.Frame) {
 	tx.Frames = frames
 }
 
-// errViolationNotApplicable reports that a mutation cannot be expressed on this chain's
-// envelope, so the transaction is sent unmutated rather than sent wrong.
-var errViolationNotApplicable = fmt.Errorf("violation not applicable to this envelope")
+// errViolationNotApplicable reports that a mutation cannot be expressed for this
+// transaction or active extension set, so the transaction is skipped rather than sent wrong.
+var errViolationNotApplicable = fmt.Errorf("violation not applicable to this transaction")
 
 // violationNames lists the catalog for the draw and for help text.
 func violationNames() []string {
@@ -622,4 +631,69 @@ func corruptP256Signature(tx *txtypes.Transaction, raw []byte) []byte {
 	}
 
 	return raw
+}
+
+// stripNonceKeysField rewrites a canonical 7-field frame transaction payload (or its
+// EIP-7594 sidecar wrapper) into the legacy pre-EIPs#12852 6-field payload by omitting
+// the nonce_keys element at index 1.
+func stripNonceKeysField(_ *txtypes.Transaction, raw []byte) []byte {
+	if len(raw) <= 1 || raw[0] != txtypes.FrameTxType {
+		return raw
+	}
+
+	firstElem, _, err := rlp.SplitList(raw[1:])
+	if err != nil {
+		return raw
+	}
+
+	firstKind, _, _, err := rlp.Split(firstElem)
+	if err != nil {
+		return raw
+	}
+
+	// EIP-7594 sidecar wrapper: [tx_body, version, blobs, commitments, proofs].
+	if firstKind == rlp.List {
+		var wrapper []rlp.RawValue
+		if err := rlp.DecodeBytes(raw[1:], &wrapper); err != nil || len(wrapper) != 5 {
+			return raw
+		}
+
+		stripped, ok := stripSecondRLPField(wrapper[0])
+		if !ok {
+			return raw
+		}
+
+		wrapper[0] = stripped
+
+		encoded, err := rlp.EncodeToBytes(wrapper)
+		if err != nil {
+			return raw
+		}
+
+		return append([]byte{txtypes.FrameTxType}, encoded...)
+	}
+
+	stripped, ok := stripSecondRLPField(raw[1:])
+	if !ok {
+		return raw
+	}
+
+	return append([]byte{txtypes.FrameTxType}, stripped...)
+}
+
+// stripSecondRLPField removes element 1 (nonce_keys) from a 7-field RLP list.
+func stripSecondRLPField(payload []byte) ([]byte, bool) {
+	var fields []rlp.RawValue
+	if err := rlp.DecodeBytes(payload, &fields); err != nil || len(fields) != 7 {
+		return nil, false
+	}
+
+	six := append(append([]rlp.RawValue{}, fields[0]), fields[2:]...)
+
+	encoded, err := rlp.EncodeToBytes(six)
+	if err != nil {
+		return nil, false
+	}
+
+	return encoded, true
 }

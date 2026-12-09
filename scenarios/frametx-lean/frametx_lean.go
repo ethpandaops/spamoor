@@ -340,8 +340,8 @@ func (s *Scenario) Run(ctx context.Context) error {
 	return err
 }
 
-// checkFrameTxSupport waits for the chain to implement EIP-8141 and takes over the
-// envelope it runs.
+// checkFrameTxSupport waits for the chain to implement EIP-8141 and adopts its active
+// protocol extensions.
 func (s *Scenario) checkFrameTxSupport(ctx context.Context) error {
 	txpool := s.walletPool.GetTxPool()
 
@@ -355,13 +355,13 @@ func (s *Scenario) checkFrameTxSupport(ctx context.Context) error {
 	}
 
 	if !s.autoDetect {
-		s.logger.Infof("using pinned frame transaction envelope: %s", s.extensions)
+		s.logger.Infof("using pinned frame transaction extensions: %s", s.extensions)
 
 		return nil
 	}
 
 	s.extensions = support.Extensions
-	s.logger.Infof("detected frame transaction envelope: %s", support.Extensions)
+	s.logger.Infof("detected frame transaction extensions: %s", support.Extensions)
 
 	return nil
 }

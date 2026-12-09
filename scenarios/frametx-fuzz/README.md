@@ -13,9 +13,9 @@ a seeded generator and reports coverage.
 ## What it does, and what it deliberately does not
 
 A frame transaction is not one call with parameters. It is a list of calls, a validation grammar in
-front of that list, an envelope whose shape depends on which EIPs the chain runs, and a receipt
-reporting a result per frame. The scenario's job is to **reach every combination of those**, not to
-decide what each one should produce.
+front of that list, a canonical payload whose active protocol extensions depend on which EIPs the
+chain runs, and a receipt reporting a result per frame. The scenario's job is to **reach every
+combination of those**, not to decide what each one should produce.
 
 That distinction is deliberate. Whether a frame should have failed, what an instruction should have
 returned, whether a shape ought to propagate — each is a reading of a specification that is still
@@ -208,7 +208,7 @@ spamoor frametx-fuzz -p "<PRIVKEY>" -h http://rpc-host:8545 -t 10
   account code a deploy-led prefix creates)
 
 ### Frame settings
-- `--envelope` — Pin the payload shape: `auto` (default), `base`, `keyed`, `full`
+- `--envelope` — Pin the protocol extension set: `auto` (default), `base`, `keyed`, `full`
 - `--assert-frames` — EIP-7906 `ASSERT` frames: `auto` (probe the chain), `on`, `off`
 - `--user-op-gas`, `--verify-gas`, `--state-gas`, `--amount`, `--expiry-offset`, `--data`
 
@@ -226,9 +226,9 @@ ordinary scenario's starves the generator at a few transactions per block whatev
 ## Requirements
 
 The chain must have an account at the EIP-8141 expiry verifier (`0x81413f0c…FfFf`). On a chain without
-it the scenario warns and re-probes every 30 seconds instead of failing. The envelope shape and the two
-extensions are read from their contracts the same way, and `--pre-amsterdam-fee-model` is incompatible:
-frame transactions need the EIP-8037 gas model.
+it the scenario warns and re-probes every 30 seconds instead of failing. The active protocol extensions
+(EIP-8250 keyed nonces and EIP-8272 recent roots) are read from their contracts the same way, and
+`--pre-amsterdam-fee-model` is incompatible: frame transactions need the EIP-8037 gas model.
 
 The contracts are ordinary contracts and devnet genesis files carry them from block 0, before the fork
 activates, so finding them does not mean frame transactions are accepted yet. Before probing

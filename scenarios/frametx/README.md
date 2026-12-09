@@ -56,7 +56,7 @@ run. Use `--verify-frames=false` to send load without checking.
 
 ### Frame Settings
 - `--shapes` - Weighted list of frame shapes to send (default: `all`)
-- `--envelope` - Envelope shape to encode: `auto` (default), `full`, `keyed`, `base`
+- `--envelope` - Protocol extension set: `auto` (default), `full`, `keyed`, `base`
 - `--frames-per-tx` - Number of user operation frames for the `batch` shape (default: 4)
 - `--user-op-gas` - Execution gas limit per user operation frame (default: 30000)
 - `--verify-gas` - Execution gas limit for validation frames (default: 5000)
