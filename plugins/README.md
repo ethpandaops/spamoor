@@ -40,8 +40,14 @@ import (
 var PluginDescriptor = scenario.PluginDescriptor{
     Name:        "my-plugin",
     Description: "Description of what this plugin does",
-    Scenarios: []*scenario.Descriptor{
-        &scenario1.ScenarioDescriptor,
+    Categories: []*scenario.Category{
+        {
+            Name:        "Simple",
+            Description: "Simple scenarios",
+            Descriptors: []*scenario.Descriptor{
+                &scenario1.ScenarioDescriptor,
+            },
+        },
     },
 }
 ```
@@ -52,11 +58,12 @@ When building plugin archives with `make plugins`, a `plugin.yaml` metadata file
 
 ```yaml
 name: my-plugin
+module: github.com/example/my-plugin  # Optional: overrides go.mod / default module path
 build_time: "2024-01-01T00:00:00Z"
 git_version: "v1.0.0"
 ```
 
-> **Note:** You don't need to create `plugin.yaml` manually - it's auto-generated during `make plugins`. Local path plugins also don't require it - the directory name is used as the plugin name.
+> **Note:** When building in-tree plugins with `make plugins`, `plugin.yaml` is auto-generated. Standalone plugin repositories can include their own `go.mod` and `plugin.yaml` and be loaded directly from a local directory, a `.tar.gz` file, or a GitHub archive URL (`https://github.com/<org>/<repo>/archive/...tar.gz`). The loader automatically unwraps single top-level directory archive prefixes and mounts the plugin at its `go.mod` module path (or `plugin.yaml` `module:` override), falling back to `github.com/ethpandaops/spamoor/plugins/<name>`.
 
 ## Creating a Scenario
 
@@ -155,11 +162,12 @@ The Yaegi interpreter has some limitations compared to compiled Go:
 The following packages are pre-extracted and available for plugins:
 
 - Standard library (`fmt`, `context`, `time`, etc.)
-- `github.com/ethereum/go-ethereum/*` (accounts, common, core, crypto, etc.)
+- `github.com/ethereum/go-ethereum/*` (accounts, common, core, crypto, event, rpc, etc.)
 - `github.com/ethpandaops/spamoor/scenario`
-- `github.com/ethpandaops/spamoor/spamoor`
+- `github.com/ethpandaops/spamoor/spamoor` (including `Client.CallContract`, `Client.CallRPC`, `RPCErrorCode`)
 - `github.com/ethpandaops/spamoor/txbuilder`
-- `github.com/ethpandaops/spamoor/utils`
+- `github.com/ethpandaops/spamoor/txtypes`
+- `github.com/ethpandaops/spamoor/utils` (including `CompileGeas`)
 - `github.com/sirupsen/logrus`
 - `github.com/spf13/pflag`
 - `github.com/holiman/uint256`

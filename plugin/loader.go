@@ -3,18 +3,23 @@ package plugin
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ethpandaops/spamoor/plugin/symbols"
 	"github.com/ethpandaops/spamoor/scenario"
@@ -24,8 +29,14 @@ import (
 )
 
 const (
+	// DefaultPluginModulePrefix is the fallback Go module prefix when a plugin
+	// does not declare a module path in plugin.yaml or go.mod.
+	DefaultPluginModulePrefix = "github.com/ethpandaops/spamoor/plugins"
+
 	// PluginBasePath is the base path where plugins are mounted in the virtual GOPATH.
-	PluginBasePath = "src/github.com/ethpandaops/spamoor/plugins"
+	PluginBasePath = "src/" + DefaultPluginModulePrefix
+
+	defaultHTTPTimeout = 30 * time.Second
 )
 
 // PluginLoader handles loading plugins from various sources at runtime.
@@ -33,6 +44,7 @@ type PluginLoader struct {
 	logger           *logrus.Entry
 	pluginRegistry   *PluginRegistry
 	scenarioRegistry *scenario.Registry
+	httpClient       *http.Client
 	mu               sync.Mutex
 	cleanupFn        func(*LoadedPlugin) // callback for cleanup notifications
 }
@@ -47,6 +59,9 @@ func NewPluginLoader(
 		logger:           logger.WithField("component", "plugin-loader"),
 		pluginRegistry:   pluginRegistry,
 		scenarioRegistry: scenarioRegistry,
+		httpClient: &http.Client{
+			Timeout: defaultHTTPTimeout,
+		},
 	}
 }
 
@@ -92,18 +107,26 @@ func (l *PluginLoader) LoadFromFile(filePath string) (*LoadedPlugin, error) {
 }
 
 // LoadFromReader loads a plugin from a tar(.gz) stream.
-// It first extracts and parses plugin.yaml to get the plugin name,
-// then extracts the full archive to the appropriate directory structure.
+// It first extracts and parses plugin.yaml (and optional go.mod) to determine
+// the plugin name and Go module path, then extracts the full archive to the
+// appropriate directory structure. Archives wrapped in a single top-level
+// directory (such as GitHub release/branch tarballs) are unwrapped automatically.
 // If compressed is true, the stream is treated as gzip-compressed.
 func (l *PluginLoader) LoadFromReader(data io.Reader, compressed bool) (*LoadedPlugin, error) {
-	// Read all data into memory so we can scan for plugin.yaml first
+	// Read all data into memory so we can inspect headers and metadata first
 	allData, err := io.ReadAll(data)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read plugin data: %w", err)
 	}
 
-	// Extract and parse plugin.yaml from the archive
-	metadata, err := l.extractMetadataFromTar(allData, compressed)
+	// Detect optional single common top-level directory prefix (e.g., GitHub archives)
+	stripPrefix, err := detectTarStripPrefix(allData, compressed)
+	if err != nil {
+		return nil, fmt.Errorf("failed to inspect plugin archive: %w", err)
+	}
+
+	// Extract and parse plugin.yaml (and optional go.mod) from the archive
+	metadata, goModData, err := l.extractMetadataFromTar(allData, compressed, stripPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read plugin metadata: %w", err)
 	}
@@ -111,8 +134,13 @@ func (l *PluginLoader) LoadFromReader(data io.Reader, compressed bool) (*LoadedP
 	// Use name from metadata instead of filename
 	actualPluginName := metadata.Name
 
-	l.logger.Debugf("loading plugin '%s' (build: %s, version: %s)",
-		metadata.Name, metadata.BuildTime, metadata.GitVersion)
+	modulePath, err := resolveModulePath(actualPluginName, metadata, goModData)
+	if err != nil {
+		return nil, fmt.Errorf("invalid plugin module path: %w", err)
+	}
+
+	l.logger.Debugf("loading plugin '%s' (module: %s, build: %s, version: %s)",
+		metadata.Name, modulePath, metadata.BuildTime, metadata.GitVersion)
 
 	// Now extract the full archive
 	var tarReader io.Reader = bytes.NewReader(allData)
@@ -127,14 +155,14 @@ func (l *PluginLoader) LoadFromReader(data io.Reader, compressed bool) (*LoadedP
 		tarReader = gzReader
 	}
 
-	// Create temp directory for this plugin using the actual plugin name
-	tempDir, pluginPath, err := l.createTempDir(actualPluginName)
+	// Create temp directory for this plugin using the resolved module path
+	tempDir, pluginPath, err := l.createTempDir(actualPluginName, modulePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create temp directory: %w", err)
 	}
 
 	// Extract tar to the plugin path
-	err = l.extractTar(tarReader, pluginPath)
+	err = l.extractTar(tarReader, pluginPath, stripPrefix)
 	if err != nil {
 		os.RemoveAll(tempDir)
 		return nil, fmt.Errorf("failed to extract plugin: %w", err)
@@ -142,7 +170,7 @@ func (l *PluginLoader) LoadFromReader(data io.Reader, compressed bool) (*LoadedP
 
 	// Load from the temp directory filesystem
 	filesys := NewSymlinkFS(tempDir)
-	desc, err := l.loadFromFS(actualPluginName, filesys)
+	desc, err := l.loadFromFS(actualPluginName, modulePath, filesys)
 	if err != nil {
 		os.RemoveAll(tempDir)
 		return nil, err
@@ -153,14 +181,53 @@ func (l *PluginLoader) LoadFromReader(data io.Reader, compressed bool) (*LoadedP
 	return loaded, nil
 }
 
-// extractMetadataFromTar extracts and parses plugin.yaml from a tar archive.
-func (l *PluginLoader) extractMetadataFromTar(data []byte, compressed bool) (*PluginMetadata, error) {
+// cleanTarEntryPath normalizes a tar entry name using forward slashes, strips
+// leading "./" or "/", and rejects path traversal segments.
+func cleanTarEntryPath(name string) (string, error) {
+	clean := path.Clean(strings.ReplaceAll(name, "\\", "/"))
+	clean = strings.TrimPrefix(clean, "./")
+	clean = strings.TrimPrefix(clean, "/")
+
+	if clean == "" || clean == "." {
+		return "", nil
+	}
+
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", fmt.Errorf("invalid tar path: %s", name)
+	}
+
+	return clean, nil
+}
+
+// stripTarPrefix removes a detected single top-level directory prefix from a
+// cleaned tar entry path. Returns ok=false for the wrapper directory itself.
+func stripTarPrefix(cleanPath, stripPrefix string) (string, bool) {
+	if stripPrefix == "" {
+		return cleanPath, true
+	}
+
+	if cleanPath == stripPrefix {
+		return "", false
+	}
+
+	if rest, ok := strings.CutPrefix(cleanPath, stripPrefix+"/"); ok {
+		return rest, true
+	}
+
+	return cleanPath, true
+}
+
+// detectTarStripPrefix checks whether all files and directories in a tar archive
+// sit under a single common top-level directory (such as GitHub's "<repo>-<ref>/"
+// archive prefix). Returns the prefix without trailing slash, or empty string if
+// files exist at archive root or across multiple top-level directories.
+func detectTarStripPrefix(data []byte, compressed bool) (string, error) {
 	var tarReader io.Reader = bytes.NewReader(data)
 
 	if compressed {
 		gzReader, err := gzip.NewReader(bytes.NewReader(data))
 		if err != nil {
-			return nil, fmt.Errorf("failed to create gzip reader: %w", err)
+			return "", fmt.Errorf("failed to create gzip reader: %w", err)
 		}
 		defer gzReader.Close()
 
@@ -169,6 +236,10 @@ func (l *PluginLoader) extractMetadataFromTar(data []byte, compressed bool) (*Pl
 
 	tr := tar.NewReader(tarReader)
 
+	var candidate string
+	hasCommonPrefix := true
+	hasNestedEntry := false
+
 	for {
 		header, err := tr.Next()
 		if err == io.EOF {
@@ -176,25 +247,195 @@ func (l *PluginLoader) extractMetadataFromTar(data []byte, compressed bool) (*Pl
 		}
 
 		if err != nil {
-			return nil, fmt.Errorf("failed to read tar entry: %w", err)
+			return "", fmt.Errorf("failed to read tar entry: %w", err)
 		}
 
-		// Look for plugin.yaml at the root level
-		cleanPath := filepath.Clean(header.Name)
-		cleanPath = strings.TrimPrefix(cleanPath, "./")
-		cleanPath = strings.TrimPrefix(cleanPath, "/")
+		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeDir {
+			continue
+		}
 
-		if cleanPath == PluginMetadataFile && header.Typeflag == tar.TypeReg {
-			content, err := io.ReadAll(tr)
-			if err != nil {
-				return nil, fmt.Errorf("failed to read %s: %w", PluginMetadataFile, err)
-			}
+		cleanPath, err := cleanTarEntryPath(header.Name)
+		if err != nil {
+			return "", err
+		}
 
-			return ParsePluginMetadata(content)
+		if cleanPath == "" {
+			continue
+		}
+
+		top, _, hasSlash := strings.Cut(cleanPath, "/")
+		if !hasSlash && header.Typeflag != tar.TypeDir {
+			// A regular file sits directly at the archive root.
+			hasCommonPrefix = false
+			continue
+		}
+
+		if candidate == "" {
+			candidate = top
+		} else if candidate != top {
+			hasCommonPrefix = false
+		}
+
+		if hasSlash {
+			hasNestedEntry = true
 		}
 	}
 
-	return nil, fmt.Errorf("%s not found in plugin archive (required for tar.gz plugins)", PluginMetadataFile)
+	if hasCommonPrefix && candidate != "" && hasNestedEntry {
+		return candidate, nil
+	}
+
+	return "", nil
+}
+
+// extractMetadataFromTar extracts and parses plugin.yaml (and optional go.mod)
+// from a tar archive, stripping stripPrefix when non-empty.
+func (l *PluginLoader) extractMetadataFromTar(data []byte, compressed bool, stripPrefix string) (*PluginMetadata, []byte, error) {
+	var tarReader io.Reader = bytes.NewReader(data)
+
+	if compressed {
+		gzReader, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to create gzip reader: %w", err)
+		}
+		defer gzReader.Close()
+
+		tarReader = gzReader
+	}
+
+	tr := tar.NewReader(tarReader)
+
+	var metadata *PluginMetadata
+	var goModData []byte
+
+	for {
+		header, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to read tar entry: %w", err)
+		}
+
+		if header.Typeflag != tar.TypeReg {
+			continue
+		}
+
+		cleanPath, err := cleanTarEntryPath(header.Name)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		cleanPath, ok := stripTarPrefix(cleanPath, stripPrefix)
+		if !ok || cleanPath == "" {
+			continue
+		}
+
+		switch cleanPath {
+		case PluginMetadataFile:
+			content, err := io.ReadAll(tr)
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to read %s: %w", PluginMetadataFile, err)
+			}
+
+			parsed, err := ParsePluginMetadata(content)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			metadata = parsed
+		case "go.mod":
+			content, err := io.ReadAll(tr)
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to read go.mod: %w", err)
+			}
+
+			goModData = content
+		}
+	}
+
+	if metadata == nil {
+		return nil, nil, fmt.Errorf("%s not found in plugin archive (required for tar.gz plugins)", PluginMetadataFile)
+	}
+
+	return metadata, goModData, nil
+}
+
+// parseGoModModule extracts the module path from a go.mod file's contents.
+func parseGoModModule(data []byte) string {
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "//") {
+			continue
+		}
+
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+
+		if rest, ok := strings.CutPrefix(line, "module"); ok && len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t') {
+			mod := strings.TrimSpace(rest)
+			if unquoted, err := strconv.Unquote(mod); err == nil {
+				mod = unquoted
+			}
+
+			return strings.TrimSpace(mod)
+		}
+	}
+
+	return ""
+}
+
+// validateModulePath ensures a Go module path is safe to mount under a virtual GOPATH.
+func validateModulePath(modulePath string) error {
+	if modulePath == "" {
+		return fmt.Errorf("module path is empty")
+	}
+
+	if strings.ContainsAny(modulePath, "\\ \t\r\n") {
+		return fmt.Errorf("module path %q contains invalid characters", modulePath)
+	}
+
+	if strings.HasPrefix(modulePath, "/") || strings.HasSuffix(modulePath, "/") {
+		return fmt.Errorf("module path %q must not start or end with '/'", modulePath)
+	}
+
+	if path.Clean(modulePath) != modulePath {
+		return fmt.Errorf("module path %q is not clean", modulePath)
+	}
+
+	for _, seg := range strings.Split(modulePath, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("module path %q contains invalid segment %q", modulePath, seg)
+		}
+	}
+
+	return nil
+}
+
+// resolveModulePath determines the Go import path to mount a plugin under in Yaegi's
+// virtual GOPATH. Precedence: plugin.yaml module field, go.mod module directive, then
+// the default github.com/ethpandaops/spamoor/plugins/<pluginName> path.
+func resolveModulePath(pluginName string, metadata *PluginMetadata, goModData []byte) (string, error) {
+	var modulePath string
+
+	if metadata != nil && strings.TrimSpace(metadata.Module) != "" {
+		modulePath = strings.TrimSpace(metadata.Module)
+	} else if len(goModData) > 0 {
+		modulePath = parseGoModModule(goModData)
+	}
+
+	if modulePath == "" {
+		modulePath = fmt.Sprintf("%s/%s", DefaultPluginModulePrefix, pluginName)
+	}
+
+	if err := validateModulePath(modulePath); err != nil {
+		return "", err
+	}
+
+	return modulePath, nil
 }
 
 // LoadFromURL loads a plugin from a remote URL (tar.gz).
@@ -202,7 +443,12 @@ func (l *PluginLoader) extractMetadataFromTar(data []byte, compressed bool) (*Pl
 func (l *PluginLoader) LoadFromURL(url string) (*LoadedPlugin, error) {
 	l.logger.Infof("downloading plugin from URL: %s", url)
 
-	resp, err := http.Get(url)
+	httpClient := l.httpClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+
+	resp, err := httpClient.Get(url)
 	if err != nil {
 		return nil, fmt.Errorf("failed to download plugin: %w", err)
 	}
@@ -225,8 +471,8 @@ func (l *PluginLoader) LoadFromURL(url string) (*LoadedPlugin, error) {
 
 // LoadFromLocalPath loads a plugin from a local directory path.
 // This creates a symlink in the temp directory to the local path.
-// Local path plugins use the directory name as plugin name and spamoor's
-// build info for version metadata (no plugin.yaml required).
+// Local path plugins use plugin.yaml if present, otherwise the directory name
+// and spamoor's build info for version metadata (no plugin.yaml required).
 func (l *PluginLoader) LoadFromLocalPath(localPath string) (*LoadedPlugin, error) {
 	// Resolve to absolute path
 	absPath, err := filepath.Abs(localPath)
@@ -244,17 +490,48 @@ func (l *PluginLoader) LoadFromLocalPath(localPath string) (*LoadedPlugin, error
 		return nil, fmt.Errorf("path is not a directory: %s", absPath)
 	}
 
-	// Derive plugin name from directory name
+	// Derive plugin name from directory name and default metadata from spamoor build info
 	pluginName := filepath.Base(absPath)
-
-	// Create metadata using directory name and spamoor's build info
 	metadata := NewLocalPluginMetadata(pluginName)
 
-	l.logger.Debugf("loading local plugin '%s' (using spamoor build: %s, version: %s)",
-		metadata.Name, metadata.BuildTime, metadata.GitVersion)
+	// Load optional plugin.yaml if present in the local directory
+	if metaBytes, err := os.ReadFile(filepath.Join(absPath, PluginMetadataFile)); err == nil {
+		parsed, parseErr := ParsePluginMetadata(metaBytes)
+		if parseErr != nil {
+			return nil, fmt.Errorf("failed to read local %s: %w", PluginMetadataFile, parseErr)
+		}
+
+		pluginName = parsed.Name
+		metadata.Name = parsed.Name
+		metadata.Module = parsed.Module
+		if parsed.BuildTime != "" {
+			metadata.BuildTime = parsed.BuildTime
+		}
+		if parsed.GitVersion != "" {
+			metadata.GitVersion = parsed.GitVersion
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("failed to read local %s: %w", PluginMetadataFile, err)
+	}
+
+	// Load optional go.mod to discover the plugin's Go module path
+	var goModData []byte
+	if data, err := os.ReadFile(filepath.Join(absPath, "go.mod")); err == nil {
+		goModData = data
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("failed to read local go.mod: %w", err)
+	}
+
+	modulePath, err := resolveModulePath(pluginName, metadata, goModData)
+	if err != nil {
+		return nil, fmt.Errorf("invalid plugin module path: %w", err)
+	}
+
+	l.logger.Debugf("loading local plugin '%s' (module: %s, build: %s, version: %s)",
+		metadata.Name, modulePath, metadata.BuildTime, metadata.GitVersion)
 
 	// Create temp directory
-	tempDir, pluginPath, err := l.createTempDir(pluginName)
+	tempDir, pluginPath, err := l.createTempDir(pluginName, modulePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create temp directory: %w", err)
 	}
@@ -268,7 +545,7 @@ func (l *PluginLoader) LoadFromLocalPath(localPath string) (*LoadedPlugin, error
 
 	// Load using SymlinkFS which follows symlinks
 	filesys := NewSymlinkFS(tempDir)
-	desc, err := l.loadFromFS(pluginName, filesys)
+	desc, err := l.loadFromFS(pluginName, modulePath, filesys)
 	if err != nil {
 		os.RemoveAll(tempDir)
 		return nil, err
@@ -281,15 +558,21 @@ func (l *PluginLoader) LoadFromLocalPath(localPath string) (*LoadedPlugin, error
 
 // createTempDir creates the temp directory structure for a plugin.
 // Returns the base temp dir and the plugin path within it.
-func (l *PluginLoader) createTempDir(pluginName string) (tempDir, pluginPath string, err error) {
+func (l *PluginLoader) createTempDir(pluginName, modulePath string) (tempDir, pluginPath string, err error) {
 	// Create base temp directory
 	tempDir, err = os.MkdirTemp("", fmt.Sprintf("spamoor-plugin-%s-", pluginName))
 	if err != nil {
 		return "", "", fmt.Errorf("failed to create temp directory: %w", err)
 	}
 
-	// Create the GOPATH structure: src/github.com/ethpandaops/spamoor/plugins/<plugin-name>
-	pluginPath = filepath.Join(tempDir, PluginBasePath, pluginName)
+	// Create the GOPATH structure: src/<modulePath>
+	srcDir := filepath.Clean(filepath.Join(tempDir, "src"))
+	pluginPath = filepath.Clean(filepath.Join(srcDir, filepath.FromSlash(modulePath)))
+
+	if !strings.HasPrefix(pluginPath, srcDir+string(os.PathSeparator)) {
+		os.RemoveAll(tempDir)
+		return "", "", fmt.Errorf("invalid plugin module path: %s", modulePath)
+	}
 
 	// Create parent directories (but not the pluginPath itself - it will be created/symlinked)
 	parentPath := filepath.Dir(pluginPath)
@@ -302,10 +585,14 @@ func (l *PluginLoader) createTempDir(pluginName string) (tempDir, pluginPath str
 	return tempDir, pluginPath, nil
 }
 
-// extractTar extracts a tar archive to the given destination directory.
-func (l *PluginLoader) extractTar(tarReader io.Reader, destDir string) error {
+// extractTar extracts a tar archive to the given destination directory,
+// optionally stripping a single top-level directory prefix.
+func (l *PluginLoader) extractTar(tarReader io.Reader, destDir, stripPrefix string) error {
+	cleanDestDir := filepath.Clean(destDir)
+	destPrefix := cleanDestDir + string(os.PathSeparator)
+
 	// Create destination directory
-	err := os.MkdirAll(destDir, 0755)
+	err := os.MkdirAll(cleanDestDir, 0755)
 	if err != nil {
 		return fmt.Errorf("failed to create destination directory: %w", err)
 	}
@@ -322,21 +609,35 @@ func (l *PluginLoader) extractTar(tarReader io.Reader, destDir string) error {
 			return fmt.Errorf("failed to read tar entry: %w", err)
 		}
 
-		// Clean the path and remove leading "./" or "/"
-		cleanPath := filepath.Clean(header.Name)
-		cleanPath = strings.TrimPrefix(cleanPath, "./")
-		cleanPath = strings.TrimPrefix(cleanPath, "/")
+		cleanPath, err := cleanTarEntryPath(header.Name)
+		if err != nil {
+			return err
+		}
 
-		targetPath := filepath.Join(destDir, cleanPath)
+		if cleanPath == "" {
+			continue
+		}
 
-		// Ensure the target path is within destDir (prevent path traversal)
-		if !strings.HasPrefix(targetPath, destDir) {
+		cleanPath, ok := stripTarPrefix(cleanPath, stripPrefix)
+		if !ok || cleanPath == "" {
+			continue
+		}
+
+		targetPath := filepath.Clean(filepath.Join(cleanDestDir, filepath.FromSlash(cleanPath)))
+
+		// Ensure the target path is within cleanDestDir (prevent path traversal / zip-slip)
+		if targetPath != cleanDestDir && !strings.HasPrefix(targetPath, destPrefix) {
 			return fmt.Errorf("invalid tar path: %s", header.Name)
 		}
 
 		switch header.Typeflag {
 		case tar.TypeDir:
-			err = os.MkdirAll(targetPath, header.FileInfo().Mode())
+			dirMode := header.FileInfo().Mode().Perm()
+			if dirMode&0700 != 0700 {
+				dirMode |= 0700
+			}
+
+			err = os.MkdirAll(targetPath, dirMode)
 			if err != nil {
 				return fmt.Errorf("failed to create directory %s: %w", targetPath, err)
 			}
@@ -348,7 +649,7 @@ func (l *PluginLoader) extractTar(tarReader io.Reader, destDir string) error {
 			}
 
 			// Create file
-			outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, header.FileInfo().Mode())
+			outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, header.FileInfo().Mode().Perm())
 			if err != nil {
 				return fmt.Errorf("failed to create file %s: %w", targetPath, err)
 			}
@@ -364,16 +665,13 @@ func (l *PluginLoader) extractTar(tarReader io.Reader, destDir string) error {
 	return nil
 }
 
-// loadFromFS interprets a plugin from a filesystem.
-func (l *PluginLoader) loadFromFS(pluginName string, filesys fs.FS) (*scenario.PluginDescriptor, error) {
+// loadFromFS interprets a plugin from a filesystem using its Go module import path.
+func (l *PluginLoader) loadFromFS(pluginName, modulePath string, filesys fs.FS) (*scenario.PluginDescriptor, error) {
 	// Create interpreter with the filesystem as GOPATH source
 	i := l.newInterpreter(filesys)
 
-	// Import the main plugin package
-	pluginPkg := fmt.Sprintf("github.com/ethpandaops/spamoor/plugins/%s", pluginName)
-
 	// First, import the package (using safeEval to catch panics)
-	_, err := l.safeEval(i, fmt.Sprintf(`import plugin "%s"`, pluginPkg))
+	_, err := l.safeEval(i, fmt.Sprintf(`import plugin %q`, modulePath))
 	if err != nil {
 		return nil, l.wrapEvalError(pluginName, err)
 	}

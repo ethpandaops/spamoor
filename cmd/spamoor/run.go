@@ -73,6 +73,7 @@ func RunCommand(args []string) {
 	// Load plugins if specified
 	if len(cliArgs.plugins) > 0 {
 		pluginLoader := plugin.NewPluginLoader(logger, pluginRegistry, scenarioRegistry)
+		defer pluginLoader.Shutdown()
 
 		for _, pluginPath := range cliArgs.plugins {
 			var loaded *plugin.LoadedPlugin
@@ -288,11 +289,12 @@ func RunCommand(args []string) {
 func createSpammer(ctx context.Context, config configs.SpammerConfig, configYAML string, rootWallet *spamoor.RootWallet,
 	clientPool *spamoor.ClientPool, txpool *spamoor.TxPool, logger *logrus.Logger, index int) (*RunSpammer, error) {
 
-	// Get scenario descriptor
-	descriptor := scenarios.GetScenario(config.Scenario)
-	if descriptor == nil {
+	// Get scenario entry
+	entry := scenarios.GetScenarioEntry(config.Scenario)
+	if entry == nil {
 		return nil, fmt.Errorf("unknown scenario: %s", config.Scenario)
 	}
+	descriptor := entry.Descriptor
 
 	// Create logger for this spammer
 	spammerLogger := logger.WithFields(logrus.Fields{
@@ -317,6 +319,7 @@ func createSpammer(ctx context.Context, config configs.SpammerConfig, configYAML
 		WalletPool: walletPool,
 		Config:     configYAML,
 		GlobalCfg:  configs.NodeToMap(&config.Config),
+		PluginPath: pluginPathForEntry(entry),
 	}); err != nil {
 		return nil, fmt.Errorf("failed to initialize scenario: %w", err)
 	}
@@ -333,6 +336,20 @@ func createSpammer(ctx context.Context, config configs.SpammerConfig, configYAML
 		walletPool: walletPool,
 		logger:     spammerLogger,
 	}, nil
+}
+
+// pluginPathForEntry returns the extracted plugin directory for plugin-backed scenarios,
+// or empty string for native scenarios.
+func pluginPathForEntry(entry *scenario.ScenarioEntry) string {
+	if entry == nil || entry.Plugin == nil {
+		return ""
+	}
+
+	if loadedPlugin, ok := entry.Plugin.(*plugin.LoadedPlugin); ok && loadedPlugin != nil {
+		return loadedPlugin.PluginPath
+	}
+
+	return ""
 }
 
 // isURL checks if the given path is a URL.

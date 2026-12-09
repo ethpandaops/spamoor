@@ -87,6 +87,7 @@ func main() {
 	// Load plugins if specified
 	if len(cliArgs.plugins) > 0 {
 		pluginLoader := plugin.NewPluginLoader(logger, pluginRegistry, scenarioRegistry)
+		defer pluginLoader.Shutdown()
 
 		for _, pluginPath := range cliArgs.plugins {
 			var loaded *plugin.LoadedPlugin
@@ -116,13 +117,13 @@ func main() {
 	// load scenario
 	invalidScenario := false
 	var scenarioName string
-	var scenarioDescriptior *scenario.Descriptor
+	var scenarioEntry *scenario.ScenarioEntry
 	if flags.NArg() < 2 {
 		invalidScenario = true
 	} else {
 		scenarioName = flags.Args()[1]
-		scenarioDescriptior = scenarios.GetScenario(scenarioName)
-		if scenarioDescriptior == nil {
+		scenarioEntry = scenarios.GetScenarioEntry(scenarioName)
+		if scenarioEntry == nil {
 			invalidScenario = true
 		}
 	}
@@ -142,7 +143,7 @@ func main() {
 		return
 	}
 
-	newScenario := scenarioDescriptior.NewScenario(logger)
+	newScenario := scenarioEntry.Descriptor.NewScenario(logger)
 	if newScenario == nil {
 		panic("could not create scenario instance")
 	}
@@ -257,6 +258,7 @@ func main() {
 	// init scenario
 	err = newScenario.Init(&scenario.Options{
 		WalletPool: walletPool,
+		PluginPath: pluginPathForEntry(scenarioEntry),
 	})
 	if err != nil {
 		panic(err)

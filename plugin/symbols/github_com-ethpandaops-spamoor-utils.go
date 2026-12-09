@@ -15,6 +15,7 @@ func init() {
 		"BuildRelease":                reflect.ValueOf(&utils.BuildRelease).Elem(),
 		"BuildTime":                   reflect.ValueOf(&utils.BuildTime).Elem(),
 		"BuildVersion":                reflect.ValueOf(&utils.BuildVersion).Elem(),
+		"CompileGeas":                 reflect.ValueOf(utils.CompileGeas),
 		"EtherToWei":                  reflect.ValueOf(utils.EtherToWei),
 		"GetBuildVersion":             reflect.ValueOf(utils.GetBuildVersion),
 		"GetTransactionFees":          reflect.ValueOf(utils.GetTransactionFees),

@@ -18,4 +18,5 @@ package symbols
 //go:generate go run github.com/traefik/yaegi/cmd/yaegi extract github.com/ethereum/go-ethereum/accounts/abi/bind/v2
 //go:generate go run github.com/traefik/yaegi/cmd/yaegi extract github.com/ethereum/go-ethereum/crypto
 //go:generate go run github.com/traefik/yaegi/cmd/yaegi extract github.com/ethereum/go-ethereum/event
+//go:generate go run github.com/traefik/yaegi/cmd/yaegi extract github.com/ethereum/go-ethereum/rpc
 //go:generate go run github.com/traefik/yaegi/cmd/yaegi extract gopkg.in/yaml.v3
