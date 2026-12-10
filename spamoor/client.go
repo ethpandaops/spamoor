@@ -759,6 +759,10 @@ func toCallArg(msg ethereum.CallMsg) any {
 		arg["blobVersionedHashes"] = msg.BlobHashes
 	}
 
+	if len(msg.AuthorizationList) > 0 {
+		arg["authorizationList"] = msg.AuthorizationList
+	}
+
 	return arg
 }
 

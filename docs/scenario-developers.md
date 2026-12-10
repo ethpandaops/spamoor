@@ -6,6 +6,7 @@ This guide provides comprehensive documentation for developers who want to imple
 ## Table of Contents
 
 - [Scenario Architecture](#scenario-architecture)
+  - [Built-in Scenarios vs. Plugins vs. replay-eest](#built-in-scenarios-vs-plugins-vs-replay-eest)
 - [Scenario Lifecycle](#scenario-lifecycle-overview)
 - [Core Interfaces](#core-interfaces)
 - [Critical Development Rules](#critical-development-rules)
@@ -32,6 +33,14 @@ Spamoor scenarios are self-contained Go packages that implement the `Scenario` i
 - **Controls execution flow**: Rate limiting, concurrency, and completion logic
 - **Handles wallet management**: Child wallet selection and funding
 - **Provides logging**: Structured logging with transaction tracking
+
+### Built-in Scenarios vs. Plugins vs. replay-eest
+
+Choose the right surface before adding a new scenario to `scenarios/`:
+
+- **Built-in scenarios (`scenarios/`)**: Use for reusable, sustained traffic generation and stress testing across standard or finalized Ethereum transaction types and workloads.
+- **Spamoor plugins (`docs/plugin-system.md`)**: Use for devnet-only experiments, short-lived fork workflows, or custom EIP testing that should evolve independently of core Spamoor releases.
+- **`replay-eest`**: Use for EIP conformance test suites and spec fixtures from Ethereum Execution Spec Tests (EEST). Do not add EEST-style conformance test suites as built-in scenarios, and avoid hard-coding strict assertions against provisional EIP rules that may change between devnets.
 
 ### Scenario Lifecycle Overview
 
