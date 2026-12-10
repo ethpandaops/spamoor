@@ -16,24 +16,23 @@ import (
 	"github.com/ethpandaops/spamoor/txtypes/leansphincs"
 )
 
-// EIP-8141 PROOF frames, as of EIPs#12714@75fa26cc (bogota-devnet-3).
+// EIP-8141 PROOF frames, as of EIP-8141@d44d2fd4 (hegota-devnet-0).
 //
 // A proof frame asserts the claim (verifier, key, msg): its target is the verifier and
 // its data is key (32 bytes) || msg (32 bytes) || proof. A zero msg stands for the
-// canonical signature hash. Proof frames lead the frame list.
+// canonical signature hash. Proof frames lead the frame list and carry zero flags.
 const (
-	// ProofCommitFlag makes the signature hash commit to the proof's keccak256 digest.
-	ProofCommitFlag = 0x8
-
 	ProofClaimLength = 64
 
-	Secp256k1ProofLength       = 65   // v || r || s, v the recovery id 0 or 1
-	P256ProofLength            = 128  // r || s || qx || qy
-	LeanSphincsSignatureLength = 7740 // leanSPHINCS signature
+	Secp256k1ProofLength       = 65                                                      // v || r || s, v the recovery id 0 or 1
+	P256ProofLength            = 128                                                     // r || s || qx || qy
+	LeanSphincsPublicKeyLength = leansphincs.PublicKeySize                               // 36 bytes: PK.seed || PK.root
+	LeanSphincsSignatureLength = leansphincs.SignatureSize                               // 5646 bytes: leanSPHINCS signature
+	LeanSphincsProofLength     = LeanSphincsPublicKeyLength + LeanSphincsSignatureLength // 5682 bytes: pk || signature
 
 	Secp256k1VerifierGas   = 3_000
 	P256VerifierGas        = 6_900
-	LeanSphincsVerifierGas = 13_200
+	LeanSphincsVerifierGas = 21_200
 
 	// ProtocolVerifierEntryGas is a proof frame's warm access charge for a protocol
 	// verifier, which its execution budget has to cover on top of the verifier's cost.
@@ -70,26 +69,21 @@ func protocolVerifierCost(addr common.Address) (gas uint64, proofLength int, ok 
 	case P256Verifier:
 		return P256VerifierGas, P256ProofLength, true
 	case LeanSphincsVerifier:
-		return LeanSphincsVerifierGas, LeanSphincsSignatureLength, true
+		return LeanSphincsVerifierGas, LeanSphincsProofLength, true
 	}
 
 	return 0, 0, false
 }
 
 // ProofFrame builds a proof frame claiming (verifier, key, msg) with the given proof. A
-// zero msg claims the canonical signature hash, and then commit must be false.
-func ProofFrame(verifier common.Address, key, msg common.Hash, proof []byte, executionGas uint64, commit bool) *Frame {
-	flags := uint8(0)
-	if commit {
-		flags = ProofCommitFlag
-	}
-
+// zero msg claims the canonical signature hash.
+func ProofFrame(verifier common.Address, key, msg common.Hash, proof []byte, executionGas uint64) *Frame {
 	data := make([]byte, 0, ProofClaimLength+len(proof))
 	data = append(append(append(data, key[:]...), msg[:]...), proof...)
 
 	return &Frame{
 		Mode:   FrameModeProof,
-		Flags:  flags,
+		Flags:  ApproveNone,
 		Target: &verifier,
 		Limits: FrameLimits{Execution: executionGas},
 		Value:  new(uint256.Int),
@@ -100,39 +94,37 @@ func ProofFrame(verifier common.Address, key, msg common.Hash, proof []byte, exe
 // ProtocolProofFrame builds an unsigned proof frame for a protocol verifier: the proof
 // is a zero placeholder of the verifier's proof length, which prices and hashes the
 // same as the signature that replaces it, and the budget is exactly what the verifier
-// costs. Sign it with SignProof, SignProofP256 or SignProofWith.
-func ProtocolProofFrame(verifier common.Address, key, msg common.Hash, commit bool) (*Frame, error) {
+// costs. Sign it with SignProof, SignProofP256, SignProofLeanSphincs or SignProofWith.
+func ProtocolProofFrame(verifier common.Address, key, msg common.Hash) (*Frame, error) {
 	gas, proofLength, ok := protocolVerifierCost(verifier)
 	if !ok {
 		return nil, fmt.Errorf("%s is not a protocol verifier", verifier)
 	}
 
-	return ProofFrame(verifier, key, msg, make([]byte, proofLength), ProtocolVerifierEntryGas+gas, commit), nil
+	return ProofFrame(verifier, key, msg, make([]byte, proofLength), ProtocolVerifierEntryGas+gas), nil
 }
 
 // Secp256k1ProofFrame builds the unsigned proof frame of signer's secp256k1 signature
 // over the canonical signature hash, which a VERIFY frame running the default code
 // tests for.
 func Secp256k1ProofFrame(signer common.Address) *Frame {
-	frame, _ := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(signer.Bytes()), common.Hash{}, false)
+	frame, _ := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(signer.Bytes()), common.Hash{})
 
 	return frame
 }
 
 // LeanSphincsProofFrame builds the unsigned proof frame of a leanSPHINCS signature over
-// the canonical signature hash under publicKey, which an account tests for with
-// HASCLAIM. Sign it with SignProofLeanSphincs.
-func LeanSphincsProofFrame(publicKey common.Hash) *Frame {
-	frame, _ := ProtocolProofFrame(LeanSphincsVerifier, publicKey, common.Hash{}, false)
+// the canonical signature hash under publicKeyHash (keccak256(pk)), which an account
+// tests for with HASCLAIM. Its data is key[32] || msg[32] || pk[36] || sig[5646]
+// (5,746 bytes total). Sign it with SignProofLeanSphincs.
+func LeanSphincsProofFrame(publicKeyHash common.Hash) *Frame {
+	frame, _ := ProtocolProofFrame(LeanSphincsVerifier, publicKeyHash, common.Hash{})
 
 	return frame
 }
 
 // IsProof reports whether the frame is a proof frame.
 func (f *Frame) IsProof() bool { return f.Mode == FrameModeProof }
-
-// IsProofCommitted reports whether the signature hash commits to the proof's digest.
-func (f *Frame) IsProofCommitted() bool { return f.IsProof() && f.Flags&ProofCommitFlag != 0 }
 
 // ProofClaim splits a proof frame's data into key, msg and proof as written: a zero msg
 // is not resolved. It reports false for any other frame or a data too short to hold a
@@ -156,8 +148,8 @@ func (tx *FrameTx) ProofCount() int {
 }
 
 // elidedFrames returns the frames as the canonical signature hash includes them: each
-// proof frame's data becomes [claim, len(proof)], or [claim, len(proof), keccak(proof)]
-// with ProofCommitFlag. The other fields keep the encoding of Frame.
+// proof frame's data becomes [claim, len(proof)]. The other fields keep the encoding of
+// Frame.
 func (tx *FrameTx) elidedFrames() []any {
 	frames := make([]any, len(tx.Frames))
 
@@ -169,11 +161,7 @@ func (tx *FrameTx) elidedFrames() []any {
 		}
 
 		claim, proof := frame.Data[:ProofClaimLength], frame.Data[ProofClaimLength:]
-
 		data := []any{claim, uint64(len(proof))}
-		if frame.Flags&ProofCommitFlag != 0 {
-			data = append(data, crypto.Keccak256Hash(proof))
-		}
 
 		var target any = []byte{}
 		if frame.Target != nil {
@@ -238,7 +226,7 @@ func (tx *FrameTx) validateProofFrames() error {
 			return fmt.Errorf("%w: proof frame %d does not lead the frame list", ErrInvalidFrameTx, i)
 		}
 
-		if frame.Flags&^ProofCommitFlag != 0 {
+		if frame.Flags != 0 {
 			return fmt.Errorf("%w: proof frame %d sets flags 0x%02x", ErrInvalidFrameTx, i, frame.Flags)
 		}
 
@@ -246,17 +234,13 @@ func (tx *FrameTx) validateProofFrames() error {
 			return fmt.Errorf("%w: proof frame %d budgets state gas", ErrInvalidFrameTx, i)
 		}
 
-		key, msg, _, ok := frame.ProofClaim()
+		key, _, _, ok := frame.ProofClaim()
 		if !ok {
 			return fmt.Errorf("%w: proof frame %d data holds no claim", ErrInvalidFrameTx, i)
 		}
 
 		if key == (common.Hash{}) {
 			return fmt.Errorf("%w: proof frame %d has a zero key", ErrInvalidFrameTx, i)
-		}
-
-		if frame.IsProofCommitted() && msg == (common.Hash{}) {
-			return fmt.Errorf("%w: committed proof frame %d must name an explicit msg", ErrInvalidFrameTx, i)
 		}
 	}
 
@@ -282,14 +266,6 @@ func (tx *FrameTx) proofDigest(index int) (common.Hash, error) {
 
 	if msg != (common.Hash{}) {
 		return msg, nil
-	}
-
-	// The signature hash commits to every committed proof's digest, so one still
-	// unsigned would leave this proof over a hash the transaction loses.
-	for i, frame := range tx.Frames {
-		if frame.IsProofCommitted() && !proofSigned(frame) {
-			return common.Hash{}, fmt.Errorf("proof frame %d is committed and unsigned; sign it before any proof over the signature hash", i)
-		}
 	}
 
 	return tx.SigHash()
@@ -377,43 +353,50 @@ func (tx *FrameTx) SignProofP256(index int, key *ecdsa.PrivateKey) error {
 }
 
 // SignProofLeanSphincs signs the leanSPHINCS proof frame at index with key. It first sets
-// the frame's key to the public key, which the signature hash covers.
+// the frame's claim key to keccak256(pk), which the signature hash covers, signs
+// msg || 0x00000000 (36 bytes), and writes pk[36] || sig[5646] as the proof bytes.
 func (tx *FrameTx) SignProofLeanSphincs(index int, key *leansphincs.Key) error {
 	if index < 0 || index >= len(tx.Frames) || !tx.Frames[index].IsProof() || len(tx.Frames[index].Data) < ProofClaimLength {
 		return fmt.Errorf("frame %d is not a proof frame with a claim", index)
 	}
 
 	publicKey := key.PublicKey()
-	copy(tx.Frames[index].Data[:32], publicKey[:])
+	keyHash := crypto.Keccak256Hash(publicKey[:])
+	copy(tx.Frames[index].Data[:32], keyHash[:])
 
 	return tx.SignProofWith(index, func(msg common.Hash) ([]byte, error) {
-		return key.Sign(msg[:])
+		var padded [leansphincs.MessageSize]byte
+		copy(padded[:32], msg[:])
+
+		sig, err := key.Sign(padded[:])
+		if err != nil {
+			return nil, err
+		}
+
+		proof := make([]byte, 0, LeanSphincsProofLength)
+		proof = append(proof, publicKey[:]...)
+		proof = append(proof, sig...)
+
+		return proof, nil
 	})
 }
 
-// signProofFrames signs every unsigned secp256k1 proof frame whose key is key's address:
-// explicit-msg frames first, since committed ones change the signature hash.
+// signProofFrames signs every unsigned secp256k1 proof frame whose key is key's address.
 func (tx *FrameTx) signProofFrames(key *ecdsa.PrivateKey) error {
 	signer := common.BytesToHash(crypto.PubkeyToAddress(key.PublicKey).Bytes())
 	signed := 0
 
-	for _, explicit := range []bool{true, false} {
-		for i, frame := range tx.Frames {
-			frameKey, msg, _, ok := frame.ProofClaim()
-			if !ok || frame.Target == nil || *frame.Target != Secp256k1Verifier || frameKey != signer || proofSigned(frame) {
-				continue
-			}
-
-			if (msg != common.Hash{}) != explicit {
-				continue
-			}
-
-			if err := tx.SignProof(i, key); err != nil {
-				return err
-			}
-
-			signed++
+	for i, frame := range tx.Frames {
+		frameKey, _, _, ok := frame.ProofClaim()
+		if !ok || frame.Target == nil || *frame.Target != Secp256k1Verifier || frameKey != signer || proofSigned(frame) {
+			continue
 		}
+
+		if err := tx.SignProof(i, key); err != nil {
+			return err
+		}
+
+		signed++
 	}
 
 	if signed == 0 {
@@ -447,9 +430,7 @@ func (tx *FrameTx) VerifyProofs() error {
 		case P256Verifier:
 			err = verifyP256Proof(key, msg, proof)
 		case LeanSphincsVerifier:
-			if !leansphincs.Verify(key[:], msg[:], proof) {
-				err = errors.New("leanSPHINCS signature does not verify under the claimed key")
-			}
+			err = verifyLeanSphincsProof(key, msg, proof)
 		default:
 			continue
 		}
@@ -511,6 +492,28 @@ func verifyP256Proof(key, msg common.Hash, proof []byte) error {
 
 	if !ecdsa.Verify(pub, msg[:], r, s) {
 		return errors.New("invalid P256 signature")
+	}
+
+	return nil
+}
+
+func verifyLeanSphincsProof(key, msg common.Hash, proof []byte) error {
+	if len(proof) != LeanSphincsProofLength {
+		return fmt.Errorf("leanSPHINCS proof is %d bytes", len(proof))
+	}
+
+	pk := proof[:LeanSphincsPublicKeyLength]
+	sig := proof[LeanSphincsPublicKeyLength:]
+
+	if crypto.Keccak256Hash(pk) != key {
+		return errors.New("leanSPHINCS public key does not match the claimed key hash")
+	}
+
+	var padded [leansphincs.MessageSize]byte
+	copy(padded[:32], msg[:])
+
+	if !leansphincs.Verify(pk, padded[:], sig) {
+		return errors.New("leanSPHINCS signature does not verify under the claimed key")
 	}
 
 	return nil

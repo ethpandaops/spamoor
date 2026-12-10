@@ -82,7 +82,7 @@ var ScenarioDefaultOptions = ScenarioOptions{
 	Envelope:     "auto",
 	FramesPerTx:  4,
 	UserOpGas:    30000,
-	VerifyGas:    5000,
+	VerifyGas:    25000,
 	StateGas:     0,
 	Amount:       20,
 	RandomAmount: true,
@@ -121,7 +121,7 @@ func (s *Scenario) Flags(flags *pflag.FlagSet) error {
 	flags.StringVar(&s.options.Shapes, "shapes", ScenarioDefaultOptions.Shapes,
 		fmt.Sprintf("Frame shapes to send as a weighted list, e.g. 'self-verify:10,atomic:2'. Known shapes: %s", strings.Join(shapeNames(), ", ")))
 	flags.StringVar(&s.options.Envelope, "envelope", ScenarioDefaultOptions.Envelope,
-		"Envelope shape to encode: auto, full (every extension), keyed (8141+8250), base (8141)")
+		"Protocol extension set: auto, full (every extension), keyed (8141+8250), base (8141)")
 	flags.Uint64Var(&s.options.FramesPerTx, "frames-per-tx", ScenarioDefaultOptions.FramesPerTx, "Number of user operation frames for the 'batch' shape")
 	flags.Uint64Var(&s.options.UserOpGas, "user-op-gas", ScenarioDefaultOptions.UserOpGas, "Execution gas limit per user operation frame")
 	flags.Uint64Var(&s.options.VerifyGas, "verify-gas", ScenarioDefaultOptions.VerifyGas, "Execution gas limit for validation frames")
@@ -325,14 +325,12 @@ func (s *Scenario) checkFrameTxSupport(ctx context.Context) error {
 		return err
 	}
 
-	if !s.autoDetect {
-		s.logger.Infof("using pinned frame transaction envelope: %s", s.extensions)
-
-		return nil
+	extensions, err := resolveExtensions(s.extensions, s.autoDetect, support, s.logger)
+	if err != nil {
+		return err
 	}
 
-	s.extensions = support.Extensions
-	s.logger.Infof("detected frame transaction envelope: %s", support.Extensions)
+	s.extensions = extensions
 
 	return nil
 }

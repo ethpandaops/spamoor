@@ -20,6 +20,8 @@ alwaysApply: false
 
 🚨 **NEVER assume receipt is non-nil in OnComplete** - handle cancellation and replacement transaction scenarios properly.
 
+🚨 **NEVER add EIP conformance test suites as built-in scenarios** - use `replay-eest` for spec vectors and Spamoor plugins for experimental or devnet-only flows, and avoid hard-coding assertions against provisional EIP rules.
+
 ## Go Language Standards
 
 ### Naming Conventions
@@ -322,3 +324,4 @@ import (
 8. **Monitor wallet funding** through logs
 9. **Validate configurations** in Init()
 10. **Always call onComplete()** in ProcessNextTxFn
+11. **Keep built-in scenarios focused on traffic generation**; use `replay-eest` for conformance vectors and plugins for devnet-only or experimental EIP flows

@@ -3,7 +3,9 @@ package frametx
 import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/holiman/uint256"
+	"github.com/sirupsen/logrus"
 
+	"github.com/ethpandaops/spamoor/spamoor"
 	"github.com/ethpandaops/spamoor/txtypes"
 )
 
@@ -101,4 +103,13 @@ func FormatStatuses(extra *txtypes.FrameReceiptExtra) string {
 // detection, reported by the second return value.
 func ParseEnvelope(spec string) (txtypes.FrameExtensions, bool, error) {
 	return parseEnvelope(spec)
+}
+
+// ResolveExtensions reconciles a parsed --envelope choice with the chain's detected
+// frame transaction support. When autoDetect is true, support.Extensions is returned.
+// When pinned explicitly, requesting extensions the chain neither advertises nor has
+// pending behavioral verification for returns an error, and pinning base EIP-8141 on a
+// chain advertising EIP-8250 logs a warning about the 32/128 gas delta.
+func ResolveExtensions(pinned txtypes.FrameExtensions, autoDetect bool, support spamoor.FrameSupport, logger logrus.FieldLogger) (txtypes.FrameExtensions, error) {
+	return resolveExtensions(pinned, autoDetect, support, logger)
 }

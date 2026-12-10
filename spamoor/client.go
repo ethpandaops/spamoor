@@ -424,6 +424,24 @@ func (client *Client) getContext(ctx context.Context) (context.Context, context.
 	return context.WithCancel(ctx)
 }
 
+// RPCErrorCode extracts the JSON-RPC error code from err if it wraps an rpc.Error.
+// Callers (including Yaegi plugins) can use this helper to classify JSON-RPC errors
+// without invoking errors.As against the rpc.Error interface directly.
+func RPCErrorCode(err error) (int, bool) {
+	var rpcErr rpc.Error
+	if errors.As(err, &rpcErr) {
+		return rpcErr.ErrorCode(), true
+	}
+
+	return 0, false
+}
+
+// CallRPC performs a read-only JSON-RPC call with the client's timeout, proxy routing,
+// request stats tracking, and URL redaction.
+func (client *Client) CallRPC(ctx context.Context, result any, method string, args ...any) error {
+	return client.callRPC(ctx, false, result, method, args...)
+}
+
 // callRPC performs a JSON-RPC call with the client's timeout and records request
 // statistics. isTxRequest marks submission calls, which are counted separately.
 func (client *Client) callRPC(ctx context.Context, isTxRequest bool, result any, method string, args ...any) error {
@@ -511,6 +529,17 @@ func (client *Client) GetStorageAt(ctx context.Context, address common.Address, 
 	}
 
 	return common.BytesToHash(result), nil
+}
+
+// CallContract executes a read-only message call (eth_call) against the chain
+// without creating a transaction. A nil blockNumber targets "latest".
+func (client *Client) CallContract(ctx context.Context, call ethereum.CallMsg, blockNumber *big.Int) ([]byte, error) {
+	var result hexutil.Bytes
+	if err := client.callRPC(ctx, false, &result, "eth_call", toCallArg(call), toBlockNumberArg(blockNumber)); err != nil {
+		return nil, err
+	}
+
+	return result, nil
 }
 
 // EstimateGas runs eth_estimateGas against the chain for the provided call
@@ -728,6 +757,10 @@ func toCallArg(msg ethereum.CallMsg) any {
 
 	if msg.BlobHashes != nil {
 		arg["blobVersionedHashes"] = msg.BlobHashes
+	}
+
+	if len(msg.AuthorizationList) > 0 {
+		arg["authorizationList"] = msg.AuthorizationList
 	}
 
 	return arg

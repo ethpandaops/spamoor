@@ -79,15 +79,35 @@ func TestBuildTx(t *testing.T) {
 		}
 
 		proof := frameTx.Frames[0]
-		key, msg, sig, ok := proof.ProofClaim()
+		key, msg, proofBytes, ok := proof.ProofClaim()
 
-		if !ok || *proof.Target != txtypes.LeanSphincsVerifier || key != acct.publicKey() || msg != (common.Hash{}) ||
-			len(sig) != txtypes.LeanSphincsSignatureLength {
+		if !ok || proof.Flags != 0 || *proof.Target != txtypes.LeanSphincsVerifier || key != acct.publicKey() || msg != (common.Hash{}) ||
+			len(proofBytes) != txtypes.LeanSphincsProofLength || len(proof.Data) != txtypes.ProofClaimLength+txtypes.LeanSphincsProofLength ||
+			proof.Limits.Execution != txtypes.ProtocolVerifierEntryGas+txtypes.LeanSphincsVerifierGas {
 			t.Fatalf("%s: frame 0 is not the account's leanSPHINCS proof over the signature hash", shape.Name)
 		}
 
-		// The calldata floor prices the signature at 64 gas per byte.
-		if gas := frameTx.MaxGas(); gas < 64*txtypes.LeanSphincsSignatureLength {
+		if len(frameTx.NonceKeys) != 0 {
+			t.Fatalf("%s: expected empty nonce_keys, got %d", shape.Name, len(frameTx.NonceKeys))
+		}
+
+		// Round-trip through binary encoding to verify the 7-field EIP-8141 payload.
+		raw, err := tx.MarshalBinary()
+		if err != nil {
+			t.Fatalf("%s: marshal binary: %v", shape.Name, err)
+		}
+
+		decoded, err := txtypes.DecodeTx(raw)
+		if err != nil {
+			t.Fatalf("%s: decode binary: %v", shape.Name, err)
+		}
+
+		if decoded.Hash() != tx.Hash() {
+			t.Fatalf("%s: decoded hash %s != %s", shape.Name, decoded.Hash(), tx.Hash())
+		}
+
+		// The calldata floor prices every frame byte at 64 gas per byte.
+		if gas := frameTx.MaxGas(); gas < txtypes.FloorGasPerByte*uint64(len(proof.Data)) {
 			t.Fatalf("%s: max gas %d is below the floor of the proof", shape.Name, gas)
 		}
 	}

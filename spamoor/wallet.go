@@ -556,10 +556,6 @@ func (wallet *Wallet) PrepareFrameTx(txData *txtypes.FrameTx) error {
 	txData.ChainID = uint256.MustFromBig(wallet.chainid)
 	txData.Sender = wallet.address
 
-	if txData.HasKeyedNonces() && len(txData.NonceKeys) == 0 {
-		txData.WithLegacyNonce()
-	}
-
 	if txData.UsesLegacyNonce() {
 		txData.NonceSeq = wallet.GetNextNonce()
 	}
@@ -792,10 +788,6 @@ func (wallet *Wallet) ReplaceFrameTx(txData *txtypes.FrameTx, nonce uint64) (*tx
 		if ok && frame.Target != nil && *frame.Target == txtypes.Secp256k1Verifier && key == ownKey && msg == (common.Hash{}) {
 			clear(proof)
 		}
-	}
-
-	if txData.HasKeyedNonces() && len(txData.NonceKeys) == 0 {
-		txData.WithLegacyNonce()
 	}
 
 	txData.NonceSeq = nonce

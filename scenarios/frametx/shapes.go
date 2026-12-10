@@ -9,7 +9,9 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/holiman/uint256"
+	"github.com/sirupsen/logrus"
 
+	"github.com/ethpandaops/spamoor/spamoor"
 	"github.com/ethpandaops/spamoor/txtypes"
 )
 
@@ -41,10 +43,10 @@ var defaultShapes = []shapeName{
 
 // optInShapes need an EIP beyond EIP-8141 and are excluded from "all".
 //
-// EIP-7906 installs no predeploy, so unlike the envelope extensions there is no chain
-// state that says whether it is active. Rather than guess, these are selected by name:
-// a chain without EIP-7906 rejects mode 4, and quietly sending transactions that
-// cannot succeed is worse than requiring one word of configuration.
+// EIP-7906 installs no predeploy, so unlike the predeploy-advertised protocol extensions
+// there is no chain state that says whether it is active. Rather than guess, these are
+// selected by name: a chain without EIP-7906 rejects mode 4, and quietly sending
+// transactions that cannot succeed is worse than requiring one word of configuration.
 var optInShapes = []shapeName{
 	shapeAssert,
 	shapeAssertRevert,
@@ -366,11 +368,11 @@ func (w *weightedShapes) requiresAssert() bool {
 	return false
 }
 
-// envelopeChoice maps the --envelope option to a set of extensions.
+// envelopeChoices maps the --envelope option to a set of protocol extensions.
 //
-// The zero-extension "base" shape is EIP-8141 on its own; "keyed" adds EIP-8250 keyed
+// The zero-extension "base" mode is EIP-8141 on its own; "keyed" adds EIP-8250 keyed
 // nonces. "full" is kept as the name for every extension there is, which is currently
-// the same thing. EIP-8272 is not an envelope choice: its verifier is an ordinary frame.
+// the same thing. EIP-8272 is not selected here: its verifier is an ordinary frame.
 var envelopeChoices = map[string]txtypes.FrameExtensions{
 	"base":  0,
 	"keyed": txtypes.FrameExtKeyedNonces,
@@ -400,4 +402,53 @@ func parseEnvelope(spec string) (txtypes.FrameExtensions, bool, error) {
 	}
 
 	return extensions, false, nil
+}
+
+// resolveExtensions reconciles a parsed --envelope choice with the chain's detected
+// frame transaction support. When autoDetect is true, support.Extensions is returned.
+// When pinned explicitly, requesting extensions the chain neither advertises nor has
+// pending behavioral verification for (e.g. a pre-fork genesis carrying NONCE_MANAGER)
+// returns an error, and pinning base EIP-8141 on a chain with confirmed EIP-8250 logs a
+// warning about EIP-8250's 32/128 gas delta on empty nonce_keys.
+func resolveExtensions(pinned txtypes.FrameExtensions, autoDetect bool, support spamoor.FrameSupport, logger logrus.FieldLogger) (txtypes.FrameExtensions, error) {
+	detected := support.Extensions
+
+	if autoDetect {
+		if logger != nil {
+			if support.PendingExtensions != 0 {
+				logger.Infof("detected frame transaction extensions: %s (pending behavioral verification: %s)", detected, support.PendingExtensions)
+			} else {
+				logger.Infof("detected frame transaction extensions: %s", detected)
+			}
+		}
+
+		return detected, nil
+	}
+
+	if missing := pinned &^ (detected | support.PendingExtensions); missing != 0 {
+		return 0, fmt.Errorf("pinned --envelope requires extensions %s, but chain only advertises %s", pinned, detected)
+	}
+
+	if pending := pinned & support.PendingExtensions; pending != 0 {
+		if logger != nil {
+			logger.Infof("using pinned frame transaction extensions: %s (predeploy present; behavioral verification of %s is still pending)", pinned, pending)
+		}
+
+		return pinned, nil
+	}
+
+	if !pinned.Has(txtypes.FrameExtKeyedNonces) && detected.Has(txtypes.FrameExtKeyedNonces) && logger != nil {
+		logger.Warnf(
+			"pinning --envelope base on a chain with EIP-8250 NONCE_MANAGER (%s): "+
+				"EIP-8250 still prices empty nonce_keys and nonce as calldata (+32 intrinsic / +128 floor gas), "+
+				"so derived max_fee may be too low when base fee is close to the fee cap",
+			detected,
+		)
+	}
+
+	if logger != nil {
+		logger.Infof("using pinned frame transaction extensions: %s", pinned)
+	}
+
+	return pinned, nil
 }

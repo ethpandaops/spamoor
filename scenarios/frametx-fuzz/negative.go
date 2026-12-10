@@ -8,6 +8,7 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
 
 	"github.com/ethpandaops/spamoor/spamoor"
@@ -29,6 +30,10 @@ type violation struct {
 	// alwaysInvalid marks a mutation that is invalid regardless of chain state, so
 	// acceptance is a genuine finding rather than an expected outcome.
 	alwaysInvalid bool
+
+	// skipWhenChainHas skips this violation when the target chain actually supports
+	// the named extensions (even if --envelope pinned a smaller set).
+	skipWhenChainHas txtypes.FrameExtensions
 
 	// apply corrupts the transaction before it is signed.
 	apply func(tx *txtypes.FrameTx) error
@@ -289,14 +294,27 @@ var violations = []violation{
 		},
 	},
 	{
-		// The single-use sequence needs a non-empty key set.
-		name:          "single-use-without-keys",
-		alwaysInvalid: true,
+		// Base EIP-8141 reserves nonce_keys as an empty list. Skip when the chain runs
+		// EIP-8250 (even if --envelope base is pinned), where non-empty keys are valid.
+		name:             "non-empty-nonce-keys",
+		alwaysInvalid:    true,
+		skipWhenChainHas: txtypes.FrameExtKeyedNonces,
 		apply: func(tx *txtypes.FrameTx) error {
-			if !tx.HasKeyedNonces() {
+			if tx.HasKeyedNonces() {
 				return errViolationNotApplicable
 			}
 
+			tx.NonceKeys = []*uint256.Int{uint256.NewInt(1)}
+
+			return nil
+		},
+	},
+	{
+		// The single-use sequence needs a non-empty key set (and base EIP-8141 requires
+		// nonce < 2^64-1).
+		name:          "single-use-without-keys",
+		alwaysInvalid: true,
+		apply: func(tx *txtypes.FrameTx) error {
 			tx.NonceKeys = nil
 			tx.NonceSeq = txtypes.MaxNonceSeq
 
@@ -361,21 +379,22 @@ var violations = []violation{
 		},
 	},
 	{
-		// A committed PROOF frame must name an explicit non-zero msg.
-		name:          "committed-zero-msg-proof",
+		// PROOF frames must set zero flags (EIPs#12848 removed bit 3, PROOF_COMMIT_FLAG).
+		// Inserting a leading proof with an explicit non-zero msg and flag 0x8 catches
+		// clients still honoring PROOF_COMMIT_FLAG (which already rejected 0x8 on a
+		// msg == 0 sig-hash proof), while keeping all proofs validly signed.
+		name:          "proof-with-flags",
 		alwaysInvalid: true,
 		apply: func(tx *txtypes.FrameTx) error {
-			frame := txtypes.ProofFrame(
-				txtypes.Secp256k1Verifier,
-				common.BytesToHash(common.HexToAddress("0xdead").Bytes()),
-				common.Hash{},
-				bytes.Repeat([]byte{0x11}, txtypes.Secp256k1ProofLength),
-				txtypes.ProtocolVerifierEntryGas+txtypes.Secp256k1VerifierGas,
-				true,
-			)
-			tx.Frames = append([]*txtypes.Frame{frame}, tx.Frames...)
-
-			return nil
+			return insertFlaggedExplicitProof(tx, 0x8)
+		},
+	},
+	{
+		// PROOF frames must also reject bit 4 (0x10, reserved / removed read flag).
+		name:          "proof-with-read-flag",
+		alwaysInvalid: true,
+		apply: func(tx *txtypes.FrameTx) error {
+			return insertFlaggedExplicitProof(tx, 0x10)
 		},
 	},
 	{
@@ -389,12 +408,19 @@ var violations = []violation{
 				common.HexToHash("0x01"),
 				bytes.Repeat([]byte{0x11}, txtypes.Secp256k1ProofLength),
 				txtypes.ProtocolVerifierEntryGas+txtypes.Secp256k1VerifierGas,
-				false,
 			)
 			tx.Frames = append([]*txtypes.Frame{frame}, tx.Frames...)
 
 			return nil
 		},
+	},
+	{
+		// Pre-EIPs#12852 6-field payload omitting nonce_keys: every conformant client
+		// must reject it at RLP decode, catching clients still accepting the legacy
+		// 6-field layout.
+		name:          "legacy-six-field-payload",
+		alwaysInvalid: true,
+		rewrite:       stripNonceKeysField,
 	},
 	{
 		// Flipping s to its high form keeps the signature recoverable but
@@ -414,6 +440,29 @@ var violations = []violation{
 	},
 }
 
+// insertFlaggedExplicitProof appends a leading secp256k1 PROOF frame over an explicit
+// non-zero message with the given non-zero flags. Signing later signs both the sender's
+// sig-hash proof and this explicit-msg proof, so only the flag check rejects the tx.
+func insertFlaggedExplicitProof(tx *txtypes.FrameTx, flags uint8) error {
+	if tx.Sender == (common.Address{}) || len(tx.Frames) >= txtypes.MaxFrames {
+		return errViolationNotApplicable
+	}
+
+	frame, err := txtypes.ProtocolProofFrame(
+		txtypes.Secp256k1Verifier,
+		common.BytesToHash(tx.Sender.Bytes()),
+		common.HexToHash("0x01"),
+	)
+	if err != nil {
+		return err
+	}
+
+	frame.Flags = flags
+	insertAfterProofs(tx, frame)
+
+	return nil
+}
+
 // insertAfterProofs inserts frame directly after the leading PROOF frames.
 func insertAfterProofs(tx *txtypes.FrameTx, frame *txtypes.Frame) {
 	idx := tx.ProofCount()
@@ -424,9 +473,9 @@ func insertAfterProofs(tx *txtypes.FrameTx, frame *txtypes.Frame) {
 	tx.Frames = frames
 }
 
-// errViolationNotApplicable reports that a mutation cannot be expressed on this chain's
-// envelope, so the transaction is sent unmutated rather than sent wrong.
-var errViolationNotApplicable = fmt.Errorf("violation not applicable to this envelope")
+// errViolationNotApplicable reports that a mutation cannot be expressed for this
+// transaction or active extension set, so the transaction is skipped rather than sent wrong.
+var errViolationNotApplicable = fmt.Errorf("violation not applicable to this transaction")
 
 // violationNames lists the catalog for the draw and for help text.
 func violationNames() []string {
@@ -490,6 +539,10 @@ func (s *Scenario) sendInvalid(ctx context.Context, client *spamoor.Client, resu
 		}
 
 		result.tx.NonceSeq = nonce
+	}
+
+	if violator.skipWhenChainHas != 0 && s.env != nil && s.env.chainExtensions.Has(violator.skipWhenChainHas) {
+		return nil
 	}
 
 	if violator.apply != nil {
@@ -604,4 +657,69 @@ func corruptP256Signature(tx *txtypes.Transaction, raw []byte) []byte {
 	}
 
 	return raw
+}
+
+// stripNonceKeysField rewrites a canonical 7-field frame transaction payload (or its
+// EIP-7594 sidecar wrapper) into the legacy pre-EIPs#12852 6-field payload by omitting
+// the nonce_keys element at index 1.
+func stripNonceKeysField(_ *txtypes.Transaction, raw []byte) []byte {
+	if len(raw) <= 1 || raw[0] != txtypes.FrameTxType {
+		return raw
+	}
+
+	firstElem, _, err := rlp.SplitList(raw[1:])
+	if err != nil {
+		return raw
+	}
+
+	firstKind, _, _, err := rlp.Split(firstElem)
+	if err != nil {
+		return raw
+	}
+
+	// EIP-7594 sidecar wrapper: [tx_body, version, blobs, commitments, proofs].
+	if firstKind == rlp.List {
+		var wrapper []rlp.RawValue
+		if err := rlp.DecodeBytes(raw[1:], &wrapper); err != nil || len(wrapper) != 5 {
+			return raw
+		}
+
+		stripped, ok := stripSecondRLPField(wrapper[0])
+		if !ok {
+			return raw
+		}
+
+		wrapper[0] = stripped
+
+		encoded, err := rlp.EncodeToBytes(wrapper)
+		if err != nil {
+			return raw
+		}
+
+		return append([]byte{txtypes.FrameTxType}, encoded...)
+	}
+
+	stripped, ok := stripSecondRLPField(raw[1:])
+	if !ok {
+		return raw
+	}
+
+	return append([]byte{txtypes.FrameTxType}, stripped...)
+}
+
+// stripSecondRLPField removes element 1 (nonce_keys) from a 7-field RLP list.
+func stripSecondRLPField(payload []byte) ([]byte, bool) {
+	var fields []rlp.RawValue
+	if err := rlp.DecodeBytes(payload, &fields); err != nil || len(fields) != 7 {
+		return nil, false
+	}
+
+	six := append(append([]rlp.RawValue{}, fields[0]), fields[2:]...)
+
+	encoded, err := rlp.EncodeToBytes(six)
+	if err != nil {
+		return nil, false
+	}
+
+	return encoded, true
 }

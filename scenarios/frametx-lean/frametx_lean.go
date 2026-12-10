@@ -162,7 +162,7 @@ func (s *Scenario) Flags(flags *pflag.FlagSet) error {
 	flags.BoolVar(&s.options.Sweep, "sweep", ScenarioDefaultOptions.Sweep, "Return the accounts' balances to their owner wallets when the scenario ends")
 
 	flags.StringVar(&s.options.Shapes, "shapes", ScenarioDefaultOptions.Shapes, "Weighted list of frame shapes to send, as in the frametx scenario (e.g. 'self-verify:10,atomic:2' or 'all')")
-	flags.StringVar(&s.options.Envelope, "envelope", ScenarioDefaultOptions.Envelope, "Envelope shape to encode: auto, full, keyed or base, as in the frametx scenario")
+	flags.StringVar(&s.options.Envelope, "envelope", ScenarioDefaultOptions.Envelope, "Protocol extension set: auto, full, keyed or base, as in the frametx scenario")
 	flags.Uint64Var(&s.options.FramesPerTx, "frames-per-tx", ScenarioDefaultOptions.FramesPerTx, "Number of user operation frames for the batch shape")
 	flags.Uint64Var(&s.options.UserOpGas, "user-op-gas", ScenarioDefaultOptions.UserOpGas, "Execution gas limit per user operation frame")
 	flags.Uint64Var(&s.options.VerifyGas, "verify-gas", ScenarioDefaultOptions.VerifyGas, "Execution gas limit for the account's validation frame")
@@ -339,8 +339,8 @@ func (s *Scenario) Run(ctx context.Context) error {
 	return err
 }
 
-// checkFrameTxSupport waits for the chain to implement EIP-8141 and takes over the
-// envelope it runs.
+// checkFrameTxSupport waits for the chain to implement EIP-8141 and adopts its active
+// protocol extensions.
 func (s *Scenario) checkFrameTxSupport(ctx context.Context) error {
 	txpool := s.walletPool.GetTxPool()
 
@@ -353,14 +353,12 @@ func (s *Scenario) checkFrameTxSupport(ctx context.Context) error {
 		return err
 	}
 
-	if !s.autoDetect {
-		s.logger.Infof("using pinned frame transaction envelope: %s", s.extensions)
-
-		return nil
+	extensions, err := frametx.ResolveExtensions(s.extensions, s.autoDetect, support, s.logger)
+	if err != nil {
+		return err
 	}
 
-	s.extensions = support.Extensions
-	s.logger.Infof("detected frame transaction envelope: %s", support.Extensions)
+	s.extensions = extensions
 
 	return nil
 }
