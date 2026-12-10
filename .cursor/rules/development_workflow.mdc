@@ -116,6 +116,7 @@ go test -v ./...
 - Check for security vulnerabilities
 - Ensure adequate logging and monitoring
 - Validate configuration handling
+- Verify new coverage uses the right surface: built-in scenario for sustained traffic generation, `replay-eest` for spec conformance vectors, or a plugin for devnet-only and experimental EIP workflows
 
 ## Documentation Requirements
 
