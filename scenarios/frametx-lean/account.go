@@ -78,9 +78,12 @@ func newAccount(logger logrus.FieldLogger, owner *spamoor.Wallet) *account {
 	}
 }
 
-// publicKey returns the account's leanSPHINCS public key as the word it stores.
+// publicKey returns keccak256(pk), the 32-byte claim key the account stores in slot 0
+// and tests with HASCLAIM against LEANSPHINCS_VERIFIER (0x81a3).
 func (a *account) publicKey() common.Hash {
-	return common.Hash(a.key.PublicKey())
+	pk := a.key.PublicKey()
+
+	return crypto.Keccak256Hash(pk[:])
 }
 
 // deriveKey derives the account's leanSPHINCS key from its owner. It builds the key's

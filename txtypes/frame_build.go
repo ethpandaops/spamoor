@@ -170,15 +170,34 @@ func (f *Frame) WithAtomicBatch() *Frame {
 	return f
 }
 
+// SetDelegateFrame builds a SENDER frame targeting tx.sender with EIP-8141's
+// default-code set-delegate calldata: SetDelegateSelector (0xca5eb5e1) || delegate
+// (20 bytes, 24 bytes total). An account without code executes this to write an
+// EIP-7851 ECDSA-disabled delegation indicator (0xef0101 || delegate).
+func SetDelegateFrame(delegate common.Address, limits FrameLimits) *Frame {
+	data := make([]byte, 0, SetDelegateDataLength)
+	data = append(data, SetDelegateSelector[:]...)
+	data = append(data, delegate.Bytes()...)
+
+	return &Frame{
+		Mode:   FrameModeSender,
+		Flags:  ApproveNone,
+		Target: nil,
+		Limits: limits,
+		Value:  new(uint256.Int),
+		Data:   data,
+	}
+}
+
 // DefaultCodeVerifyLimits returns a validation frame budget sized for an account with
 // no deployed code.
 //
-// The default code draws no execution gas of its own: the frame's only execution
-// charge is the resolved target's EIP-2929 account access, and the sender is warm from
-// the start of the transaction. State gas is only needed when the sender account does
-// not exist yet, in which case APPROVE charges for creating it.
+// Under EIP-8141 PROOF frames the default code draws only warm account access, while
+// EIP-8151 cold ecRecover costs 6,100 gas; 25,000 covers both with headroom while
+// staying well within MaxVerifyGas. State gas is only needed when the sender account
+// does not exist yet, in which case APPROVE charges for creating it.
 func DefaultCodeVerifyLimits(senderExists bool) FrameLimits {
-	limits := FrameLimits{Execution: 5_000}
+	limits := FrameLimits{Execution: 25_000}
 
 	if !senderExists {
 		limits.State = StateBytesPerNewAccount * CostPerStateByte

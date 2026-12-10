@@ -82,7 +82,7 @@ var ScenarioDefaultOptions = ScenarioOptions{
 	Envelope:     "auto",
 	FramesPerTx:  4,
 	UserOpGas:    30000,
-	VerifyGas:    5000,
+	VerifyGas:    25000,
 	StateGas:     0,
 	Amount:       20,
 	RandomAmount: true,

@@ -59,7 +59,7 @@ run. Use `--verify-frames=false` to send load without checking.
 - `--envelope` - Protocol extension set: `auto` (default), `full`, `keyed`, `base`
 - `--frames-per-tx` - Number of user operation frames for the `batch` shape (default: 4)
 - `--user-op-gas` - Execution gas limit per user operation frame (default: 30000)
-- `--verify-gas` - Execution gas limit for validation frames (default: 5000)
+- `--verify-gas` - Execution gas limit for validation frames (default: 25000)
 - `--state-gas` - Additional state gas budget per user operation frame (default: 0)
 - `--expiry-offset` - Seconds ahead of now for the `expiry` shape's deadline (default: 600)
 - `--verify-frames` - Check per-frame receipt statuses against each shape (default: true)

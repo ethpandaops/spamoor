@@ -3,13 +3,14 @@
 Send [EIP-8141](https://eips.ethereum.org/EIPS/eip-8141) frame transactions from accounts that
 authenticate with **leanSPHINCS**, the post-quantum signature scheme the protocol verifies itself.
 
-Every transaction leads with a `PROOF` frame for the `LEANSPHINCS_VERIFIER` (`0x81a3`) that carries
-the account's public key and a 7,740-byte signature over the signature hash. The account's `VERIFY`
-frame never sees the signature: it asks `HASCLAIM` whether that claim was proven for the key it
-stores, and approves.
+Every transaction leads with a `PROOF` frame for the `LEANSPHINCS_VERIFIER` (`0x81a3`, 21,200 gas;
+21,300 with entry access) that carries `keccak256(pk)`, a zero message word standing for the
+signature hash, the 36-byte public key, and a 5,646-byte leanSPHINCS signature (5,746 bytes total).
+The account's `VERIFY` frame never sees the signature: it asks `HASCLAIM` whether that claim was
+proven for the key hash it stores in slot 0, and approves.
 
 ```
-frame 0  PROOF   target=0x81a3   data = public key || bytes32(0) || signature
+frame 0  PROOF   target=0x81a3   data = keccak256(pk) || bytes32(0) || pk[36] || sig[5646]
 frame 1  VERIFY  target=account  self_verify
 frame 2… SENDER                  the frames of the selected shape
 ```
@@ -46,9 +47,9 @@ account for the next run with the same wallets.
 
 ## Cost
 
-The calldata floor prices the signature at 64 gas per byte, so every transaction accounts for about
-500,000 gas whatever its frames do, and costs accordingly. Signing takes tens of milliseconds per
-transaction, and deriving a key about as long once per account at startup.
+The calldata floor prices every frame byte at 64 gas per byte, so every transaction accounts for
+about 385,000 gas whatever its frames do, and costs accordingly. Signing takes tens of milliseconds
+per transaction, and deriving a key takes a moment once per account at startup.
 
 An account has one transaction in flight at a time, so the wallet count bounds the transactions per
 block.
@@ -113,7 +114,7 @@ spamoor frametx-lean -p "<PRIVKEY>" -h http://rpc-host:8545 -t 5 --account-mode 
 
 ## The signature scheme
 
-The signer is [`txtypes/leansphincs`](../../txtypes/leansphincs), an implementation of the
-`Cryptography/Sphincs` module of `ethereum/EthLib` at the commit EIP-8141 pins
-(`f0e41b61ed6349f7ae35e8a4528c7da847bf27a8`), tested against that module's vectors. A key signs at
-most 2^30 messages; the scenario does not count them.
+The signer is [`txtypes/leansphincs`](../../txtypes/leansphincs), an implementation of
+`crates/lean_sphincs` from `leanEthereum/leanVM` at `bindings-v0.23.0-beta.3` (`c61a17c4`), tested
+byte-for-byte against that crate's known-answer vectors. A key signs at most 340,000 messages; the
+scenario does not count them.

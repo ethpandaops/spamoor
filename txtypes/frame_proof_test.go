@@ -16,9 +16,9 @@ import (
 	"github.com/ethpandaops/spamoor/txtypes/leansphincs"
 )
 
-// proofVectors are PROOF-frame transactions aligned to EIP-8141@d44d2fd4
-// (EIPs#12848, EIPs#12852, execution-specs#4141@bd53f1b3; hegota-devnet-0), with
-// the signature hash, transaction hash and intrinsic cost confirmed against the
+// proofVectors are PROOF-frame transactions aligned to EIP-8141@4ac9c0fd
+// (EIPs#12848, EIPs#12852, floor-over-frames 4ac9c0fd; hegota-devnet-0), with
+// the signature hash, transaction hash, intrinsic cost and floor confirmed against the
 // spec functions. The sender's key is 0x1111.
 var proofVectors = []struct {
 	name      string
@@ -34,7 +34,7 @@ var proofVectors = []struct {
 		sigHash:   "0xd3e4e5eabb0a2dab76dd4ed10adc04c80853b509f7fdfa57af0dbd3d6791bb0b",
 		hash:      "0xfbd06dfc90ac48c47ba19da5fe3638e66b801fa85be4c8d3372347f5d87eec82",
 		intrinsic: 14993,
-		floor:     21809,
+		floor:     25632,
 	},
 	{
 		name:      "p256_explicit_and_secp_sighash",
@@ -42,7 +42,7 @@ var proofVectors = []struct {
 		sigHash:   "0xdd2e366742955586cc4f7c96f27157599b11bc564e1dcf07966dd7eb54a16c7d",
 		hash:      "0xaa9c2be58d65c24efc13309c6663e29573e64769f451e99af8a9827446174e43",
 		intrinsic: 18004,
-		floor:     34444,
+		floor:     39904,
 	},
 	{
 		name:      "contract_verifier",
@@ -50,7 +50,7 @@ var proofVectors = []struct {
 		sigHash:   "0x3fa9da904c8eec9737b2f097e6191a285db2b7769cb10e10e54d2505078e54c6",
 		hash:      "0xd3d025a3e34eed0abe06454ddf47610b99efe4cdba766e7e091315f1c2144d7f",
 		intrinsic: 15776,
-		floor:     26444,
+		floor:     31904,
 	},
 }
 
@@ -346,14 +346,28 @@ func TestSignProofLeanSphincs(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	pk := key.PublicKey()
+	wantKeyHash := crypto.Keccak256Hash(pk[:])
+
 	claimed, _, proof, _ := frame.ProofClaim()
-	if claimed != common.Hash(key.PublicKey()) || len(proof) != LeanSphincsSignatureLength {
-		t.Fatalf("claim key %x with a %d byte proof", claimed, len(proof))
+	if claimed != wantKeyHash || len(proof) != LeanSphincsProofLength || len(frame.Data) != ProofClaimLength+LeanSphincsProofLength {
+		t.Fatalf("claim key %x with a %d byte proof (%d total data)", claimed, len(proof), len(frame.Data))
+	}
+
+	if !bytes.Equal(proof[:LeanSphincsPublicKeyLength], pk[:]) {
+		t.Fatal("proof prefix does not carry the 36-byte leanSPHINCS public key")
 	}
 
 	if got := frame.Limits.Execution; got != ProtocolVerifierEntryGas+LeanSphincsVerifierGas {
 		t.Fatalf("budget %d", got)
 	}
+
+	// Tampering with the embedded public key must fail the key-hash check.
+	frame.Data[ProofClaimLength] ^= 0x01
+	if err := tx.VerifyProofs(); err == nil {
+		t.Fatal("VerifyProofs accepts a leanSPHINCS proof whose public key hash does not match the claim key")
+	}
+	frame.Data[ProofClaimLength] ^= 0x01
 
 	// A signature over other content must not pass as this transaction's.
 	tx.NonceSeq++

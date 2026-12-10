@@ -24,13 +24,15 @@ import (
 const (
 	ProofClaimLength = 64
 
-	Secp256k1ProofLength       = 65   // v || r || s, v the recovery id 0 or 1
-	P256ProofLength            = 128  // r || s || qx || qy
-	LeanSphincsSignatureLength = 7740 // leanSPHINCS signature
+	Secp256k1ProofLength       = 65                                                      // v || r || s, v the recovery id 0 or 1
+	P256ProofLength            = 128                                                     // r || s || qx || qy
+	LeanSphincsPublicKeyLength = leansphincs.PublicKeySize                               // 36 bytes: PK.seed || PK.root
+	LeanSphincsSignatureLength = leansphincs.SignatureSize                               // 5646 bytes: leanSPHINCS signature
+	LeanSphincsProofLength     = LeanSphincsPublicKeyLength + LeanSphincsSignatureLength // 5682 bytes: pk || signature
 
 	Secp256k1VerifierGas   = 3_000
 	P256VerifierGas        = 6_900
-	LeanSphincsVerifierGas = 13_200
+	LeanSphincsVerifierGas = 21_200
 
 	// ProtocolVerifierEntryGas is a proof frame's warm access charge for a protocol
 	// verifier, which its execution budget has to cover on top of the verifier's cost.
@@ -67,7 +69,7 @@ func protocolVerifierCost(addr common.Address) (gas uint64, proofLength int, ok 
 	case P256Verifier:
 		return P256VerifierGas, P256ProofLength, true
 	case LeanSphincsVerifier:
-		return LeanSphincsVerifierGas, LeanSphincsSignatureLength, true
+		return LeanSphincsVerifierGas, LeanSphincsProofLength, true
 	}
 
 	return 0, 0, false
@@ -112,10 +114,11 @@ func Secp256k1ProofFrame(signer common.Address) *Frame {
 }
 
 // LeanSphincsProofFrame builds the unsigned proof frame of a leanSPHINCS signature over
-// the canonical signature hash under publicKey, which an account tests for with
-// HASCLAIM. Sign it with SignProofLeanSphincs.
-func LeanSphincsProofFrame(publicKey common.Hash) *Frame {
-	frame, _ := ProtocolProofFrame(LeanSphincsVerifier, publicKey, common.Hash{})
+// the canonical signature hash under publicKeyHash (keccak256(pk)), which an account
+// tests for with HASCLAIM. Its data is key[32] || msg[32] || pk[36] || sig[5646]
+// (5,746 bytes total). Sign it with SignProofLeanSphincs.
+func LeanSphincsProofFrame(publicKeyHash common.Hash) *Frame {
+	frame, _ := ProtocolProofFrame(LeanSphincsVerifier, publicKeyHash, common.Hash{})
 
 	return frame
 }
@@ -350,17 +353,31 @@ func (tx *FrameTx) SignProofP256(index int, key *ecdsa.PrivateKey) error {
 }
 
 // SignProofLeanSphincs signs the leanSPHINCS proof frame at index with key. It first sets
-// the frame's key to the public key, which the signature hash covers.
+// the frame's claim key to keccak256(pk), which the signature hash covers, signs
+// msg || 0x00000000 (36 bytes), and writes pk[36] || sig[5646] as the proof bytes.
 func (tx *FrameTx) SignProofLeanSphincs(index int, key *leansphincs.Key) error {
 	if index < 0 || index >= len(tx.Frames) || !tx.Frames[index].IsProof() || len(tx.Frames[index].Data) < ProofClaimLength {
 		return fmt.Errorf("frame %d is not a proof frame with a claim", index)
 	}
 
 	publicKey := key.PublicKey()
-	copy(tx.Frames[index].Data[:32], publicKey[:])
+	keyHash := crypto.Keccak256Hash(publicKey[:])
+	copy(tx.Frames[index].Data[:32], keyHash[:])
 
 	return tx.SignProofWith(index, func(msg common.Hash) ([]byte, error) {
-		return key.Sign(msg[:])
+		var padded [leansphincs.MessageSize]byte
+		copy(padded[:32], msg[:])
+
+		sig, err := key.Sign(padded[:])
+		if err != nil {
+			return nil, err
+		}
+
+		proof := make([]byte, 0, LeanSphincsProofLength)
+		proof = append(proof, publicKey[:]...)
+		proof = append(proof, sig...)
+
+		return proof, nil
 	})
 }
 
@@ -413,9 +430,7 @@ func (tx *FrameTx) VerifyProofs() error {
 		case P256Verifier:
 			err = verifyP256Proof(key, msg, proof)
 		case LeanSphincsVerifier:
-			if !leansphincs.Verify(key[:], msg[:], proof) {
-				err = errors.New("leanSPHINCS signature does not verify under the claimed key")
-			}
+			err = verifyLeanSphincsProof(key, msg, proof)
 		default:
 			continue
 		}
@@ -477,6 +492,28 @@ func verifyP256Proof(key, msg common.Hash, proof []byte) error {
 
 	if !ecdsa.Verify(pub, msg[:], r, s) {
 		return errors.New("invalid P256 signature")
+	}
+
+	return nil
+}
+
+func verifyLeanSphincsProof(key, msg common.Hash, proof []byte) error {
+	if len(proof) != LeanSphincsProofLength {
+		return fmt.Errorf("leanSPHINCS proof is %d bytes", len(proof))
+	}
+
+	pk := proof[:LeanSphincsPublicKeyLength]
+	sig := proof[LeanSphincsPublicKeyLength:]
+
+	if crypto.Keccak256Hash(pk) != key {
+		return errors.New("leanSPHINCS public key does not match the claimed key hash")
+	}
+
+	var padded [leansphincs.MessageSize]byte
+	copy(padded[:32], msg[:])
+
+	if !leansphincs.Verify(pk, padded[:], sig) {
+		return errors.New("leanSPHINCS signature does not verify under the claimed key")
 	}
 
 	return nil

@@ -43,16 +43,21 @@ const (
 
 // Constants defined by the EIPs frame transactions build on.
 const (
-	TxMaxGasLimit            = 16_777_216 // EIP-7825
-	TxValueCost              = 6_000      // EIP-2780
-	CostPerStateByte         = 1_530      // EIP-8037
-	StateBytesPerNewAccount  = 120        // EIP-8037
-	StateBytesPerStorageSet  = 64         // EIP-8037
-	StandardTokenCost        = 4          // EIP-7976
-	TotalCostFloorPerToken   = 16         // EIP-7976
-	GasPerBlob               = 131_072    // EIP-4844
-	VersionedHashVersionKZG  = 0x01       // EIP-4844
-	FrameBlobSidecarVersion1 = 1          // EIP-7594 wrapper version
+	TxMaxGasLimit            = 16_777_216                 // EIP-7825
+	TxValueCost              = 6_000                      // EIP-2780
+	CostPerStateByte         = 1_530                      // EIP-8037
+	StateBytesPerNewAccount  = 120                        // EIP-8037
+	StateBytesPerStorageSet  = 64                         // EIP-8037
+	StandardTokenCost        = 4                          // EIP-7976
+	TotalCostFloorPerToken   = 16                         // EIP-7976
+	FloorGasPerByte          = TotalCostFloorPerToken * 4 // 64, EIP-7976 / EIP-8141@4ac9c0fd
+	SetDelegateDataLength    = 24                         // selector (4) || delegate (20), EIP-8141 / EIP-7851
+	SetSelfDelegateAccessGas = 100                        // WARM_ACCESS, EIP-7851
+	SetSelfDelegateWriteGas  = 9_000                      // ACCOUNT_WRITE, EIP-7851
+	StateBytesPerAuthBase    = 23                         // delegation indicator state bytes, EIP-8037
+	GasPerBlob               = 131_072                    // EIP-4844
+	VersionedHashVersionKZG  = 0x01                       // EIP-4844
+	FrameBlobSidecarVersion1 = 1                          // EIP-7594 wrapper version
 )
 
 // Protocol-defined addresses.
@@ -68,6 +73,10 @@ var (
 
 	// RecentRootAddress stores the recent roots of EIP-8272.
 	RecentRootAddress = common.HexToAddress("0x8272D9679689Ea2f307140CdF9002D27dC00Ffff")
+
+	// SetDelegateSelector is the 4-byte prefix triggering EIP-8141's default-code
+	// set-delegate operation (EIP-7851, EIPs#12853).
+	SetDelegateSelector = [4]byte{0xca, 0x5e, 0xb5, 0xe1}
 )
 
 // FrameMode is a frame's execution context.
@@ -815,28 +824,43 @@ func (tx *FrameTx) CalldataFloorGas() uint64 {
 	return tx.CalldataFloorGasFor(tx.Extensions)
 }
 
-// CalldataFloorGasFor returns the EIP-7976 floor cost of the transaction's data under
-// the given protocol extensions.
-func (tx *FrameTx) CalldataFloorGasFor(ext FrameExtensions) uint64 {
-	tokens := uint64(0)
-
-	for _, frame := range tx.Frames {
-		tokens = saturatingAdd(tokens, floorTokens(frame.Data))
+// frameRLPLen returns the canonical RLP-encoded byte length of frame.
+func frameRLPLen(frame *Frame) uint64 {
+	f := *frame
+	if f.Value == nil {
+		f.Value = new(uint256.Int)
 	}
 
-	// EIP-8250 prices its nonce encoding alongside the other transaction data:
-	// weighted tokens in the intrinsic cost, flat floor tokens here.
-	tokens = saturatingAdd(tokens, floorTokens(tx.extensionCalldataFor(ext)))
+	raw, err := rlp.EncodeToBytes(&f)
+	if err != nil {
+		return uint64(len(frame.Data))
+	}
 
-	gas := saturatingAdd(uint64(FrameTxIntrinsicCost), saturatingMul(uint64(len(tx.Frames)), FrameTxPerFrameCost))
-	gas = saturatingAdd(gas, tx.keyedNonceAccessCostFor(ext))
+	return uint64(len(raw))
+}
+
+// CalldataFloorGasFor returns the EIP-7976 / EIP-8141@4ac9c0fd floor cost of the
+// transaction under the given protocol extensions. Every RLP-encoded byte of every
+// frame is priced at FloorGasPerByte (64); per-frame and value-transfer charges belong
+// only to the standard intrinsic side.
+func (tx *FrameTx) CalldataFloorGasFor(ext FrameExtensions) uint64 {
+	contentBytes := uint64(0)
+
+	for _, frame := range tx.Frames {
+		contentBytes = saturatingAdd(contentBytes, frameRLPLen(frame))
+	}
+
+	gas := saturatingAdd(uint64(FrameTxIntrinsicCost), saturatingMul(FloorGasPerByte, contentBytes))
 	gas = saturatingAdd(gas, tx.DependencyProofGas())
 
-	for _, frame := range tx.Frames {
-		gas = saturatingAdd(gas, tx.valueCost(frame))
+	if ext.Has(FrameExtKeyedNonces) {
+		// EIP-8250 prices its nonce encoding alongside the other transaction data:
+		// weighted tokens in the intrinsic cost, flat floor tokens here.
+		gas = saturatingAdd(gas, tx.keyedNonceAccessCostFor(ext))
+		gas = saturatingAdd(gas, saturatingMul(TotalCostFloorPerToken, floorTokens(tx.extensionCalldataFor(ext))))
 	}
 
-	return saturatingAdd(gas, saturatingMul(TotalCostFloorPerToken, tokens))
+	return gas
 }
 
 // ExecutionGas returns the intrinsic cost plus the declared frame execution budgets

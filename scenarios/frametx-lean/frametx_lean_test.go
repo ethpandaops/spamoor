@@ -76,10 +76,11 @@ func TestBuildTx(t *testing.T) {
 		}
 
 		proof := frameTx.Frames[0]
-		key, msg, sig, ok := proof.ProofClaim()
+		key, msg, proofBytes, ok := proof.ProofClaim()
 
 		if !ok || proof.Flags != 0 || *proof.Target != txtypes.LeanSphincsVerifier || key != acct.publicKey() || msg != (common.Hash{}) ||
-			len(sig) != txtypes.LeanSphincsSignatureLength {
+			len(proofBytes) != txtypes.LeanSphincsProofLength || len(proof.Data) != txtypes.ProofClaimLength+txtypes.LeanSphincsProofLength ||
+			proof.Limits.Execution != txtypes.ProtocolVerifierEntryGas+txtypes.LeanSphincsVerifierGas {
 			t.Fatalf("%s: frame 0 is not the account's leanSPHINCS proof over the signature hash", shape.Name)
 		}
 
@@ -102,8 +103,8 @@ func TestBuildTx(t *testing.T) {
 			t.Fatalf("%s: decoded hash %s != %s", shape.Name, decoded.Hash(), tx.Hash())
 		}
 
-		// The calldata floor prices the signature at 64 gas per byte.
-		if gas := frameTx.MaxGas(); gas < 64*txtypes.LeanSphincsSignatureLength {
+		// The calldata floor prices every frame byte at 64 gas per byte.
+		if gas := frameTx.MaxGas(); gas < txtypes.FloorGasPerByte*uint64(len(proof.Data)) {
 			t.Fatalf("%s: max gas %d is below the floor of the proof", shape.Name, gas)
 		}
 	}

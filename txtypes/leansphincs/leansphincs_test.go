@@ -2,125 +2,146 @@ package leansphincs
 
 import (
 	"bytes"
+	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
-
-	"github.com/ethereum/go-ethereum/common/hexutil"
-	"gopkg.in/yaml.v3"
 )
 
-// The vectors in testdata are the key_gen and sign cases of ethereum/EthLib at
-// f0e41b61ed6349f7ae35e8a4528c7da847bf27a8 (tests/cryptography/sphincs, CC0). The
-// known_answer cases are the output of an independent implementation.
-type vector struct {
-	Input struct {
-		Seed    string `yaml:"seed"`
-		Message string `yaml:"message"`
-	} `yaml:"input"`
-	Output *string `yaml:"output"`
+// The vectors in testdata are copied verbatim from crates/lean_sphincs/tests/lean_sphincs/
+// of leanEthereum/leanVM at bindings-v0.23.0-beta.3 (commit c61a17c4349fc810cb3715cf6d7ae71a871da365).
+//
+// known_answer.hex: seed S[i] = byte(37*i + 11), message m[i] = byte(7*i + 3);
+// line 1 is the 36-byte public key, line 2 is the 5646-byte signature.
+func knownSeed() []byte {
+	seed := make([]byte, SeedSize)
+	for i := range seed {
+		seed[i] = byte(37*i + 11)
+	}
+
+	return seed
 }
 
-func loadVectors(t *testing.T, pattern string) map[string]vector {
+func knownMessage() []byte {
+	msg := make([]byte, MessageSize)
+	for i := range msg {
+		msg[i] = byte(7*i + 3)
+	}
+
+	return msg
+}
+
+func mustDecodeHex(t *testing.T, s string) []byte {
 	t.Helper()
 
-	files, err := filepath.Glob(filepath.Join("testdata", pattern))
-	if err != nil || len(files) == 0 {
-		t.Fatalf("no vectors match %q: %v", pattern, err)
+	raw, err := hex.DecodeString(strings.TrimSpace(s))
+	if err != nil {
+		t.Fatalf("decode hex: %v", err)
 	}
 
-	vectors := make(map[string]vector, len(files))
-
-	for _, file := range files {
-		raw, err := os.ReadFile(file)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		var v vector
-		if err := yaml.Unmarshal(raw, &v); err != nil {
-			t.Fatalf("%s: %v", file, err)
-		}
-
-		vectors[filepath.Base(file)] = v
-	}
-
-	return vectors
+	return raw
 }
 
-func TestKeyGenVectors(t *testing.T) {
-	for name, v := range loadVectors(t, "key_gen_*.yaml") {
-		t.Run(name, func(t *testing.T) {
-			key, err := NewKey(hexutil.MustDecode(v.Input.Seed))
-			if v.Output == nil {
-				if err == nil {
-					t.Fatal("expected the seed to be rejected")
-				}
-
-				return
-			}
-
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			pk := key.PublicKey()
-			if want := hexutil.MustDecode(*v.Output); !bytes.Equal(pk[:], want) {
-				t.Fatalf("public key %x, want %x", pk, want)
-			}
-		})
-	}
-}
-
-func TestSignVectors(t *testing.T) {
-	for name, v := range loadVectors(t, "sign_*.yaml") {
-		t.Run(name, func(t *testing.T) {
-			msg := hexutil.MustDecode(v.Input.Message)
-
-			key, err := NewKey(hexutil.MustDecode(v.Input.Seed))
-			if err != nil {
-				if v.Output != nil {
-					t.Fatal(err)
-				}
-
-				return
-			}
-
-			sig, err := key.Sign(msg)
-			if v.Output == nil {
-				if err == nil {
-					t.Fatal("expected the message to be rejected")
-				}
-
-				return
-			}
-
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			if want := hexutil.MustDecode(*v.Output); !bytes.Equal(sig, want) {
-				t.Fatalf("signature differs from the vector (first bytes %x, want %x)", sig[:16], want[:16])
-			}
-
-			pk := key.PublicKey()
-			if !Verify(pk[:], msg, sig) {
-				t.Fatal("the vector's signature does not verify")
-			}
-		})
-	}
-}
-
-// TestVerifyRejects mutates a valid signature in every part of its layout, and checks
-// that verification refuses each mutation and every input of the wrong length.
-func TestVerifyRejects(t *testing.T) {
-	seed := bytes.Repeat([]byte{0x42}, SeedSize)
-	msg := bytes.Repeat([]byte{0x17}, MessageSize)
-
-	key, err := NewKey(seed)
+// TestKnownAnswer checks key generation, signing, and verification byte-for-byte
+// against leanVM@bindings-v0.23.0-beta.3 known_answer.hex.
+func TestKnownAnswer(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "known_answer.hex"))
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("known_answer.hex has %d lines, want 2", len(lines))
+	}
+
+	wantPK := mustDecodeHex(t, lines[0])
+	wantSig := mustDecodeHex(t, lines[1])
+
+	key, err := NewKey(knownSeed())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pk := key.PublicKey()
+	if !bytes.Equal(pk[:], wantPK) {
+		t.Fatalf("public key %x, want %x", pk, wantPK)
+	}
+
+	msg := knownMessage()
+
+	sig, err := key.Sign(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(sig, wantSig) {
+		t.Fatalf("signature differs from known_answer.hex (first bytes %x, want %x)", sig[:18], wantSig[:18])
+	}
+
+	if !Verify(pk[:], msg, sig) {
+		t.Fatal("known_answer signature does not verify")
+	}
+}
+
+// TestKnownAnswerRejects checks that Verify rejects all 21 negative vectors from
+// leanVM@bindings-v0.23.0-beta.3 known_answer_rejects.hex (single-bit flips across
+// every section plus forged off-by-one target-sum signatures).
+func TestKnownAnswerRejects(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "known_answer_rejects.hex"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 21 {
+		t.Fatalf("known_answer_rejects.hex has %d lines, want 21", len(lines))
+	}
+
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) != 4 {
+			t.Fatalf("unexpected line format: %q", line)
+		}
+
+		name := fields[0]
+		pk := mustDecodeHex(t, fields[1])
+		msg := mustDecodeHex(t, fields[2])
+		sig := mustDecodeHex(t, fields[3])
+
+		t.Run(name, func(t *testing.T) {
+			if Verify(pk, msg, sig) {
+				t.Fatalf("Verify accepted negative vector %s", name)
+			}
+		})
+	}
+}
+
+// TestInvalidSizes checks that wrong-length seeds, messages, keys, and signatures are rejected.
+func TestInvalidSizes(t *testing.T) {
+	if _, err := NewKey(make([]byte, SeedSize-1)); err != ErrSeedSize {
+		t.Fatalf("short seed error = %v, want ErrSeedSize", err)
+	}
+
+	if _, err := NewKey(make([]byte, SeedSize+1)); err != ErrSeedSize {
+		t.Fatalf("long seed error = %v, want ErrSeedSize", err)
+	}
+
+	key, err := NewKey(bytes.Repeat([]byte{0x42}, SeedSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := key.Sign(make([]byte, MessageSize-1)); err != ErrMessageSize {
+		t.Fatalf("short message error = %v, want ErrMessageSize", err)
+	}
+
+	if _, err := key.Sign(make([]byte, MessageSize+1)); err != ErrMessageSize {
+		t.Fatalf("long message error = %v, want ErrMessageSize", err)
+	}
+
+	msg := bytes.Repeat([]byte{0x17}, MessageSize)
 
 	sig, err := key.Sign(msg)
 	if err != nil {
@@ -129,35 +150,11 @@ func TestVerifyRejects(t *testing.T) {
 
 	pk := key.PublicKey()
 	if !Verify(pk[:], msg, sig) {
-		t.Fatal("a fresh signature does not verify")
-	}
-
-	layer := counterSize + chains*n
-	offsets := map[string]int{
-		"randomizer":         0,
-		"fors secret":        forsOffset,
-		"fors path":          forsOffset + n,
-		"last fors opening":  htOffset - 1,
-		"bottom counter":     htOffset + counterSize - 1,
-		"bottom chain value": htOffset + counterSize,
-		"bottom sibling":     htOffset + layer,
-		"middle counter":     htOffset + layer + lowerHeight*n + counterSize - 1,
-		"middle chain value": htOffset + layer + lowerHeight*n + counterSize,
-		"top chain value":    htOffset + 2*(layer+lowerHeight*n) + counterSize,
-		"top last sibling":   SignatureSize - 1,
-	}
-
-	for name, offset := range offsets {
-		tampered := bytes.Clone(sig)
-		tampered[offset] ^= 0x01
-
-		if Verify(pk[:], msg, tampered) {
-			t.Errorf("a signature with a tampered %s verifies", name)
-		}
+		t.Fatal("fresh signature does not verify")
 	}
 
 	wrongMsg := bytes.Clone(msg)
-	wrongMsg[31] ^= 0x01
+	wrongMsg[MessageSize-1] ^= 0x01
 
 	wrongSeed, wrongRoot := pk, pk
 	wrongSeed[0] ^= 0x01
@@ -169,7 +166,7 @@ func TestVerifyRejects(t *testing.T) {
 		"wrong PK.root":     Verify(wrongRoot[:], msg, sig),
 		"short signature":   Verify(pk[:], msg, sig[:SignatureSize-1]),
 		"long signature":    Verify(pk[:], msg, append(bytes.Clone(sig), 0)),
-		"short message":     Verify(pk[:], msg[:31], sig),
+		"short message":     Verify(pk[:], msg[:MessageSize-1], sig),
 		"short public key":  Verify(pk[:PublicKeySize-1], msg, sig),
 		"other key's proof": Verify(pk[:], msg, mustSign(t, bytes.Repeat([]byte{0x43}, SeedSize), msg)),
 	}
@@ -197,9 +194,10 @@ func mustSign(t *testing.T, seed, msg []byte) []byte {
 	return sig
 }
 
-func TestSignatureSize(t *testing.T) {
-	if SignatureSize != 7740 || PublicKeySize != 32 {
-		t.Fatalf("sizes are %d and %d, the specification has 7740 and 32", SignatureSize, PublicKeySize)
+func TestSizes(t *testing.T) {
+	if SignatureSize != 5646 || PublicKeySize != 36 || MessageSize != 36 || SeedSize != 32 {
+		t.Fatalf("sizes are sig=%d pk=%d msg=%d seed=%d, want 5646/36/36/32",
+			SignatureSize, PublicKeySize, MessageSize, SeedSize)
 	}
 }
 

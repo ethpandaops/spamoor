@@ -284,8 +284,17 @@ func TestFrameIntrinsicGas(t *testing.T) {
 		t.Fatalf("intrinsic gas = %d, want %d", got, want)
 	}
 
-	floorTokensTotal := uint64(len(proofFrame.Data)+len(data)) * StandardTokenCost
-	wantFloor := uint64(12_000+3*475) + TxValueCost + TotalCostFloorPerToken*floorTokensTotal
+	// EIP-8141@4ac9c0fd: floor prices every RLP-encoded byte of every frame at FloorGasPerByte (64),
+	// excluding per-frame and value-transfer charges.
+	contentBytes := uint64(0)
+	for _, f := range tx.Frames {
+		raw, err := rlp.EncodeToBytes(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		contentBytes += uint64(len(raw))
+	}
+	wantFloor := uint64(12_000) + FloorGasPerByte*contentBytes
 
 	if got := tx.CalldataFloorGas(); got != wantFloor {
 		t.Fatalf("calldata floor gas = %d, want %d", got, wantFloor)
@@ -1452,5 +1461,32 @@ func TestFrameJSONStateLimitSpellings(t *testing.T) {
 				t.Errorf("state limit read as %d, want %d", got, 0x2710)
 			}
 		})
+	}
+}
+
+// TestSetDelegateFrame checks EIP-8141's default-code set-delegate frame builder
+// (EIPs#12853, 3e077bf4): SENDER frame targeting tx.sender with 0xca5eb5e1 || delegate.
+func TestSetDelegateFrame(t *testing.T) {
+	delegate := common.HexToAddress("0x00000000000000000000000000000000000a11ce")
+	limits := FrameLimits{
+		Execution: SetSelfDelegateAccessGas + SetSelfDelegateWriteGas,
+		State:     StateBytesPerAuthBase * CostPerStateByte,
+	}
+
+	frame := SetDelegateFrame(delegate, limits)
+	if frame.Mode != FrameModeSender || frame.Flags != ApproveNone || frame.Target != nil {
+		t.Fatalf("unexpected frame header: mode=%d flags=%d target=%v", frame.Mode, frame.Flags, frame.Target)
+	}
+
+	if len(frame.Data) != SetDelegateDataLength {
+		t.Fatalf("data length = %d, want %d", len(frame.Data), SetDelegateDataLength)
+	}
+
+	if !bytes.Equal(frame.Data[:4], SetDelegateSelector[:]) {
+		t.Fatalf("selector = %x, want %x", frame.Data[:4], SetDelegateSelector)
+	}
+
+	if !bytes.Equal(frame.Data[4:], delegate.Bytes()) {
+		t.Fatalf("delegate = %x, want %x", frame.Data[4:], delegate.Bytes())
 	}
 }
