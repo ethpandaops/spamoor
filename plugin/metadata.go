@@ -16,6 +16,7 @@ const (
 // PluginMetadata contains metadata about a plugin from plugin.yaml.
 type PluginMetadata struct {
 	Name       string `yaml:"name"`
+	Module     string `yaml:"module,omitempty"`
 	BuildTime  string `yaml:"build_time"`
 	GitVersion string `yaml:"git_version"`
 }
