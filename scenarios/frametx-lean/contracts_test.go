@@ -47,8 +47,11 @@ func TestContractsCompile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if bytes.IndexByte(migrator, 0xa7) < 0 {
-		t.Fatalf("migrator code %x lacks SETSELFDELEGATE", migrator)
+	// Per EIP-7851 (EIPs#12853, 3e077bf4), SETSELFDELEGATE (0xa7) terminates the call
+	// frame like RETURN without pushing a stack value, so the migrator runtime must end
+	// directly on 0xa7.
+	if !bytes.HasSuffix(migrator, []byte{0xa7}) {
+		t.Fatalf("migrator code %x must terminate with SETSELFDELEGATE (0xa7)", migrator)
 	}
 
 	if data := migrateCalldata(publicKey, template); len(data) != 64 || !bytes.Equal(data[44:], template[:]) {

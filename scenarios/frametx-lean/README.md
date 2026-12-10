@@ -33,7 +33,7 @@ code ([`account.geas`](account.geas)):
 | Mode | How | What it exercises |
 |---|---|---|
 | `deploy` (default) | CREATE2 with initcode that stores the key and returns the account code | EIP-8141 only |
-| `migrate` | An EOA delegates to a migrator with EIP-7702 and calls itself; the migrator stores the key and sets the ECDSA-disabled delegation indicator (`0xef0101 \|\| template`) via `SETSELFDELEGATE` | EIP-7851 migration of an EOA to a post-quantum account |
+| `migrate` | An EOA delegates to a migrator with EIP-7702 and calls itself; the migrator stores `keccak256(pk)` and terminates with `SETSELFDELEGATE` (`0xa7`, 100 + 9,000 gas, `EIPs#12853`) to write `0xef0101 \|\| template` | EIP-7851 migration of an EOA to a post-quantum account |
 
 A migrated EOA is derived from its owner wallet and is not one of the pool's wallets: once
 `SETSELFDELEGATE` transitions its code to `0xef0101 \|\| template`, its ECDSA key can no longer
