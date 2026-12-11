@@ -34,8 +34,8 @@ const (
 	// account: its code runs, and stops after comparing the caller.
 	contractCallGas = 10_000
 	// migrationGas is the gas limit of the transaction that migrates an EOA: the
-	// EIP-7702 authorization, one new storage slot and SETCODEFROM, with room for the
-	// state gas of the delegation and the slot.
+	// EIP-7702 authorization, one new storage slot and SETSELFDELEGATE, with room for
+	// the state gas of the delegation and the slot.
 	migrationGas = 1_000_000
 
 	// accountCheckAttempts and accountCheckInterval bound the wait for a node to see
@@ -122,7 +122,7 @@ func (a *account) prepare(ctx context.Context, s *Scenario, client *spamoor.Clie
 
 	a.logger = a.logger.WithField("account", a.address.Hex())
 
-	if err := a.check(ctx, client); err != nil {
+	if err := a.check(ctx, s, client); err != nil {
 		return err
 	}
 
@@ -138,20 +138,10 @@ func (a *account) prepare(ctx context.Context, s *Scenario, client *spamoor.Clie
 	return a.topUp(ctx, s, client, feeCap, tipCap)
 }
 
-// deploy creates the account through the CREATE2 factory, with its own copy of the
-// account code or with the template's code adopted through SETCODEFROM.
+// deploy creates the account through the CREATE2 factory with its own copy of the
+// account code.
 func (a *account) deploy(ctx context.Context, s *Scenario, client *spamoor.Client, feeCap, tipCap *big.Int) error {
-	var (
-		initcode []byte
-		err      error
-	)
-
-	if s.options.AccountMode == AccountModeAdopt {
-		initcode, err = adoptInitcode(a.publicKey(), s.template)
-	} else {
-		initcode, err = deployInitcode(a.publicKey())
-	}
-
+	initcode, err := deployInitcode(a.publicKey())
 	if err != nil {
 		return err
 	}
@@ -179,8 +169,9 @@ func (a *account) deploy(ctx context.Context, s *Scenario, client *spamoor.Clien
 }
 
 // migrate turns an EOA into the account: the EOA delegates to the migrator with
-// EIP-7702 and calls itself, which stores the key and adopts the account code. It
-// returns the EOA's ECDSA key, which is of no use on the chain once the code is adopted.
+// EIP-7702 and calls itself, which stores the key and transitions its delegation
+// indicator to 0xef0101 || template via EIP-7851 SETSELFDELEGATE. It returns the EOA's
+// ECDSA key, which is of no use on the chain once ECDSA is disabled.
 func (a *account) migrate(ctx context.Context, s *Scenario, client *spamoor.Client, feeCap, tipCap *big.Int) (*ecdsa.PrivateKey, error) {
 	eoaKey, err := crypto.ToECDSA(crypto.Keccak256(migrantKeyDomain, crypto.FromECDSA(a.owner.GetPrivateKey())))
 	if err != nil {
@@ -194,10 +185,21 @@ func (a *account) migrate(ctx context.Context, s *Scenario, client *spamoor.Clie
 		return nil, fmt.Errorf("read code of %s: %w", a.address.Hex(), err)
 	}
 
-	// An earlier run migrated it already. A leftover delegation is not that: its
-	// migration did not complete, and the EOA's key still controls it.
-	if len(code) > 0 && !bytes.HasPrefix(code, []byte{0xef, 0x01, 0x00}) {
+	// An earlier run migrated it already to our template. A leftover ECDSA-enabled
+	// delegation (0xef0100) means migration did not complete and the EOA's key still
+	// controls it, whereas an ECDSA-disabled delegation to a different target cannot be
+	// re-migrated with ECDSA.
+	wantCode := ecdsaDisabledDelegation(s.template)
+	if bytes.Equal(code, wantCode) {
 		return eoaKey, nil
+	}
+
+	if bytes.HasPrefix(code, ecdsaDisabledPrefix) {
+		return nil, fmt.Errorf("account %s already has ECDSA-disabled delegation %x, expected %x", a.address.Hex(), code, wantCode)
+	}
+
+	if len(code) > 0 && !bytes.HasPrefix(code, txtypes.DelegationPrefix) {
+		return nil, fmt.Errorf("account %s has unexpected contract code (%d bytes)", a.address.Hex(), len(code))
 	}
 
 	eoa, err := s.trackWallet(eoaKey, a.address)
@@ -260,14 +262,15 @@ func (a *account) migrate(ctx context.Context, s *Scenario, client *spamoor.Clie
 	return eoaKey, nil
 }
 
-// check verifies that the account runs the account code and stores this owner's key.
+// check verifies that the account has the expected code (deployed account bytecode or
+// EIP-7851 0xef0101 delegation to the template) and stores this owner's key.
 // The transaction that created the account may have confirmed on another node a moment
 // ago, so a failing check is repeated for a while before it counts.
-func (a *account) check(ctx context.Context, client *spamoor.Client) error {
+func (a *account) check(ctx context.Context, s *Scenario, client *spamoor.Client) error {
 	var err error
 
 	for range accountCheckAttempts {
-		if err = a.checkOnce(ctx, client); err == nil {
+		if err = a.checkOnce(ctx, s, client); err == nil {
 			return nil
 		}
 
@@ -281,8 +284,16 @@ func (a *account) check(ctx context.Context, client *spamoor.Client) error {
 	return err
 }
 
-func (a *account) checkOnce(ctx context.Context, client *spamoor.Client) error {
-	runtime, err := accountRuntimeCode()
+func (s *Scenario) expectedAccountCode() ([]byte, error) {
+	if s.options.AccountMode == AccountModeMigrate {
+		return ecdsaDisabledDelegation(s.template), nil
+	}
+
+	return accountRuntimeCode()
+}
+
+func (a *account) checkOnce(ctx context.Context, s *Scenario, client *spamoor.Client) error {
+	wantCode, err := s.expectedAccountCode()
 	if err != nil {
 		return err
 	}
@@ -292,8 +303,8 @@ func (a *account) checkOnce(ctx context.Context, client *spamoor.Client) error {
 		return fmt.Errorf("read code of %s: %w", a.address.Hex(), err)
 	}
 
-	if !bytes.Equal(code, runtime) {
-		return fmt.Errorf("account %s does not run the account code (%d bytes of code)", a.address.Hex(), len(code))
+	if !bytes.Equal(code, wantCode) {
+		return fmt.Errorf("account %s does not have expected code (got %d bytes, want %d bytes)", a.address.Hex(), len(code), len(wantCode))
 	}
 
 	stored, err := client.GetStorageAt(ctx, a.address, keySlot)

@@ -33,11 +33,11 @@ code ([`account.geas`](account.geas)):
 | Mode | How | What it exercises |
 |---|---|---|
 | `deploy` (default) | CREATE2 with initcode that stores the key and returns the account code | EIP-8141 only |
-| `adopt` | CREATE2 with initcode that stores the key and adopts a shared template's code | EIP-8298 `SETCODEFROM` in a creation |
-| `migrate` | An EOA delegates to a migrator with EIP-7702 and calls itself; the migrator stores the key and adopts the template's code | EIP-8298 migration of an EOA to a post-quantum account |
+| `migrate` | An EOA delegates to a migrator with EIP-7702 and calls itself; the migrator stores `keccak256(pk)` and terminates with `SETSELFDELEGATE` (`0xa7`, 100 + 9,000 gas, `EIPs#12853`) to write `0xef0101 \|\| template` | EIP-7851 migration of an EOA to a post-quantum account |
 
-A migrated EOA is derived from its owner wallet and is not one of the pool's wallets: once the
-account code is adopted, its ECDSA key can no longer send transactions.
+A migrated EOA is derived from its owner wallet and is not one of the pool's wallets: once
+`SETSELFDELEGATE` transitions its code to `0xef0101 \|\| template`, its ECDSA key can no longer
+send transactions.
 
 The owner wallet funds its account with `--account-fund` ETH and tops it up when it drops below
 `--account-refill`; the account pays for its own frame transactions. When the scenario ends, each
@@ -66,7 +66,7 @@ block.
 - `--max-pending` - Maximum number of pending transactions (default: one per account)
 
 ### Account Settings
-- `--account-mode` - `deploy` (default), `adopt` or `migrate`
+- `--account-mode` - `deploy` (default) or `migrate`
 - `--account-fund` - ETH an owner wallet sends to its account per top-up (default: 1)
 - `--account-refill` - Account balance in ETH below which it is topped up (default: 0.25)
 - `--sweep` - Return the accounts' balances to their owners when the scenario ends (default: true)

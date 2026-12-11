@@ -1,19 +1,24 @@
-;;; LeanMigrator — turns an EOA into a LeanAccount in one transaction (EIP-8298).
+;;; LeanMigrator — turns an EOA into a LeanAccount in one transaction (EIP-7851, EIPs#12853).
 ;;;
 ;;; The EOA delegates to this contract with EIP-7702 and calls itself with
 ;;;
-;;;     calldata = PK.seed || PK.root || bytes32(account template address)
+;;;     calldata = keccak256(pk) || bytes32(account template address)
 ;;;
-;;; The code runs as the EOA's own: it stores the leanSPHINCS public key in slot 0 and
-;;; adopts the template's code with SETCODEFROM. At the end of the transaction the
-;;; delegation is replaced by that code, and from then on the EOA's ECDSA key can neither
-;;; send transactions nor redelegate the account.
+;;; The code runs as the EOA's own: it stores the leanSPHINCS public key hash in slot 0 and
+;;; transitions its delegation indicator to the ECDSA-disabled indicator
+;;; (0xef0101 || template) via SETSELFDELEGATE (0xa7). Per EIP-7851 (EIPs#12853, 3e077bf4),
+;;; SETSELFDELEGATE takes one stack item (delegate_address), charges 100 + 9,000 gas, halts
+;;; on a zero delegate, static context, or non-delegated account, and terminates the call
+;;; frame like RETURN with empty return data (pushing nothing). At the end of the top-level
+;;; frame the EOA's ECDSA-enabled delegation (0xef0100 || migrator) is replaced by that
+;;; indicator, and from then on the EOA's ECDSA key can neither send transactions nor
+;;; redelegate the account.
 ;;;
 ;;; Only the account itself may call: anyone could otherwise install their own key on a
 ;;; delegated EOA before its owner does.
 ;;;
 ;;; Instructions the assembler does not know are emitted with #bytes:
-;;;   0xa7 SETCODEFROM
+;;;   0xa7 SETSELFDELEGATE
 
 	caller
 	address
@@ -33,11 +38,3 @@ migrate:
 	push 32
 	calldataload
 	#bytes 0xa7
-	push @done
-	jumpi
-	push 0
-	push 0
-	revert
-
-done:
-	stop
