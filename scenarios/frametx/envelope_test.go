@@ -7,7 +7,6 @@ import (
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/ethpandaops/spamoor/spamoor"
 	"github.com/ethpandaops/spamoor/txtypes"
 )
 
@@ -16,7 +15,6 @@ func TestResolveExtensions(t *testing.T) {
 		name       string
 		envelope   string
 		detected   txtypes.FrameExtensions
-		pending    txtypes.FrameExtensions
 		want       txtypes.FrameExtensions
 		wantErr    bool
 		wantWarn   bool
@@ -35,23 +33,9 @@ func TestResolveExtensions(t *testing.T) {
 			want:     txtypes.FrameExtKeyedNonces,
 		},
 		{
-			name:     "auto on pre-fork pending chain adopts base",
-			envelope: "auto",
-			detected: 0,
-			pending:  txtypes.FrameExtKeyedNonces,
-			want:     0,
-		},
-		{
 			name:     "pinned base on base chain",
 			envelope: "base",
 			detected: 0,
-			want:     0,
-		},
-		{
-			name:     "pinned base on pre-fork pending chain",
-			envelope: "base",
-			detected: 0,
-			pending:  txtypes.FrameExtKeyedNonces,
 			want:     0,
 		},
 		{
@@ -67,27 +51,13 @@ func TestResolveExtensions(t *testing.T) {
 			want:     txtypes.FrameExtAll,
 		},
 		{
-			name:     "pinned keyed on pre-fork pending chain does not abort",
-			envelope: "keyed",
-			detected: 0,
-			pending:  txtypes.FrameExtKeyedNonces,
-			want:     txtypes.FrameExtKeyedNonces,
-		},
-		{
-			name:     "pinned full on pre-fork pending chain does not abort",
-			envelope: "full",
-			detected: 0,
-			pending:  txtypes.FrameExtKeyedNonces,
-			want:     txtypes.FrameExtAll,
-		},
-		{
-			name:     "pinned keyed on confirmed base chain errors",
+			name:     "pinned keyed on base chain errors",
 			envelope: "keyed",
 			detected: 0,
 			wantErr:  true,
 		},
 		{
-			name:     "pinned full on confirmed base chain errors",
+			name:     "pinned full on base chain errors",
 			envelope: "full",
 			detected: 0,
 			wantErr:  true,
@@ -114,13 +84,7 @@ func TestResolveExtensions(t *testing.T) {
 			logger.SetOutput(&logBuf)
 			logger.SetLevel(logrus.DebugLevel)
 
-			support := spamoor.FrameSupport{
-				Active:            true,
-				Extensions:        tc.detected,
-				PendingExtensions: tc.pending,
-			}
-
-			got, err := ResolveExtensions(pinned, autoDetect, support, logger)
+			got, err := ResolveExtensions(pinned, autoDetect, tc.detected, logger)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got extensions %s", got)
