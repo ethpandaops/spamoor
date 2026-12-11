@@ -258,7 +258,7 @@ func TestFrameTxUsesAccountNonce(t *testing.T) {
 		want bool
 	}{
 		{
-			name: "scalar nonce",
+			name: "base 8141 empty nonce_keys",
 			tx:   &FrameTx{},
 			want: true,
 		},

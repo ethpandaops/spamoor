@@ -24,7 +24,7 @@ func feeListLength(t *testing.T, tx *FrameTx) int {
 		t.Fatalf("failed encoding: %v", err)
 	}
 
-	var env frameEnvelopeKeyed
+	var env frameEnvelope
 	if err := rlp.DecodeBytes(buf.Bytes(), &env); err != nil {
 		t.Fatalf("failed decoding envelope: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestFrameFeeBudgetRoundTrip(t *testing.T) {
 	}
 }
 
-// TestFrameSigHashCommitsToProofLength checks that an uncommitted proof's bytes are
+// TestFrameSigHashCommitsToProofLength checks that a PROOF frame's proof bytes are
 // elided to their length: rewriting proof bytes keeps the hash, changing length does not.
 func TestFrameSigHashCommitsToProofLength(t *testing.T) {
 	sender := crypto.PubkeyToAddress(mustKey(t).PublicKey)
@@ -111,7 +111,7 @@ func TestFrameSigHashCommitsToProofLength(t *testing.T) {
 
 	copy(tx.Frames[0].Data[ProofClaimLength:], bytes.Repeat([]byte{0x02}, Secp256k1ProofLength))
 	if sigHash(t, tx) != base {
-		t.Fatal("rewriting uncommitted proof bytes changed the signature hash")
+		t.Fatal("rewriting proof bytes changed the signature hash")
 	}
 
 	tx.Frames[0].Data = append(tx.Frames[0].Data, 0x03)
@@ -134,7 +134,7 @@ func TestFrameElidedProofPricing(t *testing.T) {
 
 	withProof := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
 		[]*Frame{
-			ProofFrame(verifier, keyHash, common.Hash{}, zeros, 5_000, false),
+			ProofFrame(verifier, keyHash, common.Hash{}, zeros, 5_000),
 			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
 		})
 
@@ -210,8 +210,8 @@ func TestFrameSingleUseNonceSeqUnpriced(t *testing.T) {
 	sequential := signedKeyedTx(t, key, keys(7), 0)
 	singleUse := signedKeyedTx(t, key, keys(7), MaxNonceSeq)
 
-	if !bytes.Equal(singleUse.extensionCalldata(), []byte{0xc1, 0x07}) {
-		t.Fatalf("single-use nonce calldata = %x, want rlp([7])", singleUse.extensionCalldata())
+	if got := singleUse.extensionCalldataFor(singleUse.Extensions); !bytes.Equal(got, []byte{0xc1, 0x07}) {
+		t.Fatalf("single-use nonce calldata = %x, want rlp([7])", got)
 	}
 
 	// rlp(0) = 0x80 is one non-zero byte.
@@ -262,14 +262,14 @@ func TestFrameMaxFeeBelowRequired(t *testing.T) {
 	}
 }
 
-// TestFrameMixedProofShapes checks that a key signing both a committed explicit-msg
-// proof and a sig-hash proof signs the committed one first, and that signing out of
-// order while another party's committed proof is still unsigned is refused.
+// TestFrameMixedProofShapes checks that a key signing both an explicit-msg proof and a
+// sig-hash proof verifies cleanly, and that signing a sig-hash proof succeeds even when
+// another party's explicit-msg proof is still unsigned (unordered signing, EIPs#12848).
 func TestFrameMixedProofShapes(t *testing.T) {
 	key := mustKey(t)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
-	explicit, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(sender.Bytes()), common.HexToHash("0x42"), true)
+	explicit, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(sender.Bytes()), common.HexToHash("0x42"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,8 +289,13 @@ func TestFrameMixedProofShapes(t *testing.T) {
 		t.Fatalf("mixed proofs do not verify: %v", err)
 	}
 
-	// Another party's committed proof still unsigned: the sig-hash proof must wait.
-	pending, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(testTarget.Bytes()), common.HexToHash("0x42"), true)
+	// Another party's explicit-msg proof still unsigned: because proof bytes are elided
+	// from the canonical signature hash, signing the sig-hash proof first works and
+	// stays valid after the other party signs later.
+	otherKey := mustKey(t)
+	otherAddr := crypto.PubkeyToAddress(otherKey.PublicKey)
+
+	pending, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(otherAddr.Bytes()), common.HexToHash("0x42"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,8 +307,16 @@ func TestFrameMixedProofShapes(t *testing.T) {
 			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
 		})
 
-	if err := other.SignProof(0, key); err == nil {
-		t.Fatal("signed the sig-hash proof while a committed proof is unsigned")
+	if err := other.SignProof(0, key); err != nil {
+		t.Fatalf("signing sig-hash proof before another party's explicit-msg proof failed: %v", err)
+	}
+
+	if err := other.SignProof(1, otherKey); err != nil {
+		t.Fatalf("signing second party's explicit-msg proof failed: %v", err)
+	}
+
+	if err := other.VerifyProofs(); err != nil {
+		t.Fatalf("unordered multi-party proofs do not verify: %v", err)
 	}
 }
 

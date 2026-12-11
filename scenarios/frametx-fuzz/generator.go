@@ -791,18 +791,17 @@ func (s *Scenario) appendProofFrames(recipe *Recipe, result *build) error {
 
 	if recipe.Witness {
 		witnessMsg := crypto.Keccak256Hash([]byte("spamoor frame fuzz witness"))
-		committed, err := txtypes.ProtocolProofFrame(
+		explicit, err := txtypes.ProtocolProofFrame(
 			txtypes.Secp256k1Verifier,
 			common.BytesToHash(result.senderAddr.Bytes()),
 			witnessMsg,
-			true,
 		)
 		if err != nil {
 			return err
 		}
 
-		result.append(committed)
-		result.cover("committed-proof")
+		result.append(explicit)
+		result.cover("explicit-msg-proof")
 	}
 
 	if recipe.P256 {
@@ -815,7 +814,6 @@ func (s *Scenario) appendProofFrames(recipe *Recipe, result *build) error {
 			txtypes.P256Verifier,
 			common.BytesToHash(txtypes.P256Signer(p256Key.X, p256Key.Y).Bytes()),
 			common.Hash{},
-			false,
 		)
 		if err != nil {
 			return err

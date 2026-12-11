@@ -1,15 +1,18 @@
 // Package leansphincs implements leanSPHINCS, the stateless hash-based signature scheme
-// the EIP-8141 LEANSPHINCS_VERIFIER checks: SLH-DSA of FIPS 205 on Keccak-256 truncated
-// to 16 bytes, with WOTS+C one-time signatures and a hypertree of three layers.
+// the EIP-8141 LEANSPHINCS_VERIFIER checks: SLH-DSA (FIPS 205) over Keccak-256 truncated
+// to 18 bytes, with WOTS+C one-time signatures, FORS, and a three-layer hypertree with
+// top-tree surrogate pruning.
 //
-// It follows the Cryptography/Sphincs module of ethereum/EthLib at commit
-// f0e41b61ed6349f7ae35e8a4528c7da847bf27a8, the revision EIP-8141 pins, and is checked
-// byte for byte against that module's test vectors.
+// It follows crates/lean_sphincs of leanEthereum/leanVM at bindings-v0.23.0-beta.3
+// (commit c61a17c4349fc810cb3715cf6d7ae71a871da365) and is checked byte for byte against
+// that crate's known_answer.hex and known_answer_rejects.hex test vectors.
 //
-// One configuration exists: FORS with 24 trees of 1024 leaves, WOTS+C with 64 chains of
-// 4 positions and digit sum 128, and tree heights 8, 8 and 10 from the bottom. A public
-// key is 32 bytes and a signature 7740 bytes. A key must not sign more than 2^30
-// messages; nothing here counts them.
+// Parameters: n = 18, FORS k = 16 trees of height a = 10, WOTS+C with v = 36 chains of
+// w = 16 positions (4-bit MSB-first digits) and target sum T = 340, hypertree layer
+// heights (5, 5, 18) from bottom to top, and standard user profile b = 10 kept top-tree
+// leaves with 8 surrogates above them. A public key is 36 bytes, a message is 36 bytes,
+// and a signature is 5646 bytes. A key must not sign more than 340,000 distinct messages;
+// nothing here counts them.
 package leansphincs
 
 import (
@@ -23,65 +26,83 @@ import (
 const (
 	// SeedSize is the length of SK.seed, the whole secret key.
 	SeedSize = 32
-	// MessageSize is the length of a message: a 256-bit hash.
-	MessageSize = 32
+	// MessageSize is the length of a leanSPHINCS message.
+	MessageSize = 36
 	// PublicKeySize is the length of a public key, PK.seed || PK.root.
 	PublicKeySize = 2 * n
 	// SignatureSize is the length of a signature.
-	SignatureSize = n + forsTrees*forsOpeningSize + 2*(counterSize+chains*n+lowerHeight*n) + counterSize + chains*n + topHeight*n
+	SignatureSize = n + forsTrees*forsOpeningSize +
+		2*(counterSize+chains*n+lowerHeight*n) +
+		counterSize + chains*n + topHeight*n
 )
 
 // Scheme parameters.
 const (
-	n           = 16 // bytes of a hash value
-	adrsSize    = 32
-	prefixSize  = n + adrsSize // PK.seed || ADRS, before the payload of an addressed hash
+	n           = 18 // bytes of a hash value
+	adrsSize    = 22 // FIPS 205 compressed address ADRSc
+	prefixSize  = n + adrsSize
 	counterSize = 4
 
-	chains      = 64  // v: chains of a one-time key, one 2-bit digit each
-	chainSteps  = 3   // steps from the start of a chain to its end
-	targetSum   = 128 // digit sum of a codeword
-	topHeight   = 10
-	lowerHeight = 8
+	chains      = 36  // v: chains of a one-time key, one 4-bit digit each
+	chainSteps  = 15  // w - 1: steps from the start of a chain to its end
+	targetSum   = 340 // T: digit sum of a codeword
+	lowerHeight = 5
+	topHeight   = 18
+	keptHeight  = 10 // b: height of the kept top-tree subtree (standard user profile)
 	layers      = 3
 
-	forsTrees       = 24
+	surrogateCount = topHeight - keptHeight
+	totalHeight    = 2*lowerHeight + topHeight // h = 28
+
+	forsTrees       = 16
 	forsHeight      = 10
 	forsLeaves      = 1 << forsHeight
 	forsOpeningSize = n + forsHeight*n
 
-	digestSize    = 34 // md (30) || tree index (3) || leaf index (1)
-	mdSize        = 30
-	treeIndexBits = topHeight + lowerHeight
+	mdSize        = forsTrees * forsHeight / 8 // 20 bytes
+	treeIndexBits = totalHeight - lowerHeight  // 23 bits
 
 	forsOffset = n
 	htOffset   = forsOffset + forsTrees*forsOpeningSize
+
+	maxAttempts = uint64(1) << 32
 )
 
-// Address types: the codes of FIPS 205 §4.2, and 7 for the WOTS+C encoding.
+// Address types: FIPS 205's numbering, plus leanSPHINCS's encoding, surrogate, and key
+// derivation types.
 const (
-	adrsWotsHash  = 0
-	adrsWotsPk    = 1
-	adrsTree      = 2
-	adrsForsTree  = 3
-	adrsForsRoots = 4
-	adrsWotsPrf   = 5
-	adrsForsPrf   = 6
-	adrsWotsEnc   = 7
+	adrsChain     uint8 = 0
+	adrsWotsPk    uint8 = 1
+	adrsTree      uint8 = 2
+	adrsForsTree  uint8 = 3
+	adrsForsRoots uint8 = 4
+	adrsWotsPrf   uint8 = 5
+	adrsForsPrf   uint8 = 6
+	adrsEncoding  uint8 = 7
+	adrsSurrogate uint8 = 8
+	adrsKeys      uint8 = 9
 )
 
 var (
 	// ErrSeedSize is returned for a seed that is not SeedSize bytes long.
 	ErrSeedSize = errors.New("leansphincs: seed must be 32 bytes")
 	// ErrMessageSize is returned for a message that is not MessageSize bytes long.
-	ErrMessageSize = errors.New("leansphincs: message must be 32 bytes")
-	// ErrNoCodeword is returned when no counter encodes a message as a codeword, which
-	// happens with probability below exp(-2^18).
+	ErrMessageSize = errors.New("leansphincs: message must be 36 bytes")
+	// ErrNoCodeword is returned when no counter encodes a message as a codeword within
+	// 2^32 attempts.
 	ErrNoCodeword = errors.New("leansphincs: no counter gives a codeword")
+	// ErrNoRandomizer is returned when no randomizer lands in the kept top subtree within
+	// 2^32 attempts.
+	ErrNoRandomizer = errors.New("leansphincs: no randomizer lands in the kept top subtree")
 
-	// schemeTag is the scheme's name: the prefix of the key expansion and the context
-	// of PRF_msg.
+	// schemeTag prefixes KEYS_PREFIX in key derivation.
 	schemeTag = []byte("leanSPHINCS")
+
+	// context is the signed domain separation context string.
+	contextStr = []byte("leanSPHINCS:n18:h5.5.18:k16a10w16v36T340")
+
+	// messageFrame is FIPS 205's pure framing: 0x00 || len(context) || context.
+	messageFrame = append([]byte{0x00, byte(len(contextStr))}, contextStr...)
 )
 
 // layerHeight and layerBelow give, per layer from the bottom, the height of its trees
@@ -93,26 +114,29 @@ var (
 
 // otsKey names a one-time key: its layer, its tree on that layer and its leaf.
 type otsKey struct {
-	layer uint32
+	layer uint8
 	tree  uint64
 	leaf  uint32
 }
 
 // otsKeyOf returns the key of a layer on the way from bottom leaf idx up to the root.
-func otsKeyOf(layer int, idx uint32) otsKey {
+func otsKeyOf(layer int, idx uint64) otsKey {
+	e := idx >> layerBelow[layer]
+	height := layerHeight[layer]
+
 	return otsKey{
-		layer: uint32(layer),
-		tree:  uint64(idx >> (layerBelow[layer] + layerHeight[layer])),
-		leaf:  (idx >> layerBelow[layer]) & (1<<layerHeight[layer] - 1),
+		layer: uint8(layer),
+		tree:  e >> height,
+		leaf:  uint32(e & ((uint64(1) << height) - 1)),
 	}
 }
 
-// hasher computes the scheme's tweakable hash Th(PK.seed, ADRS, M), reusing one
+// hasher computes the scheme's tweakable hash Th(PK.seed, ADRSc, M), reusing one
 // preimage buffer. It is not safe for concurrent use.
 type hasher struct {
 	state crypto.KeccakState
-	// buf is PK.seed || ADRS || payload, with room for the largest payload: the 64
-	// chain ends of a one-time key.
+	// buf is PK.seed || ADRSc || payload, with room for the largest payload: the 36
+	// chain ends of a one-time key (648 bytes).
 	buf [prefixSize + chains*n]byte
 	out [32]byte
 }
@@ -124,17 +148,20 @@ func newHasher(pkSeed []byte) *hasher {
 	return h
 }
 
-// adrs sets the address: the layer, the tree as a 96-bit word, the type and three
-// type-specific words, all big-endian.
-func (h *hasher) adrs(key otsKey, typ, keyPair, word2, word3 uint32) {
-	a := h.buf[n:prefixSize]
-	binary.BigEndian.PutUint32(a[0:4], key.layer)
-	binary.BigEndian.PutUint32(a[4:8], 0)
-	binary.BigEndian.PutUint64(a[8:16], key.tree)
-	binary.BigEndian.PutUint32(a[16:20], typ)
-	binary.BigEndian.PutUint32(a[20:24], keyPair)
-	binary.BigEndian.PutUint32(a[24:28], word2)
-	binary.BigEndian.PutUint32(a[28:32], word3)
+// writeAdrs writes FIPS 205's 22-byte compressed address ADRSc into dst:
+// layer (1) || tree (8) || type (1) || keypair (4) || word2 (4) || word3 (4), big-endian.
+func writeAdrs(dst []byte, layer uint8, tree uint64, typ uint8, keyPair, word2, word3 uint32) {
+	dst[0] = layer
+	binary.BigEndian.PutUint64(dst[1:9], tree)
+	dst[9] = typ
+	binary.BigEndian.PutUint32(dst[10:14], keyPair)
+	binary.BigEndian.PutUint32(dst[14:18], word2)
+	binary.BigEndian.PutUint32(dst[18:22], word3)
+}
+
+// adrs sets the compressed address in the preimage buffer.
+func (h *hasher) adrs(key otsKey, typ uint8, keyPair, word2, word3 uint32) {
+	writeAdrs(h.buf[n:prefixSize], key.layer, key.tree, typ, keyPair, word2, word3)
 }
 
 // payload returns the payload area of the preimage buffer.
@@ -175,13 +202,13 @@ func keccak(state crypto.KeccakState, out []byte, parts ...[]byte) {
 	_, _ = state.Read(out)
 }
 
-// digits writes the 64 digits of a digest, two bits each and most significant first,
-// and returns their sum.
+// digits writes the 36 4-bit digits of a digest (MSB-first nibble per half-byte) and
+// returns their sum.
 func digits(d []byte, out *[chains]uint8) int {
 	sum := 0
 
 	for i := range chains {
-		digit := (d[i/4] >> (6 - 2*(i%4))) & 3
+		digit := (d[i/2] >> (4 - 4*(i%2))) & 0x0f
 		out[i] = digit
 		sum += int(digit)
 	}
@@ -189,42 +216,34 @@ func digits(d []byte, out *[chains]uint8) int {
 	return sum
 }
 
-// messageDigest computes H_msg(R, PK.seed, PK.root, M), MGF1 of RFC 8017 on Keccak-256,
-// and splits it into the leaf of each FORS tree and the bottom leaf index.
-func messageDigest(state crypto.KeccakState, randomizer, pk, msg []byte) (leaves [forsTrees]uint32, idx uint32) {
-	var (
-		block   [2 * 32]byte
-		counter [4]byte
-	)
+// messageDigest computes H_msg(R, PK.seed, PK.root, FRAME, M) = Keccak-256(X) (132 bytes)
+// and splits its first 24 bytes into the 16 FORS leaf indices and the 28-bit bottom
+// leaf index.
+func messageDigest(state crypto.KeccakState, randomizer, pk, msg []byte) (leaves [forsTrees]uint32, idx uint64) {
+	var d [32]byte
 
-	for i := range 2 {
-		binary.BigEndian.PutUint32(counter[:], uint32(i))
-		keccak(state, block[i*32:(i+1)*32], randomizer[:n], pk[:PublicKeySize], msg, counter[:])
-	}
+	keccak(state, d[:], randomizer[:n], pk[:PublicKeySize], messageFrame, msg[:MessageSize])
 
-	d := block[:digestSize]
-
-	// base_2b(md, a, k): leaf kappa is bits 10*kappa to 10*kappa+9, most significant
-	// first.
-	for kappa := range forsTrees {
-		bit := kappa * forsHeight
+	// base_2b(md, a=10, k=16): leaf c is bits 10*c .. 10*c+9, MSB-first.
+	for c := range forsTrees {
+		bit := c * forsHeight
 		word := uint32(d[bit/8])<<8 | uint32(d[bit/8+1])
-
-		leaves[kappa] = (word >> (16 - forsHeight - bit%8)) & (forsLeaves - 1)
+		leaves[c] = (word >> (16 - forsHeight - bit%8)) & (forsLeaves - 1)
 	}
 
-	tree := (uint32(d[mdSize])<<16 | uint32(d[mdSize+1])<<8 | uint32(d[mdSize+2])) & (1<<treeIndexBits - 1)
-	idx = tree<<lowerHeight | uint32(d[mdSize+3])
+	tree := (uint64(d[mdSize])<<16 | uint64(d[mdSize+1])<<8 | uint64(d[mdSize+2])) & ((uint64(1) << treeIndexBits) - 1)
+	leaf := uint64(d[mdSize+3]) & ((uint64(1) << lowerHeight) - 1)
+	idx = tree<<lowerHeight | leaf
 
 	return leaves, idx
 }
 
 // encode computes Enc(K, M, c), the digest a one-time key signs for a counter, and
-// reports whether it is a codeword.
+// reports whether its 36 4-bit digits sum to targetSum.
 func (h *hasher) encode(key otsKey, msg []byte, counter uint32, x *[chains]uint8) bool {
 	var d [n]byte
 
-	h.adrs(key, adrsWotsEnc, key.leaf, 0, 0)
+	h.adrs(key, adrsEncoding, key.leaf, 0, 0)
 	copy(h.payload(), msg[:n])
 	binary.BigEndian.PutUint32(h.payload()[n:], counter)
 	h.sum(n+counterSize, d[:])
@@ -235,12 +254,12 @@ func (h *hasher) encode(key otsKey, msg []byte, counter uint32, x *[chains]uint8
 // chain walks chain i of a one-time key for steps steps from position start, in place.
 func (h *hasher) chain(key otsKey, i, start, steps uint32, value []byte) {
 	for mu := start; mu < start+steps; mu++ {
-		h.adrs(key, adrsWotsHash, key.leaf, i, mu)
+		h.adrs(key, adrsChain, key.leaf, i, mu)
 		h.hash(value, value)
 	}
 }
 
-// otsLeafHash hashes the 64 chain ends, already in the payload area, into the Merkle
+// otsLeafHash hashes the 36 chain ends, already in the payload area, into the Merkle
 // leaf of a one-time key.
 func (h *hasher) otsLeafHash(key otsKey, out []byte) {
 	h.adrs(key, adrsWotsPk, key.leaf, 0, 0)
@@ -250,7 +269,7 @@ func (h *hasher) otsLeafHash(key otsKey, out []byte) {
 // climb folds a path of siblings from a leaf up to the root of its tree, in place in
 // node. treeIndex maps a height and a node index at that height to the address word of
 // the node.
-func (h *hasher) climb(key otsKey, typ, keyPair, leafIndex uint32, height int, treeIndex func(z, j uint32) uint32, node, path []byte) {
+func (h *hasher) climb(key otsKey, typ uint8, keyPair, leafIndex uint32, height int, treeIndex func(z, j uint32) uint32, node, path []byte) {
 	for z := range height {
 		sibling := path[z*n : (z+1)*n]
 		parent := leafIndex >> (z + 1)
@@ -268,14 +287,14 @@ func (h *hasher) climb(key otsKey, typ, keyPair, leafIndex uint32, height int, t
 // plainIndex is the node index of a hypertree node: its index in its own tree.
 func plainIndex(_, j uint32) uint32 { return j }
 
-// forsIndex returns the node index function of FORS tree kappa, which counts the nodes
-// of a height across all trees.
-func forsIndex(kappa uint32) func(z, j uint32) uint32 {
-	return func(z, j uint32) uint32 { return kappa<<(forsHeight-z) + j }
+// forsIndex returns the node index function of FORS tree c, which packs the tree index
+// into the high bits above the node index at height z.
+func forsIndex(c uint32) func(z, j uint32) uint32 {
+	return func(z, j uint32) uint32 { return (c << (forsHeight - z)) | j }
 }
 
-// Verify reports whether signature is a valid leanSPHINCS signature of the 32-byte msg
-// under the public key pk. Any input of the wrong length is rejected.
+// Verify reports whether signature is a valid leanSPHINCS signature of the 36-byte msg
+// under the 36-byte public key pk. Any input of the wrong length is rejected.
 func Verify(pk, msg, signature []byte) bool {
 	if len(pk) != PublicKeySize || len(msg) != MessageSize || len(signature) != SignatureSize {
 		return false
@@ -289,13 +308,13 @@ func Verify(pk, msg, signature []byte) bool {
 
 	var roots [forsTrees * n]byte
 
-	for kappa := range uint32(forsTrees) {
-		opening := signature[forsOffset+kappa*forsOpeningSize:]
-		node := roots[kappa*n : (kappa+1)*n]
+	for c := range uint32(forsTrees) {
+		opening := signature[forsOffset+c*forsOpeningSize:]
+		node := roots[c*n : (c+1)*n]
 
-		h.adrs(bottom, adrsForsTree, bottom.leaf, 0, kappa<<forsHeight+leaves[kappa])
+		h.adrs(bottom, adrsForsTree, bottom.leaf, 0, (c<<forsHeight)|leaves[c])
 		h.hash(opening, node)
-		h.climb(bottom, adrsForsTree, bottom.leaf, leaves[kappa], forsHeight, forsIndex(kappa), node, opening[n:])
+		h.climb(bottom, adrsForsTree, bottom.leaf, leaves[c], forsHeight, forsIndex(c), node, opening[n:])
 	}
 
 	var signed [n]byte

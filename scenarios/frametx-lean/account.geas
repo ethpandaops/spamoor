@@ -5,12 +5,12 @@
 ;;; protocol verifies before any other frame runs, and the VERIFY frame only asks whether
 ;;; that claim was proven for the key this account stores:
 ;;;
-;;;     frame 0: PROOF   target=0x81a3  data = PK.seed || PK.root || bytes32(0) || signature
+;;;     frame 0: PROOF   target=0x81a3  data = keccak256(pk) || bytes32(0) || pk[36] || sig[5646]
 ;;;     frame n: VERIFY  target=<this>  data = ""
 ;;;     ...                                                      <- user operations
 ;;;
 ;;; Storage (one slot, forever):
-;;;     slot 0     PK.seed || PK.root
+;;;     slot 0     keccak256(pk)
 ;;;
 ;;; The code holds no key, so every account shares it and EIP-8298 can adopt it. It has no
 ;;; SETCODEFROM instruction: an account that runs it keeps it.

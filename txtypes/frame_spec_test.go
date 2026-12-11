@@ -20,7 +20,7 @@ func signedKeyedTx(t *testing.T, key *ecdsa.PrivateKey, keys []*uint256.Int, seq
 
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
-	tx := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
+	tx := NewFrameTxWithExtensions(FrameExtKeyedNonces, testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
 		[]*Frame{
 			Secp256k1ProofFrame(sender),
 			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
@@ -102,7 +102,7 @@ func TestFrameNonceForms(t *testing.T) {
 				t.Errorf("UsesSingleUseNonce = %v, want %v", got, tc.singleUse)
 			}
 
-			if got := tx.keyedNonceAccessCost(); got != tc.accessCost {
+			if got := tx.keyedNonceAccessCostFor(tx.Extensions); got != tc.accessCost {
 				t.Errorf("access cost = %d, want %d", got, tc.accessCost)
 			}
 		})
@@ -145,7 +145,7 @@ func TestFrameLegacyNonceEncoding(t *testing.T) {
 	}
 
 	back, _ := decoded.Inner().(*FrameTx)
-	if len(back.NonceKeys) != 0 || !back.HasKeyedNonces() || !back.UsesLegacyNonce() {
+	if len(back.NonceKeys) != 0 || back.HasKeyedNonces() || !back.UsesLegacyNonce() {
 		t.Fatalf("decoded keys=%v keyed=%v legacy=%v", back.NonceKeys, back.HasKeyedNonces(), back.UsesLegacyNonce())
 	}
 
@@ -186,7 +186,7 @@ func TestFrameNonceFloorTokensAreFlat(t *testing.T) {
 	// rlp([0x0100]) || rlp(0) = c3 82 01 00 80: one zero byte among five.
 	keyed := signedKeyedTx(t, key, keys(0x0100), 0)
 
-	legacyExt, keyedExt := legacy.extensionCalldata(), keyed.extensionCalldata()
+	legacyExt, keyedExt := legacy.extensionCalldataFor(legacy.Extensions), keyed.extensionCalldataFor(keyed.Extensions)
 	if len(legacyExt) != 2 || len(keyedExt) != 5 {
 		t.Fatalf("extension calldata lengths %d and %d", len(legacyExt), len(keyedExt))
 	}
@@ -312,7 +312,7 @@ func TestFrameP256Verification(t *testing.T) {
 
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
-	p256Frame, err := ProtocolProofFrame(P256Verifier, common.Hash{1}, common.Hash{}, false)
+	p256Frame, err := ProtocolProofFrame(P256Verifier, common.Hash{1}, common.Hash{})
 	if err != nil {
 		t.Fatalf("failed building P256 proof frame: %v", err)
 	}

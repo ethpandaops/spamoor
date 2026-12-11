@@ -25,17 +25,18 @@ const frameSupportRetryInterval = 30 * time.Second
 //	EIP-8272  RECENT_ROOT_ADDRESS  0x8272D9679689Ea2f307140CdF9002D27dC00Ffff
 //
 // These are ordinary contracts and may be in state before the fork activates (devnet
-// genesis files carry them from block 0), so their presence settles the envelope layout
-// but not whether the chain accepts frame transactions yet.
+// genesis files carry them from block 0), so their presence settles which protocol
+// extensions are enabled but not whether the chain accepts frame transactions yet.
 //
-// The extension set decides the envelope's wire layout, so it has to be known before a
-// transaction can be encoded. EIP-8272 leaves the envelope alone, its verifier is an
-// ordinary frame, so it is reported separately.
+// Base EIP-8141 and EIP-8250 share the same 7-field wire layout (with nonce_keys
+// reserved empty in base EIP-8141); the extension set determines whether EIP-8250
+// keyed-nonce rules and nonce-calldata pricing apply. EIP-8272 is reported separately
+// because its verifier is an ordinary VERIFY frame.
 type FrameSupport struct {
 	// Active reports whether the chain implements frame transactions.
 	Active bool
 
-	// Extensions are the envelope extensions the chain activates.
+	// Extensions are the protocol extensions the chain activates.
 	Extensions txtypes.FrameExtensions
 
 	// RecentRoots reports whether the EIP-8272 recent root contract is installed, so a
@@ -95,7 +96,7 @@ func (pool *TxPool) GetFrameSupportWithInit(ctx context.Context) (FrameSupport, 
 	pool.frameSupport.lastProbe = time.Now()
 
 	if support.Active {
-		logrus.Infof("detected frame transaction support: envelope %s, recent roots %v", support.Extensions, support.RecentRoots)
+		logrus.Infof("detected frame transaction support: extensions %s, recent roots %v", support.Extensions, support.RecentRoots)
 	}
 
 	return support, nil

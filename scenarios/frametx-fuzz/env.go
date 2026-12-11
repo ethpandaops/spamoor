@@ -15,6 +15,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/ethpandaops/spamoor/scenario"
+	"github.com/ethpandaops/spamoor/scenarios/frametx"
 	"github.com/ethpandaops/spamoor/spamoor"
 	"github.com/ethpandaops/spamoor/txtypes"
 )
@@ -26,8 +27,13 @@ type environment struct {
 	walletPool  *spamoor.WalletPool
 	clientGroup string
 
-	// extensions is the envelope shape the chain expects.
+	// extensions is the active protocol extension set (probed or pinned via --envelope).
 	extensions txtypes.FrameExtensions
+
+	// chainExtensions is what the chain's predeploys actually advertise, kept even when
+	// --envelope pins a smaller extension set so negative cases do not misclassify valid
+	// chain behavior as a client bug.
+	chainExtensions txtypes.FrameExtensions
 
 	// recentRoots reports whether the chain runs EIP-8272, whose verifier is a frame
 	// rather than an envelope field.
@@ -188,19 +194,18 @@ func (s *Scenario) setupEnvironment(ctx context.Context) (*environment, error) {
 		return nil, err
 	}
 
-	env := &environment{
-		logger:      s.logger,
-		walletPool:  s.walletPool,
-		clientGroup: s.options.ClientGroup,
-		extensions:  support.Extensions,
-		recentRoots: support.RecentRoots,
+	extensions, err := frametx.ResolveExtensions(s.extensions, s.autoDetect, support.Extensions, s.logger)
+	if err != nil {
+		return nil, err
 	}
 
-	if s.pinnedExtensions != nil {
-		env.extensions = *s.pinnedExtensions
-		s.logger.Infof("using pinned frame transaction envelope: %s", env.extensions)
-	} else {
-		s.logger.Infof("detected frame transaction envelope: %s", env.extensions)
+	env := &environment{
+		logger:          s.logger,
+		walletPool:      s.walletPool,
+		clientGroup:     s.options.ClientGroup,
+		extensions:      extensions,
+		chainExtensions: support.Extensions,
+		recentRoots:     support.RecentRoots,
 	}
 
 	total := int(s.walletPool.GetWalletCount())
@@ -373,7 +378,7 @@ func (s *Scenario) baselineFrames() []*txtypes.Frame {
 //
 // The frame-family contracts are ordinary contracts and can be in state before the fork
 // activates (the genesis generator deploys them at genesis), so finding them settles the
-// envelope layout but not whether frame transactions are accepted yet. The capability
+// active protocol extensions but not whether frame transactions are accepted yet. The capability
 // probes read a refusal as "unsupported" and the coverage report counts every refusal,
 // so neither may start before the chain takes frame transactions.
 func (s *Scenario) awaitFrameAcceptance(ctx context.Context, env *environment) error {

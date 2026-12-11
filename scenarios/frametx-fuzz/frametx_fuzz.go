@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/ethpandaops/spamoor/scenario"
+	"github.com/ethpandaops/spamoor/scenarios/frametx"
 	"github.com/ethpandaops/spamoor/spamoor"
 	"github.com/ethpandaops/spamoor/txbuilder"
 	"github.com/ethpandaops/spamoor/txtypes"
@@ -67,10 +68,11 @@ type Scenario struct {
 	// seed is the effective payload seed, generated once when none was configured.
 	seed string
 
-	axes             axisWeights
-	pinnedExtensions *txtypes.FrameExtensions
-	replay           *Recipe
-	callData         []byte
+	axes       axisWeights
+	extensions txtypes.FrameExtensions
+	autoDetect bool
+	replay     *Recipe
+	callData   []byte
 
 	env      *environment
 	coverage *coverage
@@ -143,7 +145,7 @@ func (s *Scenario) Flags(flags *pflag.FlagSet) error {
 	flags.StringVar(&s.options.Recipe, "recipe", ScenarioDefaultOptions.Recipe, "Replay a single recipe, as reported with a finding")
 	flags.StringVar(&s.options.Axes, "axes", ScenarioDefaultOptions.Axes,
 		fmt.Sprintf("Weighted list of dimensions to fuzz, e.g. 'nonces:5,roots:2'. Known axes: %s", strings.Join(axisNamesText(), ", ")))
-	flags.StringVar(&s.options.Envelope, "envelope", ScenarioDefaultOptions.Envelope, "Envelope shape to encode: auto, full, keyed, base")
+	flags.StringVar(&s.options.Envelope, "envelope", ScenarioDefaultOptions.Envelope, "Protocol extension set: auto, full, keyed, base")
 	flags.StringVar(&s.options.AssertFrames, "assert-frames", ScenarioDefaultOptions.AssertFrames, "EIP-7906 ASSERT frames: auto (probe the chain), on, off")
 	flags.Uint64Var(&s.options.MaxFrames, "max-frames", ScenarioDefaultOptions.MaxFrames, "Maximum number of body frames per transaction")
 	flags.Float64Var(&s.options.InvalidRatio, "invalid-ratio", ScenarioDefaultOptions.InvalidRatio,
@@ -178,7 +180,7 @@ func (s *Scenario) Init(options *scenario.Options) error {
 
 	s.axes = axes
 
-	if err := s.parseEnvelope(); err != nil {
+	if s.extensions, s.autoDetect, err = frametx.ParseEnvelope(s.options.Envelope); err != nil {
 		return err
 	}
 
@@ -291,30 +293,6 @@ func (s *Scenario) setWalletCount() {
 	}
 
 	s.walletPool.SetWalletCount(count)
-}
-
-// parseEnvelope resolves the --envelope option, which pins the payload shape instead of
-// taking the one the chain's predeploys imply.
-func (s *Scenario) parseEnvelope() error {
-	choices := map[string]txtypes.FrameExtensions{
-		"base":  0,
-		"keyed": txtypes.FrameExtKeyedNonces,
-		"full":  txtypes.FrameExtAll,
-	}
-
-	spec := strings.ToLower(strings.TrimSpace(s.options.Envelope))
-	if spec == "" || spec == "auto" {
-		return nil
-	}
-
-	extensions, ok := choices[spec]
-	if !ok {
-		return fmt.Errorf("unknown envelope %q, known: auto, base, keyed, full", spec)
-	}
-
-	s.pinnedExtensions = &extensions
-
-	return nil
 }
 
 func (s *Scenario) Run(ctx context.Context) error {
@@ -505,9 +483,9 @@ func (s *Scenario) sendTx(ctx context.Context, txIdx uint64) (scenario.ReceiptCh
 	}
 
 	if result.p256 != nil {
-		// The P256 proof's key hash was placed in the claim when the frame was built
-		// and the proof is uncommitted, so signing it after secp256k1 (including any
-		// committed explicit-msg proof) leaves the signature hash intact.
+		// The P256 proof's key hash was placed in the claim when the frame was built,
+		// and proof bytes are elided from the canonical signature hash, so signing it
+		// after secp256k1 leaves the signature hash intact.
 		if err := signed.SignProofP256(p256ProofIndex(signed), result.p256); err != nil {
 			s.abandon(result)
 
