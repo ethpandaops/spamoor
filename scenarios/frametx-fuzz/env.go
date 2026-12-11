@@ -194,7 +194,7 @@ func (s *Scenario) setupEnvironment(ctx context.Context) (*environment, error) {
 		return nil, err
 	}
 
-	extensions, err := frametx.ResolveExtensions(s.extensions, s.autoDetect, support, s.logger)
+	extensions, err := frametx.ResolveExtensions(s.extensions, s.autoDetect, support.Extensions, s.logger)
 	if err != nil {
 		return nil, err
 	}

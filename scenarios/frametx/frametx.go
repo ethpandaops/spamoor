@@ -325,7 +325,7 @@ func (s *Scenario) checkFrameTxSupport(ctx context.Context) error {
 		return err
 	}
 
-	extensions, err := resolveExtensions(s.extensions, s.autoDetect, support, s.logger)
+	extensions, err := resolveExtensions(s.extensions, s.autoDetect, support.Extensions, s.logger)
 	if err != nil {
 		return err
 	}
