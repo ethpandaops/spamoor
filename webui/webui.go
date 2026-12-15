@@ -80,6 +80,59 @@ func StartHttpServer(config *types.FrontendConfig, daemon *daemon.Daemon) {
 
 	// API routes
 	apiHandler := api.NewAPIHandler(daemon, authHandler)
+	registerAPIRoutes(router, apiHandler, config)
+
+	// metrics endpoint
+	router.Handle("/metrics", promhttp.Handler()).Methods("GET")
+
+	// swagger
+	router.PathPrefix("/docs/").Handler(docs.GetSwaggerHandler(logrus.StandardLogger()))
+
+	if config.Pprof {
+		// pprof handler — net/http/pprof registers itself on http.DefaultServeMux
+		// via the blank import above. Profiles need a login: a heap dump
+		// contains the RPC credentials and private keys of this process.
+		// Tools send the bearer token; a browser without the login cookie gets
+		// the gate page, which sets it (see newPprofHandler). Every profile
+		// download is audited, the index page is not.
+		router.PathPrefix(pprofPathPrefix).Handler(newPprofHandler(
+			authHandler,
+			pprofAuditor(daemon),
+			http.HandlerFunc(frontendHandler.PprofLogin),
+			http.DefaultServeMux,
+		))
+	}
+
+	router.PathPrefix("/").Handler(frontend)
+
+	n := negroni.New()
+	n.Use(negroni.NewRecovery())
+	//n.Use(gzip.Gzip(gzip.DefaultCompression))
+	n.UseHandler(router)
+
+	if config.Host == "" {
+		config.Host = "0.0.0.0"
+	}
+	if config.Port == 0 {
+		config.Port = 8080
+	}
+	srv := &http.Server{
+		Addr:         fmt.Sprintf("%s:%d", config.Host, config.Port),
+		WriteTimeout: 0,
+		ReadTimeout:  0,
+		IdleTimeout:  120 * time.Second,
+		Handler:      n,
+	}
+
+	logrus.Printf("http server listening on %v", srv.Addr)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil {
+			logrus.WithError(err).Fatal("Error serving frontend")
+		}
+	}()
+}
+
+func registerAPIRoutes(router *mux.Router, apiHandler *api.APIHandler, config *types.FrontendConfig) {
 	apiRouter := router.PathPrefix("/api").Subrouter()
 	apiRouter.HandleFunc("/spammers", apiHandler.GetSpammerList).Methods("GET")
 	apiRouter.HandleFunc("/spammers/events", apiHandler.StreamSpammerEvents).Methods("GET")
@@ -134,53 +187,4 @@ func StartHttpServer(config *types.FrontendConfig, daemon *daemon.Daemon) {
 		apiRouter.HandleFunc("/audit-logs/{id}", apiHandler.GetAuditLog).Methods("GET")
 		apiRouter.HandleFunc("/audit-logs/stats", apiHandler.GetAuditLogStats).Methods("GET")
 	}
-
-	// metrics endpoint
-	router.Handle("/metrics", promhttp.Handler()).Methods("GET")
-
-	// swagger
-	router.PathPrefix("/docs/").Handler(docs.GetSwaggerHandler(logrus.StandardLogger()))
-
-	if config.Pprof {
-		// pprof handler — net/http/pprof registers itself on http.DefaultServeMux
-		// via the blank import above. Profiles need a login: a heap dump
-		// contains the RPC credentials and private keys of this process.
-		// Tools send the bearer token; a browser without the login cookie gets
-		// the gate page, which sets it (see newPprofHandler). Every profile
-		// download is audited, the index page is not.
-		router.PathPrefix(pprofPathPrefix).Handler(newPprofHandler(
-			authHandler,
-			pprofAuditor(daemon),
-			http.HandlerFunc(frontendHandler.PprofLogin),
-			http.DefaultServeMux,
-		))
-	}
-
-	router.PathPrefix("/").Handler(frontend)
-
-	n := negroni.New()
-	n.Use(negroni.NewRecovery())
-	//n.Use(gzip.Gzip(gzip.DefaultCompression))
-	n.UseHandler(router)
-
-	if config.Host == "" {
-		config.Host = "0.0.0.0"
-	}
-	if config.Port == 0 {
-		config.Port = 8080
-	}
-	srv := &http.Server{
-		Addr:         fmt.Sprintf("%s:%d", config.Host, config.Port),
-		WriteTimeout: 0,
-		ReadTimeout:  0,
-		IdleTimeout:  120 * time.Second,
-		Handler:      n,
-	}
-
-	logrus.Printf("http server listening on %v", srv.Addr)
-	go func() {
-		if err := srv.ListenAndServe(); err != nil {
-			logrus.WithError(err).Fatal("Error serving frontend")
-		}
-	}()
 }
