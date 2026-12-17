@@ -1,0 +1,2792 @@
+openapi: 3.0.3
+info:
+  title: Spamoor daemon API
+  description: >-
+    REST API of the spamoor daemon (`spamoor-daemon`), which runs and manages
+    transaction spammers, spammer groups, RPC clients, scenario plugins,
+    transaction metrics and an audit log for Ethereum test networks.
+    Authentication is optional: when the daemon runs without
+    `--auth-provider-url`, every request is accepted and no token is needed.
+    When it is set, protected operations need a bearer JWT issued by the
+    configured authenticatoor, sent in the `Authorization` header (or in the
+    `auth` query parameter where an operation lists it). Basic access is
+    read-only; writes also need a grant for a feature (`write`, `plugins`,
+    `wallet` or `clients`) and return 403 without it. Some public reads omit
+    sensitive fields unless the request carries a valid token. Most error
+    responses are plain-text messages; operations that return the JSON
+    `ErrorResponse` say so.
+  version: v1
+  license:
+    name: MIT
+    url: https://github.com/ethpandaops/spamoor/blob/master/LICENSE
+servers:
+  - url: http://localhost:8080
+    description: Default listen address of spamoor-daemon (`--port`, default 8080).
+tags:
+  - name: Spammers
+    description: Create, run and inspect spammers.
+  - name: Spammer Groups
+    description: Groups of spammers that share a config overlay and a throughput budget.
+  - name: Import and Export
+    description: Spammer configurations as YAML, and the public spammer library.
+  - name: Scenarios
+    description: Available transaction scenarios and their default configs.
+  - name: Clients
+    description: The pool of RPC clients the spammers send to.
+  - name: Wallet
+    description: Pending transactions and the root wallet.
+  - name: Plugins
+    description: Dynamically loaded scenario plugins.
+  - name: Graphs
+    description: Transaction metrics for the graphs dashboard.
+  - name: Audit Logs
+    description: Record of the changes made through the API.
+  - name: System
+    description: Daemon information.
+paths:
+  /api/spammers:
+    get:
+      operationId: listSpammers
+      summary: List spammers
+      description: >-
+        Returns all spammers and spammer groups, without their configs. Group
+        rows have `is_group` set and carry their `group_config`; members carry
+        their `member_config`.
+      tags:
+        - Spammers
+      security: []
+      responses:
+        '200':
+          description: All spammers and groups.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SpammerListEntry'
+  /api/spammers/events:
+    get:
+      operationId: streamSpammerEvents
+      summary: Stream spammer lifecycle events
+      description: >-
+        Server-sent event stream of spammer and group lifecycle changes, without
+        configs, seeds or logs, so it is served without a token. The stream
+        opens with `event: ready` and `data: {}` (a cue to load
+        `GET /api/spammers`), then sends unnamed events whose `data` is a JSON
+        `SpammerEvent`: `type` (`created`, `updated`, `status`, `membership`,
+        `reorder` or `deleted`), `id`, `spammer` (omitted for `deleted` and
+        `reorder`) with `id`, `name`, `description`, `scenario`, `status`,
+        `is_group`, `group_id`, `enabled` and, when set, the group fields
+        `throughput_mode`, `total_throughput`, `total_count`,
+        `total_max_pending`, `auto_restart_failed`, `auto_restart_cooldown` or
+        the member fields `weight` and `sort_order`, and `order` (the member
+        ids of a `reorder` event). A `: ping` comment is sent every 30 seconds.
+        Slow readers miss events.
+      tags:
+        - Spammers
+      security: []
+      x-stream: sse
+      responses:
+        '200':
+          description: Event stream.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '500':
+          $ref: '#/components/responses/StreamingUnsupported'
+  /api/scenarios:
+    get:
+      operationId: listScenarios
+      summary: List scenarios
+      description: >-
+        Returns the scenario categories as a tree, each with its scenarios
+        sorted by name. Scenarios loaded from a plugin name the plugin.
+      tags:
+        - Scenarios
+      security: []
+      responses:
+        '200':
+          description: Scenario categories.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ScenarioCategory'
+  /api/scenarios/{name}/config:
+    get:
+      operationId: getScenarioConfig
+      summary: Get a scenario's default config
+      description: >-
+        Returns a YAML config template for the scenario: commented wallet
+        settings with a random seed, followed by the scenario's default
+        options.
+      tags:
+        - Scenarios
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: Scenario name, as listed by `GET /api/scenarios`.
+          schema:
+            type: string
+          example: eoatx
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: YAML config template.
+          content:
+            application/x-yaml:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No scenario has this name.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/version:
+    get:
+      operationId: getVersion
+      summary: Get the daemon version
+      description: Returns the build version and release of the daemon.
+      tags:
+        - System
+      security: []
+      responses:
+        '200':
+          description: Version information.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VersionResponse'
+  /api/spammer:
+    post:
+      operationId: createSpammer
+      summary: Create a spammer
+      description: >-
+        Creates a spammer and, with `startImmediately`, starts it. The scenario
+        and config are stored as given and only checked when the spammer runs.
+        Needs the `write` feature.
+      tags:
+        - Spammers
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuthQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSpammerRequest'
+      responses:
+        '200':
+          description: The id of the new spammer.
+          content:
+            application/json:
+              schema:
+                type: integer
+                format: int64
+        '400':
+          $ref: '#/components/responses/InvalidJSONBody'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: >-
+            The spammer could not be stored, or it was created but could not be
+            started.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+  /api/spammer/{id}/start:
+    post:
+      operationId: startSpammer
+      summary: Start a spammer
+      description: >-
+        Starts a spammer. On a group, starts its enabled members. Needs the
+        `write` feature.
+      tags:
+        - Spammers
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SpammerId'
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: The spammer was started.
+        '400':
+          $ref: '#/components/responses/InvalidSpammerId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The spammer does not exist or could not be started.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+  /api/spammer/{id}/pause:
+    post:
+      operationId: pauseSpammer
+      summary: Pause a spammer
+      description: >-
+        Stops a running spammer; it can be started again. On a group, pauses
+        its members. Needs the `write` feature.
+      tags:
+        - Spammers
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SpammerId'
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: The spammer was paused.
+        '400':
+          $ref: '#/components/responses/InvalidSpammerId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The spammer does not exist, is not running, or did not stop in time.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+  /api/spammer/{id}/reclaim:
+    post:
+      operationId: reclaimSpammerFunds
+      summary: Reclaim a spammer's funds
+      description: >-
+        Sends the funds of the spammer's wallets back to the root wallet. On a
+        group, reclaims from each member. Needs the `write` feature.
+      tags:
+        - Spammers
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SpammerId'
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: The funds are being reclaimed.
+        '400':
+          $ref: '#/components/responses/InvalidSpammerId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The spammer does not exist or its funds could not be reclaimed.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+  /api/spammer/{id}:
+    delete:
+      operationId: deleteSpammer
+      summary: Delete a spammer or group
+      description: >-
+        Deletes a spammer, stopping it first when it runs. Deleting a group
+        detaches its members, or deletes them too with `cascade=true`. Needs
+        the `write` feature.
+      tags:
+        - Spammers
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SpammerId'
+        - name: cascade
+          in: query
+          required: false
+          description: >-
+            For a group, `true` deletes its members as well; any other value
+            detaches them into standalone spammers. Ignored for spammers.
+          schema:
+            type: boolean
+            default: false
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: The spammer or group was deleted.
+        '400':
+          $ref: '#/components/responses/InvalidSpammerId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The spammer does not exist or could not be deleted.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+    get:
+      operationId: getSpammer
+      summary: Get a spammer
+      description: >-
+        Returns a spammer or group with its YAML config and, for groups and
+        members, the parsed group settings.
+      tags:
+        - Spammers
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SpammerId'
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: The spammer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpammerDetails'
+        '400':
+          $ref: '#/components/responses/InvalidSpammerId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/SpammerNotFound'
+    put:
+      operationId: updateSpammer
+      summary: Update a spammer
+      description: >-
+        Replaces a spammer's name, description and YAML config. Fields left out
+        are set to empty values. Needs the `write` feature.
+      tags:
+        - Spammers
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SpammerId'
+        - $ref: '#/components/parameters/AuthQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateSpammerRequest'
+      responses:
+        '200':
+          description: The spammer was updated.
+        '400':
+          $ref: '#/components/responses/InvalidIdOrBody'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/SpammerNotFound'
+        '500':
+          description: The config is not valid YAML or the update could not be stored.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+  /api/spammer/{id}/logs:
+    get:
+      operationId: listSpammerLogs
+      summary: List a spammer's logs
+      description: Returns up to the 1000 most recent log entries of a spammer, oldest first.
+      tags:
+        - Spammers
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SpammerId'
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: Log entries.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LogEntry'
+        '400':
+          $ref: '#/components/responses/InvalidSpammerId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/SpammerNotFound'
+  /api/spammer/{id}/logs/stream:
+    get:
+      operationId: streamSpammerLogs
+      summary: Stream a spammer's logs
+      description: >-
+        Server-sent event stream of a spammer's log entries. The daemon checks
+        for new entries every 500 ms and sends them as one unnamed event whose
+        `data` is a JSON array of `LogEntry` objects (up to 1000 per event),
+        starting after `since` or, without it, with the 1000 most recent
+        entries. No heartbeat is sent, and the response headers are only
+        sent with the first batch, so the response does not start while
+        there are no new entries. Browsers that cannot set headers pass the
+        token in `auth`.
+      tags:
+        - Spammers
+      security:
+        - bearerAuth: []
+      x-stream: sse
+      parameters:
+        - $ref: '#/components/parameters/SpammerId'
+        - name: since
+          in: query
+          required: false
+          description: >-
+            Send only entries logged after this RFC 3339 timestamp (with
+            nanoseconds). An unparsable value is ignored.
+          schema:
+            type: string
+            format: date-time
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: Event stream.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/InvalidSpammerId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/SpammerNotFound'
+        '500':
+          $ref: '#/components/responses/StreamingUnsupported'
+  /api/spammer/{id}/effective-config:
+    get:
+      operationId: getSpammerEffectiveConfig
+      summary: Get a spammer's effective config
+      description: >-
+        Returns the YAML config the spammer runs with. For a group member this
+        includes the group overlay and, in shared mode, its resolved share of
+        the throughput or count and the derived `max_wallets` and
+        `max_pending`.
+      tags:
+        - Spammer Groups
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SpammerId'
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: Resolved YAML config.
+          content:
+            application/x-yaml:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/InvalidSpammerId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          description: The spammer does not exist, is a group, or its config could not be resolved.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+  /api/spammer/{id}/group:
+    put:
+      operationId: setSpammerGroup
+      summary: Set a spammer's group membership
+      description: >-
+        Adds a spammer to a group, or updates its weight, enabled flag and sort
+        order in the group it is in. A group cannot join another group, and a
+        spammer whose scenario cannot take the totals a shared group splits
+        cannot join it. Needs the `write` feature.
+      tags:
+        - Spammer Groups
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SpammerId'
+        - $ref: '#/components/parameters/AuthQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetMemberRequest'
+      responses:
+        '200':
+          description: The membership was set.
+        '400':
+          $ref: '#/components/responses/InvalidIdOrBody'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: >-
+            The spammer or group does not exist, or the membership is not
+            allowed or could not be stored.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+    delete:
+      operationId: removeSpammerFromGroup
+      summary: Remove a spammer from its group
+      description: >-
+        Detaches a spammer from its group, leaving it a standalone spammer with
+        its own config. Needs the `write` feature.
+      tags:
+        - Spammer Groups
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/SpammerId'
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: The spammer was detached.
+        '400':
+          $ref: '#/components/responses/InvalidSpammerId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The spammer does not exist or could not be detached.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+  /api/spammer-group:
+    post:
+      operationId: createSpammerGroup
+      summary: Create a spammer group
+      description: >-
+        Creates a spammer group with a config overlay and a throughput mode.
+        Needs the `write` feature.
+      tags:
+        - Spammer Groups
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuthQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpammerGroupRequest'
+      responses:
+        '200':
+          description: The id of the new group.
+          content:
+            application/json:
+              schema:
+                type: integer
+                format: int64
+        '400':
+          $ref: '#/components/responses/InvalidJSONBody'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The overlay config is not valid YAML or the group could not be stored.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+  /api/spammer-group/{id}:
+    put:
+      operationId: updateSpammerGroup
+      summary: Update a spammer group
+      description: >-
+        Replaces a group's name, description, overlay and throughput settings.
+        Shared mode is refused while a member's scenario cannot take the
+        shared totals. Needs the `write` feature.
+      tags:
+        - Spammer Groups
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/GroupId'
+        - $ref: '#/components/parameters/AuthQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpammerGroupRequest'
+      responses:
+        '200':
+          description: The group was updated.
+        '400':
+          $ref: '#/components/responses/InvalidIdOrBody'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: >-
+            The group does not exist, the overlay config is not valid YAML, a
+            member cannot take the shared totals, or the update could not be
+            stored.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+  /api/spammer-group/{id}/members/order:
+    put:
+      operationId: reorderSpammerGroupMembers
+      summary: Reorder a group's members
+      description: >-
+        Sets the sort order of a group's members to the order of the given
+        ids. Needs the `write` feature.
+      tags:
+        - Spammer Groups
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/GroupId'
+        - $ref: '#/components/parameters/AuthQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReorderMembersRequest'
+      responses:
+        '200':
+          description: The members were reordered.
+        '400':
+          $ref: '#/components/responses/InvalidIdOrBody'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The group does not exist or the order could not be stored.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+  /api/spammers/export:
+    post:
+      operationId: exportSpammers
+      summary: Export spammers as YAML
+      description: >-
+        Returns the given spammers, or all spammers when `spammer_ids` is empty
+        or left out, as a YAML document that `POST /api/spammers/import`
+        accepts. A group is exported with its members, and the group of an
+        exported member is included. The body is required, even if it is just
+        `{}`. Needs basic access only.
+      tags:
+        - Import and Export
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuthQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExportSpammersRequest'
+      responses:
+        '200':
+          description: >-
+            YAML list of spammer configs, sent with
+            `Content-Disposition: attachment; filename=spammers-export.yaml`.
+          content:
+            application/x-yaml:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/InvalidJSONBody'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          description: A requested spammer does not exist, there are no spammers, or the export failed.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+  /api/spammers/import:
+    post:
+      operationId: importSpammers
+      summary: Import spammers
+      description: >-
+        Creates spammers and groups from a YAML document or from the URL of
+        one. Groups are created first and members are linked to them by name;
+        spammers whose scenario and name already exist are skipped. Needs the
+        `write` feature.
+      tags:
+        - Import and Export
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuthQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImportSpammersRequest'
+      responses:
+        '200':
+          description: Result of the import, including the spammers that were skipped or failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportResult'
+        '400':
+          description: The body is not valid JSON or `input` is empty.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The input could not be fetched or parsed, or the import failed.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+  /api/spammers/library:
+    get:
+      operationId: getSpammerLibraryIndex
+      summary: Get the spammer library index
+      description: >-
+        Returns the index of the ready-made spammer configs published in the
+        spamoor repository on GitHub. The daemon fetches it and caches it for
+        10 minutes, and serves the stale copy when a refresh fails.
+      tags:
+        - Import and Export
+      security: []
+      responses:
+        '200':
+          description: Library index.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpammerLibraryIndex'
+        '500':
+          description: The index could not be fetched and no cached copy exists.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+  /api/clients:
+    get:
+      operationId: listClients
+      summary: List RPC clients
+      description: >-
+        Returns all RPC clients with their groups, type, version, block height
+        and readiness. `rpc_host` is only filled in for requests with a valid
+        token in the `Authorization` header (or in open mode); the `auth` query
+        parameter is not read here.
+      tags:
+        - Clients
+      security:
+        - {}
+        - bearerAuth: []
+      responses:
+        '200':
+          description: All clients, in pool order.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ClientEntry'
+  /api/client/{index}/group:
+    put:
+      operationId: setClientGroups
+      summary: Set a client's groups
+      description: >-
+        Replaces the groups of a client, which spammers use to pick clients,
+        and stores them. Send `groups`, or `group` for a single group. Needs
+        the `clients` feature.
+      tags:
+        - Clients
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ClientIndex'
+        - $ref: '#/components/parameters/AuthQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateClientGroupRequest'
+      responses:
+        '200':
+          description: The groups were set.
+        '400':
+          description: >-
+            The index is not an integer, the body is not valid JSON, or neither
+            `groups` nor `group` is set.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/ClientNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/client/{index}/enabled:
+    put:
+      operationId: setClientEnabled
+      summary: Enable or disable a client
+      description: >-
+        Sets whether spammers may use a client, and stores it. Needs the
+        `clients` feature.
+      tags:
+        - Clients
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ClientIndex'
+        - $ref: '#/components/parameters/AuthQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateClientEnabledRequest'
+      responses:
+        '200':
+          description: The client was enabled or disabled.
+        '400':
+          $ref: '#/components/responses/InvalidClientRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/ClientNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/client/{index}/name:
+    put:
+      operationId: setClientName
+      summary: Set a client's display name
+      description: >-
+        Sets the name shown for a client in place of the one derived from its
+        RPC host, and stores it. An empty name removes the override. Needs the
+        `clients` feature.
+      tags:
+        - Clients
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ClientIndex'
+        - $ref: '#/components/parameters/AuthQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateClientNameRequest'
+      responses:
+        '200':
+          description: The name was set.
+        '400':
+          $ref: '#/components/responses/InvalidClientRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/ClientNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/client/{index}/type:
+    put:
+      operationId: setClientType
+      summary: Set a client's type
+      description: >-
+        Overrides the type of a client (`client` or `builder`), and stores it.
+        An empty type removes the override. Needs the `clients` feature.
+      tags:
+        - Clients
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ClientIndex'
+        - $ref: '#/components/parameters/AuthQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateClientTypeRequest'
+      responses:
+        '200':
+          description: The type was set.
+        '400':
+          description: >-
+            The index is not an integer, the body is not valid JSON, or
+            `client_type` is not `client`, `builder` or empty.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/ClientNotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/pending-transactions:
+    get:
+      operationId: listPendingTransactions
+      summary: List pending transactions
+      description: >-
+        Returns the transactions of the root wallet and of every spammer's
+        wallets that are not yet included, newest first. `rlp_encoded` is only
+        filled in for requests with a valid token in the `Authorization` header
+        (or in open mode); the `auth` query parameter is not read here.
+      tags:
+        - Wallet
+      security:
+        - {}
+        - bearerAuth: []
+      parameters:
+        - name: wallet
+          in: query
+          required: false
+          description: >-
+            Only return transactions of this wallet. Compared as a string with
+            the EIP-55 checksummed address, so other spellings match nothing.
+          schema:
+            type: string
+          example: '0x5B38Da6a701c568545dCfcB03FcB875f56beddC4'
+      responses:
+        '200':
+          description: Pending transactions.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PendingTransactionEntry'
+  /api/root-wallet/send-transaction:
+    post:
+      operationId: sendRootWalletTransaction
+      summary: Send a transaction from the root wallet
+      description: >-
+        Builds, signs and submits a dynamic-fee transaction from the root
+        wallet, and records it in the audit log. Gas limit and fees default to
+        values derived from the network. Errors are JSON `ErrorResponse`
+        bodies. Needs the `wallet` feature.
+      tags:
+        - Wallet
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuthQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SendTransactionRequest'
+      responses:
+        '200':
+          description: The transaction was submitted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SendTransactionResponse'
+        '400':
+          description: >-
+            The body is not valid JSON, a required field is missing, `unit` is
+            not `eth`, `gwei` or `wei`, a number or the calldata cannot be
+            parsed, or `maxTip` is above `maxFee`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: >-
+            No root wallet or client is available, the fee could not be read,
+            or the transaction could not be built or sent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/plugins:
+    get:
+      operationId: listPlugins
+      summary: List plugins
+      description: >-
+        Returns the registered plugins with their load state, followed by
+        replaced (deprecated) plugin versions that still have running
+        spammers. Only registered when the plugin API is enabled (no
+        `--disable-plugin-api`).
+      tags:
+        - Plugins
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: Plugins.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PluginEntry'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/PluginPersistenceUnavailable'
+    post:
+      operationId: registerPlugin
+      summary: Register a plugin
+      description: >-
+        Loads a plugin and registers its scenarios, from a URL or a local path
+        on the daemon host (JSON or multipart body), or from an uploaded
+        archive (multipart body with `type=upload`). A plugin with the same
+        name is replaced. Only registered when the plugin API is enabled (no
+        `--disable-plugin-api`). Needs the `plugins` feature.
+      tags:
+        - Plugins
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuthQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterPluginRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/RegisterPluginForm'
+      responses:
+        '200':
+          description: The plugin was loaded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegisterPluginResponse'
+        '400':
+          description: >-
+            The body cannot be parsed, `type` is not supported for the content
+            type, or `path` or `file` is missing.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The plugin could not be fetched, loaded or stored.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+        '503':
+          $ref: '#/components/responses/PluginPersistenceUnavailable'
+  /api/plugins/{name}:
+    get:
+      operationId: getPlugin
+      summary: Get a plugin
+      description: >-
+        Returns a registered plugin with its load state. Only registered when
+        the plugin API is enabled (no `--disable-plugin-api`).
+      tags:
+        - Plugins
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PluginName'
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: The plugin.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PluginEntry'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/PluginNotFound'
+        '503':
+          $ref: '#/components/responses/PluginPersistenceUnavailable'
+    delete:
+      operationId: deletePlugin
+      summary: Delete a plugin
+      description: >-
+        Unregisters a plugin's scenarios and removes it. Fails while spammers
+        of the plugin run. Deleting a name that is not registered also
+        succeeds. Only registered when the plugin API is enabled (no
+        `--disable-plugin-api`). Needs the `plugins` feature.
+      tags:
+        - Plugins
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PluginName'
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: The plugin was deleted.
+        '400':
+          description: Spammers of the plugin are running.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '503':
+          $ref: '#/components/responses/PluginPersistenceUnavailable'
+  /api/plugins/{name}/reload:
+    post:
+      operationId: reloadPlugin
+      summary: Reload a plugin
+      description: >-
+        Loads a plugin again from the URL or local path it was registered
+        from. Uploaded plugins cannot be reloaded. Fails while spammers of the
+        plugin run. Only registered when the plugin API is enabled (no
+        `--disable-plugin-api`). Needs the `plugins` feature.
+      tags:
+        - Plugins
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PluginName'
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: The plugin was reloaded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegisterPluginResponse'
+        '400':
+          description: Spammers of the plugin are running, or the plugin was uploaded.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/PluginNotFound'
+        '500':
+          description: The plugin could not be fetched, loaded or stored.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+        '503':
+          $ref: '#/components/responses/PluginPersistenceUnavailable'
+  /api/graphs/dashboard:
+    get:
+      operationId: getGraphsDashboard
+      summary: Get the graphs dashboard data
+      description: >-
+        Returns transaction metrics of the selected window: per-spammer
+        totals, overall totals, gas used by other transactions and a time
+        series of data points. Only registered when transaction metrics are
+        enabled (no `--disable-tx-metrics`).
+      tags:
+        - Graphs
+      security: []
+      parameters:
+        - name: window
+          in: query
+          required: false
+          description: >-
+            `short` is the last 30 minutes with one data point per block,
+            `long` the last 6 hours with one data point per 32 blocks. Any
+            other value selects `short`.
+          schema:
+            type: string
+            enum:
+              - short
+              - long
+            default: short
+      responses:
+        '200':
+          description: Dashboard data.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraphsDashboardResponse'
+        '503':
+          $ref: '#/components/responses/TxMetricsDisabled'
+  /api/graphs/spammer/{id}/timeseries:
+    get:
+      operationId: getSpammerTimeSeries
+      summary: Get a spammer's metrics time series
+      description: >-
+        Returns the per-block metrics of one spammer over the last 30 minutes.
+        Only registered when transaction metrics are enabled (no
+        `--disable-tx-metrics`).
+      tags:
+        - Graphs
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Spammer id.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: Time series.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpammerTimeSeriesResponse'
+        '400':
+          $ref: '#/components/responses/InvalidSpammerId'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: The spammer has no metrics in the window.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+        '503':
+          $ref: '#/components/responses/TxMetricsDisabled'
+  /api/graphs/stream:
+    get:
+      operationId: streamGraphs
+      summary: Stream graphs updates
+      description: >-
+        Server-sent event stream of dashboard updates for the short window,
+        served without a token. Each update is an unnamed event whose `data`
+        is a JSON object with any of these keys: `newDataPoints` (array of
+        `GraphsDataPoint`; only `ts`, `startBlock`, `endBlock`, `blocks`,
+        `totalGas`, `othersGas` and, per spammer, `gas`, `confirmed`,
+        `pending` and `submitted` are filled in, other numbers are 0),
+        `newSpammers` (array of spammer summaries) and `spammer_<id>` (the
+        summary of a spammer that changed). A summary has `id`, `name`,
+        `pending`, `confirmed`, `submitted`, `gasUsed`, `updated` (RFC 3339)
+        and `status`. Updates are sent on connect, on each new block and,
+        when something changed, every 30 seconds. Only registered when
+        transaction metrics are enabled (no `--disable-tx-metrics`).
+      tags:
+        - Graphs
+      security: []
+      x-stream: sse
+      responses:
+        '200':
+          description: Event stream.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '500':
+          $ref: '#/components/responses/StreamingUnsupported'
+        '503':
+          $ref: '#/components/responses/TxMetricsDisabled'
+  /api/audit-logs:
+    get:
+      operationId: listAuditLogs
+      summary: List audit log entries
+      description: >-
+        Returns one page of audit log entries, newest first, with optional
+        filters. Invalid paging and time values are ignored. Only registered
+        when audit logs are enabled (no `--disable-audit-logs`).
+      tags:
+        - Audit Logs
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: user_email
+          in: query
+          required: false
+          description: Only entries of this user (the token's email or subject, `api` in open mode).
+          schema:
+            type: string
+        - name: action_type
+          in: query
+          required: false
+          description: Only entries of this action, such as `spammer_create` or `client_update`.
+          schema:
+            type: string
+        - name: entity_type
+          in: query
+          required: false
+          description: Only entries of this entity type, such as `spammer`, `client` or `plugin`.
+          schema:
+            type: string
+        - name: entity_id
+          in: query
+          required: false
+          description: Only entries of this entity id.
+          schema:
+            type: string
+        - name: start_time
+          in: query
+          required: false
+          description: Only entries at or after this Unix time in seconds.
+          schema:
+            type: integer
+            format: int64
+        - name: end_time
+          in: query
+          required: false
+          description: Only entries at or before this Unix time in seconds.
+          schema:
+            type: integer
+            format: int64
+        - name: page
+          in: query
+          required: false
+          description: Page number, starting at 1.
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: page_size
+          in: query
+          required: false
+          description: Entries per page.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 50
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: One page of entries.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditLogResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/audit-logs/{id}:
+    get:
+      operationId: getAuditLog
+      summary: Get an audit log entry
+      description: >-
+        Returns one audit log entry. Only registered when audit logs are
+        enabled (no `--disable-audit-logs`).
+      tags:
+        - Audit Logs
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Audit log entry id.
+          schema:
+            type: integer
+            format: int64
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: The entry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditLogEntry'
+        '400':
+          description: The id is not an integer.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No entry has this id.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+  /api/audit-logs/stats:
+    get:
+      operationId: getAuditLogStats
+      summary: Get audit log statistics
+      description: >-
+        Returns entry counts by action, entity type and user, and the 20 most
+        recent entries, over the last `days` days (counting at most 10000
+        entries). Only registered when audit logs are enabled (no
+        `--disable-audit-logs`). The route is registered after
+        `/api/audit-logs/{id}`, which matches this path first, so the daemon
+        currently answers it with the 400 of `getAuditLog`.
+      tags:
+        - Audit Logs
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: days
+          in: query
+          required: false
+          description: Number of days to cover. Invalid values are ignored.
+          schema:
+            type: integer
+            minimum: 1
+            default: 30
+        - $ref: '#/components/parameters/AuthQuery'
+      responses:
+        '200':
+          description: Statistics.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditLogStatsResponse'
+        '400':
+          description: >-
+            Returned by `getAuditLog`, which receives this path because
+            `/api/audit-logs/{id}` is registered first: `Invalid audit log ID`.
+          content:
+            text/plain:
+              schema:
+                $ref: '#/components/schemas/TextError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        JWT issued by the authenticatoor configured with
+        `--auth-provider-url`, bound to the daemon's host. Not checked when no
+        auth provider is configured.
+  parameters:
+    AuthQuery:
+      name: auth
+      in: query
+      required: false
+      description: >-
+        Bearer token without the `Bearer ` prefix, read only when the request
+        has no `Authorization` header. For clients that cannot set headers,
+        such as browser `EventSource`.
+      schema:
+        type: string
+    SpammerId:
+      name: id
+      in: path
+      required: true
+      description: Spammer or group id.
+      schema:
+        type: integer
+        format: int64
+    GroupId:
+      name: id
+      in: path
+      required: true
+      description: Group id.
+      schema:
+        type: integer
+        format: int64
+    ClientIndex:
+      name: index
+      in: path
+      required: true
+      description: Zero-based position of the client in `GET /api/clients`.
+      schema:
+        type: integer
+    PluginName:
+      name: name
+      in: path
+      required: true
+      description: Plugin name.
+      schema:
+        type: string
+  responses:
+    Unauthorized:
+      description: >-
+        An auth provider is configured and the request has no valid token. The
+        body is `unauthorized`.
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/TextError'
+    Forbidden:
+      description: >-
+        The token is valid but has no grant for the feature this operation
+        needs (see its description). Only returned when an auth provider is
+        configured.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    InternalServerError:
+      description: The daemon failed to complete the request.
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/TextError'
+    InvalidJSONBody:
+      description: The body is not valid JSON.
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/TextError'
+    InvalidIdOrBody:
+      description: The id is not an integer or the body is not valid JSON.
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/TextError'
+    InvalidClientRequest:
+      description: The index is not an integer or the body is not valid JSON.
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/TextError'
+    InvalidSpammerId:
+      description: The id is not an integer.
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/TextError'
+    SpammerNotFound:
+      description: No spammer has this id.
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/TextError'
+    ClientNotFound:
+      description: No client is at this index.
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/TextError'
+    PluginNotFound:
+      description: No plugin has this name.
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/TextError'
+    PluginPersistenceUnavailable:
+      description: The daemon has no plugin store.
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/TextError'
+    TxMetricsDisabled:
+      description: Transaction metrics collection is disabled.
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/TextError'
+    StreamingUnsupported:
+      description: The connection does not support streaming.
+      content:
+        text/plain:
+          schema:
+            $ref: '#/components/schemas/TextError'
+  schemas:
+    TextError:
+      type: string
+      description: Plain-text error message followed by a newline.
+      example: "Spammer not found\n"
+    ErrorResponse:
+      type: object
+      description: JSON error body.
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          example: 'this login has no grant for spamoor:write'
+    SpammerStatus:
+      type: integer
+      description: >-
+        Run state: 0 paused (stopped), 1 running, 2 finished, 3 failed. A group
+        reports a state derived from its members: running if any runs, else
+        failed if any failed, else finished if all finished, else paused.
+      enum:
+        - 0
+        - 1
+        - 2
+        - 3
+    VersionResponse:
+      type: object
+      required:
+        - version
+        - release
+      properties:
+        version:
+          type: string
+          description: Build version (git commit).
+        release:
+          type: string
+          description: Release name, empty for development builds.
+    ScenarioCategory:
+      type: object
+      description: A category of scenarios, which may contain subcategories.
+      required:
+        - name
+        - description
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        scenarios:
+          type: array
+          description: Scenarios of the category sorted by name; left out when it has none.
+          items:
+            $ref: '#/components/schemas/ScenarioEntry'
+        children:
+          type: array
+          description: Subcategories; left out when there are none.
+          items:
+            $ref: '#/components/schemas/ScenarioCategory'
+    ScenarioEntry:
+      type: object
+      required:
+        - name
+        - description
+      properties:
+        name:
+          type: string
+          example: eoatx
+        description:
+          type: string
+        plugin:
+          type: string
+          description: Name of the plugin that provides the scenario; left out for built-in scenarios.
+    GroupConfig:
+      type: object
+      description: Settings of a spammer group.
+      required:
+        - throughput_mode
+        - total_throughput
+        - total_count
+        - total_max_pending
+        - auto_restart_failed
+        - auto_restart_cooldown
+      properties:
+        throughput_mode:
+          type: string
+          description: >-
+            `independent` applies only the overlay; `shared` splits the totals
+            across enabled members by weight.
+          example: shared
+        total_throughput:
+          type: integer
+          format: int64
+          description: Shared mode, transactions per slot split across members.
+        total_count:
+          type: integer
+          format: int64
+          description: Shared mode, total transaction count split across members.
+        total_max_pending:
+          type: integer
+          format: int64
+          description: >-
+            Shared mode, pending-transaction budget split across members; 0
+            gives each member twice its throughput.
+        auto_restart_failed:
+          type: boolean
+          description: Restart members that stop in the failed state.
+        auto_restart_cooldown:
+          type: integer
+          format: int64
+          description: Seconds before a failed member is restarted; 0 means 300.
+    MemberConfig:
+      type: object
+      description: Membership settings of a spammer in a group.
+      required:
+        - weight
+        - enabled
+        - sort_order
+      properties:
+        weight:
+          type: integer
+          format: int64
+          description: Share of the group's totals in shared mode.
+        enabled:
+          type: boolean
+          description: Whether group-wide start and the totals include this member.
+        sort_order:
+          type: integer
+    SpammerListEntry:
+      type: object
+      required:
+        - id
+        - name
+        - description
+        - scenario
+        - status
+        - created_at
+        - is_group
+        - group_id
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        description:
+          type: string
+        scenario:
+          type: string
+          description: Scenario name; `group` for a group row.
+          example: eoatx
+        status:
+          $ref: '#/components/schemas/SpammerStatus'
+        created_at:
+          type: string
+          format: date-time
+        is_group:
+          type: boolean
+        group_id:
+          type: integer
+          format: int64
+          description: Id of the group the spammer is in; 0 when none.
+        group_config:
+          $ref: '#/components/schemas/GroupConfig'
+        member_config:
+          $ref: '#/components/schemas/MemberConfig'
+    SpammerDetails:
+      type: object
+      required:
+        - id
+        - name
+        - description
+        - scenario
+        - config
+        - status
+        - is_group
+        - group_id
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        description:
+          type: string
+        scenario:
+          type: string
+          description: Scenario name; `group` for a group.
+        config:
+          type: string
+          description: YAML config; for a group, its overlay.
+        status:
+          $ref: '#/components/schemas/SpammerStatus'
+        is_group:
+          type: boolean
+        group_id:
+          type: integer
+          format: int64
+          description: Id of the group the spammer is in; 0 when none.
+        group_config:
+          $ref: '#/components/schemas/GroupConfig'
+        member_config:
+          $ref: '#/components/schemas/MemberConfig'
+    CreateSpammerRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          example: EOA load
+        description:
+          type: string
+        scenario:
+          type: string
+          description: Scenario name, as listed by `GET /api/scenarios`.
+          example: eoatx
+        config:
+          type: string
+          description: YAML config, such as the template of `GET /api/scenarios/{name}/config`.
+          example: "throughput: 10\nmax_pending: 50\n"
+        startImmediately:
+          type: boolean
+          default: false
+          description: Start the spammer right after creating it.
+    UpdateSpammerRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        config:
+          type: string
+          description: YAML config.
+    LogEntry:
+      type: object
+      required:
+        - time
+        - level
+        - message
+        - fields
+      properties:
+        time:
+          type: string
+          format: date-time
+        level:
+          type: string
+          enum:
+            - panic
+            - fatal
+            - error
+            - warning
+            - info
+            - debug
+            - trace
+        message:
+          type: string
+        fields:
+          type: object
+          description: Structured log fields, formatted as strings.
+          additionalProperties:
+            type: string
+    SpammerGroupRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        config:
+          type: string
+          description: YAML overlay applied on top of every member's config.
+          example: "base_fee: 20\ntip_fee: 2\n"
+        throughput_mode:
+          type: string
+          description: >-
+            `shared` splits the totals across enabled members by weight. Empty
+            or left out means `independent`, which applies only the overlay;
+            other values are stored as given and behave like `independent`.
+          enum:
+            - independent
+            - shared
+          default: independent
+        total_throughput:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Shared mode, transactions per slot split across members.
+        total_count:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Shared mode, total transaction count split across members.
+        total_max_pending:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Shared mode, pending-transaction budget; 0 gives each member twice its throughput.
+        auto_restart_failed:
+          type: boolean
+          description: Restart members that stop in the failed state.
+        auto_restart_cooldown:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Seconds before a failed member is restarted; 0 means 300.
+    SetMemberRequest:
+      type: object
+      properties:
+        group_id:
+          type: integer
+          format: int64
+          description: Id of the group.
+        weight:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Share of the group's totals in shared mode.
+        enabled:
+          type: boolean
+          description: Whether group-wide start and the totals include this member.
+        sort_order:
+          type: integer
+    ReorderMembersRequest:
+      type: object
+      properties:
+        order:
+          type: array
+          description: Member ids in the new order.
+          items:
+            type: integer
+            format: int64
+    ExportSpammersRequest:
+      type: object
+      properties:
+        spammer_ids:
+          type: array
+          description: Ids to export; empty or left out exports all spammers.
+          items:
+            type: integer
+            format: int64
+    ImportSpammersRequest:
+      type: object
+      required:
+        - input
+      properties:
+        input:
+          type: string
+          description: >-
+            YAML list of spammer configs, as returned by
+            `POST /api/spammers/export`, or the URL of one.
+          example: "- scenario: eoatx\n  name: imported\n  config:\n    throughput: 5\n"
+    ImportResult:
+      type: object
+      required:
+        - imported_count
+        - validation
+        - imported
+        - errors
+        - warnings
+        - message
+      properties:
+        imported_count:
+          type: integer
+        validation:
+          $ref: '#/components/schemas/ImportValidationResult'
+        imported:
+          type: array
+          nullable: true
+          items:
+            $ref: '#/components/schemas/ImportedSpammerInfo'
+        errors:
+          type: array
+          nullable: true
+          items:
+            type: string
+        warnings:
+          type: array
+          nullable: true
+          items:
+            type: string
+        message:
+          type: string
+    ImportValidationResult:
+      type: object
+      required:
+        - total_spammers
+        - valid_spammers
+        - duplicates
+        - invalid_scenarios
+        - spammers
+      properties:
+        total_spammers:
+          type: integer
+        valid_spammers:
+          type: integer
+        duplicates:
+          type: array
+          description: Names that already exist.
+          items:
+            type: string
+        invalid_scenarios:
+          type: array
+          description: Unknown scenario names.
+          items:
+            type: string
+        spammers:
+          type: array
+          items:
+            $ref: '#/components/schemas/SpammerValidationInfo'
+    SpammerValidationInfo:
+      type: object
+      required:
+        - name
+        - scenario
+        - description
+        - valid
+        - issues
+      properties:
+        name:
+          type: string
+        scenario:
+          type: string
+        description:
+          type: string
+        valid:
+          type: boolean
+        issues:
+          type: array
+          items:
+            type: string
+    ImportedSpammerInfo:
+      type: object
+      required:
+        - id
+        - name
+        - scenario
+        - description
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        scenario:
+          type: string
+        description:
+          type: string
+        start:
+          type: boolean
+          description: Whether the config asked to start the spammer; left out when it did not say.
+    SpammerLibraryIndex:
+      type: object
+      required:
+        - generated
+        - configs
+        - cached_at
+        - base_url
+      properties:
+        generated:
+          type: string
+          format: date-time
+        configs:
+          type: array
+          nullable: true
+          items:
+            $ref: '#/components/schemas/SpammerLibraryEntry'
+        cached_at:
+          type: string
+          format: date-time
+        base_url:
+          type: string
+          description: URL that the `file` of an entry is relative to.
+    SpammerLibraryEntry:
+      type: object
+      required:
+        - file
+        - name
+        - description
+        - tags
+        - spammer_count
+        - scenarios
+      properties:
+        file:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        tags:
+          type: array
+          nullable: true
+          items:
+            type: string
+        spammer_count:
+          type: integer
+          description: >-
+            Number of spammers in the config. Currently always 0: the daemon
+            does not map the index file's `spammer_count` key.
+        scenarios:
+          type: array
+          nullable: true
+          items:
+            type: string
+        min_version:
+          type: string
+          description: >-
+            Minimum spamoor version for the config. Currently never present:
+            the daemon does not map the index file's `min_version` key.
+    ClientEntry:
+      type: object
+      required:
+        - index
+        - name
+        - group
+        - groups
+        - type
+        - version
+        - block_height
+        - ready
+        - rpc_host
+        - enabled
+      properties:
+        index:
+          type: integer
+        name:
+          type: string
+          description: Display name, the override when one is set.
+        group:
+          type: string
+          description: First group, kept for older clients.
+        groups:
+          type: array
+          items:
+            type: string
+        type:
+          type: string
+          enum:
+            - client
+            - builder
+        version:
+          type: string
+          description: Client version string, `Unknown` when it could not be read.
+        block_height:
+          type: integer
+          format: int64
+        ready:
+          type: boolean
+          description: Whether the client is healthy and in sync.
+        rpc_host:
+          type: string
+          description: RPC URL; empty unless the request is authenticated.
+        enabled:
+          type: boolean
+        name_override:
+          type: string
+          description: Display name set through the API; left out when none.
+    UpdateClientGroupRequest:
+      type: object
+      properties:
+        group:
+          type: string
+          description: Single group; used when `groups` is empty.
+        groups:
+          type: array
+          items:
+            type: string
+    UpdateClientEnabledRequest:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+          description: Left out means false.
+    UpdateClientNameRequest:
+      type: object
+      properties:
+        name_override:
+          type: string
+          description: Display name; empty removes the override.
+    UpdateClientTypeRequest:
+      type: object
+      properties:
+        client_type:
+          type: string
+          description: Client type; empty removes the override.
+          enum:
+            - client
+            - builder
+            - ''
+    PendingTransactionEntry:
+      type: object
+      required:
+        - hash
+        - wallet_address
+        - wallet_name
+        - scenario_name
+        - spammer_id
+        - nonce
+        - value
+        - value_formatted
+        - fee
+        - fee_formatted
+        - base_fee
+        - base_fee_formatted
+        - submitted_at
+        - rebroadcast_count
+        - last_rebroadcast
+        - rlp_encoded
+      properties:
+        hash:
+          type: string
+        wallet_address:
+          type: string
+        wallet_name:
+          type: string
+          description: Wallet name, followed by the spammer name in parentheses.
+        scenario_name:
+          type: string
+          description: Scenario of the spammer; empty for the root wallet.
+        spammer_id:
+          type: integer
+          format: int64
+          description: Spammer id; -1 for the root wallet.
+        nonce:
+          type: integer
+          format: int64
+        value:
+          type: string
+          description: Value in wei.
+        value_formatted:
+          type: string
+          example: 1.000000 ETH
+        fee:
+          type: string
+          description: Gas price times gas limit, in wei.
+        fee_formatted:
+          type: string
+        base_fee:
+          type: string
+          description: Gas price of the transaction (the fee cap), in wei.
+        base_fee_formatted:
+          type: string
+          example: 20.00 gwei
+        submitted_at:
+          type: string
+          format: date-time
+        rebroadcast_count:
+          type: integer
+          format: int64
+        last_rebroadcast:
+          type: string
+          format: date-time
+          description: Time of the last rebroadcast; `0001-01-01T00:00:00Z` when never.
+        rlp_encoded:
+          type: string
+          description: Hex RLP of the signed transaction; empty unless the request is authenticated.
+    SendTransactionRequest:
+      type: object
+      required:
+        - to
+        - value
+        - unit
+      properties:
+        to:
+          type: string
+          description: Recipient address.
+          example: '0x5B38Da6a701c568545dCfcB03FcB875f56beddC4'
+        value:
+          type: string
+          description: Amount in `unit`, as a decimal number.
+          example: '0.5'
+        unit:
+          type: string
+          enum:
+            - eth
+            - gwei
+            - wei
+        data:
+          type: string
+          description: Hex calldata, with or without `0x`.
+        gasLimit:
+          type: integer
+          format: int64
+          minimum: 0
+          description: >-
+            Gas limit; 0 or left out picks one (21000 for a transfer, more on
+            Amsterdam chains, 100000 with calldata).
+        maxFee:
+          type: string
+          description: Max fee per gas in gwei; left out derives it from the network.
+        maxTip:
+          type: string
+          description: Max priority fee per gas in gwei; left out means 2.
+    SendTransactionResponse:
+      type: object
+      required:
+        - txHash
+        - nonce
+      properties:
+        txHash:
+          type: string
+        nonce:
+          type: integer
+          format: int64
+    PluginEntry:
+      type: object
+      required:
+        - name
+        - source_type
+        - source_path
+        - scenarios
+        - enabled
+        - running_count
+        - is_loaded
+        - deprecated
+        - created_at
+        - updated_at
+      properties:
+        name:
+          type: string
+        source_type:
+          type: string
+          description: Where the plugin was loaded from, such as `url`, `local`, `file` or `bytes` (uploaded).
+        source_path:
+          type: string
+        metadata_name:
+          type: string
+        metadata_build_time:
+          type: string
+        metadata_git_version:
+          type: string
+        scenarios:
+          type: array
+          nullable: true
+          description: Names of the scenarios the plugin provides.
+          items:
+            type: string
+        enabled:
+          type: boolean
+        load_error:
+          type: string
+          description: Error of the last load attempt; left out when it loaded.
+        running_count:
+          type: integer
+          format: int32
+          description: Running spammers that use the plugin.
+        is_loaded:
+          type: boolean
+        deprecated:
+          type: boolean
+          description: A replaced version that still has running spammers.
+        created_at:
+          type: integer
+          format: int64
+          description: Unix time in seconds; 0 for deprecated entries.
+        updated_at:
+          type: integer
+          format: int64
+          description: Unix time in seconds; 0 for deprecated entries.
+    RegisterPluginRequest:
+      type: object
+      required:
+        - type
+        - path
+      properties:
+        type:
+          type: string
+          enum:
+            - url
+            - local
+        path:
+          type: string
+          description: URL of a plugin archive, or a path on the daemon host.
+          example: https://example.com/plugin.tar.gz
+    RegisterPluginForm:
+      type: object
+      required:
+        - type
+      properties:
+        type:
+          type: string
+          enum:
+            - url
+            - local
+            - upload
+        path:
+          type: string
+          description: URL or path on the daemon host; required for `url` and `local`.
+        file:
+          type: string
+          format: binary
+          description: Plugin archive; required for `upload`.
+    RegisterPluginResponse:
+      type: object
+      required:
+        - name
+        - scenarios
+      properties:
+        name:
+          type: string
+        scenarios:
+          type: array
+          items:
+            type: string
+    TimeRange:
+      type: object
+      required:
+        - start
+        - end
+      properties:
+        start:
+          type: string
+          format: date-time
+        end:
+          type: string
+          format: date-time
+    GraphsDashboardResponse:
+      type: object
+      required:
+        - range
+        - spammers
+        - totals
+        - others
+        - data
+      properties:
+        range:
+          $ref: '#/components/schemas/TimeRange'
+        spammers:
+          type: array
+          items:
+            $ref: '#/components/schemas/SpammerMetricsData'
+        totals:
+          $ref: '#/components/schemas/TotalMetricsData'
+        others:
+          $ref: '#/components/schemas/OthersMetricsData'
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/GraphsDataPoint'
+    SpammerMetricsData:
+      type: object
+      required:
+        - id
+        - name
+        - pending
+        - confirmed
+        - submitted
+        - gasUsed
+        - updated
+        - status
+        - scenario
+        - groupId
+        - groupName
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        pending:
+          type: integer
+          format: int64
+        confirmed:
+          type: integer
+          format: int64
+        submitted:
+          type: integer
+          format: int64
+        gasUsed:
+          type: integer
+          format: int64
+          description: Gas used in the window.
+        updated:
+          type: string
+          format: date-time
+        status:
+          $ref: '#/components/schemas/SpammerStatus'
+        scenario:
+          type: string
+        groupId:
+          type: integer
+          format: int64
+          description: Id of the spammer's group; 0 when none.
+        groupName:
+          type: string
+    TotalMetricsData:
+      type: object
+      required:
+        - pending
+        - confirmed
+        - submitted
+        - gasUsed
+      properties:
+        pending:
+          type: integer
+          format: int64
+        confirmed:
+          type: integer
+          format: int64
+        submitted:
+          type: integer
+          format: int64
+        gasUsed:
+          type: integer
+          format: int64
+    OthersMetricsData:
+      type: object
+      required:
+        - gasUsed
+      properties:
+        gasUsed:
+          type: integer
+          format: int64
+          description: Gas used in the window by transactions not sent by spammers.
+    GraphsDataPoint:
+      type: object
+      required:
+        - ts
+        - startBlock
+        - endBlock
+        - blocks
+        - totalGas
+        - othersGas
+        - spammers
+        - gasLimit
+        - baseFee
+        - txCount
+        - reorgs
+        - reorgedTxs
+        - rebroadcasts
+        - gapFills
+      properties:
+        ts:
+          type: string
+          format: date-time
+        startBlock:
+          type: integer
+          format: int64
+        endBlock:
+          type: integer
+          format: int64
+        blocks:
+          type: integer
+          format: int64
+        totalGas:
+          type: integer
+          format: int64
+        othersGas:
+          type: integer
+          format: int64
+        spammers:
+          type: object
+          description: Per-spammer data, keyed by spammer id.
+          additionalProperties:
+            $ref: '#/components/schemas/SpammerBlockData'
+        gasLimit:
+          type: integer
+          format: int64
+          description: Sum of the gas limits of the blocks.
+        baseFee:
+          type: integer
+          format: int64
+          description: Base fee of the last block, in wei.
+        txCount:
+          type: integer
+          format: int64
+        reorgs:
+          type: integer
+          format: int64
+        reorgedTxs:
+          type: integer
+          format: int64
+        rebroadcasts:
+          type: integer
+          format: int64
+        gapFills:
+          type: integer
+          format: int64
+    SpammerBlockData:
+      type: object
+      required:
+        - gas
+        - confirmed
+        - pending
+        - submitted
+        - sent
+        - failed
+        - delayP50
+        - delayP95
+      properties:
+        gas:
+          type: integer
+          format: int64
+        confirmed:
+          type: integer
+          format: int64
+        pending:
+          type: integer
+          format: int64
+        submitted:
+          type: integer
+          format: int64
+        sent:
+          type: integer
+          format: int64
+          description: Transactions submitted in the period.
+        failed:
+          type: integer
+          format: int64
+          description: Transactions failed in the period.
+        delayP50:
+          type: integer
+          format: int64
+          description: Median delay from submission to inclusion, in milliseconds.
+        delayP95:
+          type: integer
+          format: int64
+          description: 95th percentile delay from submission to inclusion, in milliseconds.
+    SpammerTimeSeriesResponse:
+      type: object
+      required:
+        - spammerId
+        - spammerName
+        - timeRange
+        - dataPoints
+      properties:
+        spammerId:
+          type: integer
+          format: int64
+        spammerName:
+          type: string
+        timeRange:
+          $ref: '#/components/schemas/TimeRange'
+        dataPoints:
+          type: array
+          items:
+            $ref: '#/components/schemas/SpammerTimeSeriesPoint'
+    SpammerTimeSeriesPoint:
+      type: object
+      required:
+        - timestamp
+        - blockNumber
+        - gasUsed
+        - confirmedTxCount
+        - pendingTxCount
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        blockNumber:
+          type: integer
+          format: int64
+          description: Currently always 0.
+        gasUsed:
+          type: integer
+          format: int64
+        confirmedTxCount:
+          type: integer
+          format: int64
+        pendingTxCount:
+          type: integer
+          format: int64
+    AuditLogEntry:
+      type: object
+      required:
+        - id
+        - user_email
+        - action_type
+        - entity_type
+        - entity_id
+        - entity_name
+        - diff
+        - metadata
+        - timestamp
+      properties:
+        id:
+          type: integer
+          format: int64
+        user_email:
+          type: string
+          description: User that made the change; `api` in open mode.
+        action_type:
+          type: string
+          example: spammer_create
+        entity_type:
+          type: string
+          example: spammer
+        entity_id:
+          type: string
+        entity_name:
+          type: string
+        diff:
+          type: string
+          description: Unified diff of the change, when it has one.
+        metadata:
+          type: string
+          description: JSON-encoded metadata of the change.
+        timestamp:
+          type: integer
+          format: int64
+          description: Unix time in seconds.
+    AuditLogResponse:
+      type: object
+      required:
+        - logs
+        - total_count
+        - page
+        - page_size
+        - total_pages
+      properties:
+        logs:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditLogEntry'
+        total_count:
+          type: integer
+          format: int64
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total_pages:
+          type: integer
+    AuditLogStatsResponse:
+      type: object
+      required:
+        - total_logs
+        - logs_by_action_type
+        - logs_by_entity_type
+        - logs_by_user
+        - recent_activity
+        - time_range
+      properties:
+        total_logs:
+          type: integer
+          format: int64
+        logs_by_action_type:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+        logs_by_entity_type:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+        logs_by_user:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+        recent_activity:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditLogEntry'
+        time_range:
+          $ref: '#/components/schemas/TimeRange'
