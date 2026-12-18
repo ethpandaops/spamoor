@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math/big"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -160,12 +159,7 @@ func main() {
 	}
 
 	// start client pool
-	rpcHosts := []string{}
-	for _, rpcHost := range strings.Split(strings.Join(cliArgs.rpchosts, ","), ",") {
-		if rpcHost != "" {
-			rpcHosts = append(rpcHosts, rpcHost)
-		}
-	}
+	rpcHosts := utils.SplitRpcHosts(cliArgs.rpchosts)
 
 	if cliArgs.rpchostsFile != "" {
 		fileLines, err := utils.ReadFileLinesTrimmed(cliArgs.rpchostsFile)

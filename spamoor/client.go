@@ -137,6 +137,10 @@ func NewClient(options *ClientOptions) (*Client, error) {
 		if strings.HasPrefix(rpchost, "headers(") {
 
 			headersEnd := strings.Index(rpchost, ")")
+			if headersEnd < 0 {
+				return nil, fmt.Errorf("invalid rpc host %q: unterminated prefix", options.RpcHost)
+			}
+
 			headersStr := rpchost[8:headersEnd]
 			rpchost = rpchost[headersEnd+1:]
 
@@ -146,6 +150,10 @@ func NewClient(options *ClientOptions) (*Client, error) {
 			}
 		} else if strings.HasPrefix(rpchost, "group(") {
 			groupEnd := strings.Index(rpchost, ")")
+			if groupEnd < 0 {
+				return nil, fmt.Errorf("invalid rpc host %q: unterminated prefix", options.RpcHost)
+			}
+
 			groupStr := rpchost[6:groupEnd]
 			rpchost = rpchost[groupEnd+1:]
 
@@ -176,10 +184,18 @@ func NewClient(options *ClientOptions) (*Client, error) {
 			}
 		} else if strings.HasPrefix(rpchost, "name(") {
 			nameEnd := strings.Index(rpchost, ")")
+			if nameEnd < 0 {
+				return nil, fmt.Errorf("invalid rpc host %q: unterminated prefix", options.RpcHost)
+			}
+
 			nameOverride = rpchost[5:nameEnd]
 			rpchost = rpchost[nameEnd+1:]
 		} else if strings.HasPrefix(rpchost, "type(") {
 			typeEnd := strings.Index(rpchost, ")")
+			if typeEnd < 0 {
+				return nil, fmt.Errorf("invalid rpc host %q: unterminated prefix", options.RpcHost)
+			}
+
 			typeStr := rpchost[5:typeEnd]
 			rpchost = rpchost[typeEnd+1:]
 

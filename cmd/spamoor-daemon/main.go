@@ -94,12 +94,7 @@ func main() {
 	// CLI plugins will be loaded after database is initialized
 
 	// start client pool
-	rpcHosts := []string{}
-	for _, rpcHost := range strings.Split(strings.Join(cliArgs.rpchosts, ","), ",") {
-		if rpcHost != "" {
-			rpcHosts = append(rpcHosts, rpcHost)
-		}
-	}
+	rpcHosts := utils.SplitRpcHosts(cliArgs.rpchosts)
 
 	if cliArgs.rpchostsFile != "" {
 		fileLines, err := utils.ReadFileLinesTrimmed(cliArgs.rpchostsFile)
