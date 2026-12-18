@@ -6,7 +6,7 @@ import (
 )
 
 // Key is a leanSPHINCS key pair. It keeps the pruned top subtree (first 2^10 leaves)
-// and its 8 surrogate siblings above it, which every signature needs and which dominate
+// and its 10 surrogate siblings above it, which every signature needs and which dominate
 // key generation cost.
 //
 // A Key is safe for concurrent use.
@@ -68,7 +68,7 @@ func (h *hasher) secrets(seed *[SeedSize]byte, out []byte) {
 	_, _ = sh.Read(out)
 }
 
-// chainStarts derives the starts of the 36 chains of a one-time key in one SHAKE256 call.
+// chainStarts derives the starts of the 40 chains of a one-time key in one SHAKE256 call.
 func (h *hasher) chainStarts(seed *[SeedSize]byte, key otsKey, out *[chains * n]byte) {
 	h.adrs(key, adrsWotsPrf, key.leaf, 0, 0)
 	h.secrets(seed, out[:])
@@ -110,7 +110,7 @@ func (h *hasher) hypertree(seed *[SeedSize]byte, layer int, treeIdx uint64) *tre
 }
 
 // NewKey derives the key pair of a 32-byte seed, the whole secret key. It builds the
-// kept subtree of the top tree (2^10 one-time keys) and folds the 8 surrogate siblings
+// kept subtree of the top tree (2^10 one-time keys) and folds the 10 surrogate siblings
 // above it into PK.root.
 func NewKey(seed []byte) (*Key, error) {
 	if len(seed) != SeedSize {
@@ -120,7 +120,7 @@ func NewKey(seed []byte) (*Key, error) {
 	key := &Key{}
 	copy(key.seed[:], seed)
 
-	// PK.seed || SK.prf = SHAKE256(KEYS_PREFIX || ADRSc(KEYS) || SK.seed), 50 bytes.
+	// PK.seed || SK.prf = SHAKE256(KEYS_PREFIX || ADRSc(KEYS) || SK.seed), 52 bytes.
 	var (
 		keysPrefix [n]byte
 		keysAdrs   [adrsSize]byte
@@ -160,13 +160,13 @@ func NewKey(seed []byte) (*Key, error) {
 	return key, nil
 }
 
-// PublicKey returns the 36-byte public key, PK.seed || PK.root.
+// PublicKey returns the 40-byte public key, PK.seed || PK.root.
 func (k *Key) PublicKey() [PublicKeySize]byte {
 	return k.pk
 }
 
 // topPath writes the authentication path for a kept top-tree leaf (leaf < 2^keptHeight):
-// the kept subtree siblings followed by the 8 surrogates.
+// the kept subtree siblings followed by the 10 surrogates.
 func (k *Key) topPath(leaf uint32, out []byte) {
 	k.top.path(leaf, out[:keptHeight*n])
 	copy(out[keptHeight*n:], k.surrogates[:])
@@ -182,7 +182,7 @@ func nextRandomizer(r *[n]byte) {
 	}
 }
 
-// Sign signs a 36-byte message. Signing is deterministic: the same key and message give
+// Sign signs a 40-byte message. Signing is deterministic: the same key and message give
 // the same signature.
 func (k *Key) Sign(msg []byte) ([]byte, error) {
 	if len(msg) != MessageSize {

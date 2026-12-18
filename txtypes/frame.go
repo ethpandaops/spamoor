@@ -13,7 +13,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
@@ -23,10 +22,11 @@ import (
 const (
 	FrameTxType = 0x06
 
-	FrameTxIntrinsicCost = 12000
-	FrameTxPerFrameCost  = 475
-	MaxFrames            = 64
-	ExpiryDataLength     = 8
+	FrameTxIntrinsicCost     = 9000 // EIPs#12966
+	FrameTxPerFrameCost      = 475
+	SignatureFloorGasPerByte = 48 // EIPs#12973: protocol-verifier signature floor
+	MaxFrames                = 64
+	ExpiryDataLength         = 8
 
 	// Public mempool limits.
 	MaxVerifyGas      = 100_000
@@ -52,6 +52,8 @@ const (
 	TotalCostFloorPerToken   = 16                         // EIP-7976
 	FloorGasPerByte          = TotalCostFloorPerToken * 4 // 64, EIP-7976 / EIP-8141@4ac9c0fd
 	SetDelegateDataLength    = 24                         // selector (4) || delegate (20), EIP-8141 / EIP-7851
+	SetKeyMinDataLength      = 56                         // selector (4) || verifier (20) || key (32..64), EIPs#12975
+	SetKeyMaxDataLength      = 88                         // selector (4) || verifier (20) || key (32..64), EIPs#12975
 	SetSelfDelegateAccessGas = 100                        // WARM_ACCESS, EIP-7851
 	SetSelfDelegateWriteGas  = 9_000                      // ACCOUNT_WRITE, EIP-7851
 	StateBytesPerAuthBase    = 23                         // delegation indicator state bytes, EIP-8037
@@ -77,6 +79,18 @@ var (
 	// SetDelegateSelector is the 4-byte prefix triggering EIP-8141's default-code
 	// set-delegate operation (EIP-7851, EIPs#12853).
 	SetDelegateSelector = [4]byte{0xca, 0x5e, 0xb5, 0xe1}
+
+	// DefaultAccount is the reserved address standing for EIP-8141's native default code
+	// (EIPs#12975, provisional devnet assignment).
+	DefaultAccount = common.HexToAddress("0x8141")
+
+	// SetKeySelector is keccak256("setKey(address,bytes)")[:4], triggering EIP-8141's
+	// default-code set-key operation (EIPs#12975).
+	SetKeySelector = [4]byte{0x32, 0x7e, 0xf5, 0x92}
+
+	// KeySlot is the ERC-7201 storage location of the eip8141.key namespace where a
+	// keyed default account stores verifier || len(key) || key (EIPs#12975).
+	KeySlot = common.HexToHash("0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500")
 )
 
 // FrameMode is a frame's execution context.
@@ -682,17 +696,18 @@ func DecodeFrameTxWithExtensions(b []byte, ext FrameExtensions) (*Transaction, e
 	return tx, nil
 }
 
-// SigHash returns the canonical signature hash.
+// SigHash40 returns the canonical 40-byte (320-bit) SHAKE256 signature hash:
+// shake256(0x06 || rlp(elided_tx), 40).
 //
 // Each leading PROOF frame's data is replaced by [claim, len(proof)]. An unset max_fee
 // is filled from the per-gas caps the same way signing will derive it.
-func (tx *FrameTx) SigHash() (common.Hash, error) {
+func (tx *FrameTx) SigHash40() ([40]byte, error) {
 	hashed := tx
 
 	if tx.Fees.MaxFee == nil {
 		maxFee, err := tx.budgetFromCaps()
 		if err != nil {
-			return common.Hash{}, err
+			return [40]byte{}, err
 		}
 
 		derived := *tx
@@ -700,7 +715,23 @@ func (tx *FrameTx) SigHash() (common.Hash, error) {
 		hashed = &derived
 	}
 
-	return prefixedRlpHash(FrameTxType, hashed.envelopeWith(hashed.elidedFrames())), nil
+	return prefixedRlpShake256(FrameTxType, hashed.envelopeWith(hashed.elidedFrames()))
+}
+
+// SigHash returns the canonical 32-byte signature hash, the first 32 bytes of SigHash40.
+func (tx *FrameTx) SigHash() (common.Hash, error) {
+	wide, err := tx.SigHash40()
+	if err != nil {
+		return common.Hash{}, err
+	}
+
+	return common.BytesToHash(wide[:32]), nil
+}
+
+// FullHash returns keccak256(0x06 || rlp(tx)), the full-payload hash covering all proofs
+// used by the networking protocol (EIPs#12974).
+func (tx *FrameTx) FullHash() common.Hash {
+	return prefixedRlpHash(FrameTxType, tx.envelope())
 }
 
 // DeriveMaxFee sets an unset max_fee to the budget the per-gas caps buy: MaxGas at
@@ -746,15 +777,6 @@ func (tx *FrameTx) SignPayload(chainID *big.Int, key *ecdsa.PrivateKey) error {
 	}
 
 	return tx.signProofFrames(key)
-}
-
-// P256Signer returns the address a P256 public key resolves to.
-func P256Signer(qx, qy *big.Int) common.Address {
-	buf := make([]byte, 64)
-	qx.FillBytes(buf[:32])
-	qy.FillBytes(buf[32:])
-
-	return common.BytesToAddress(crypto.Keccak256(buf)[12:])
 }
 
 // IntrinsicGas returns the transaction's intrinsic cost under tx.Extensions, which is
@@ -839,18 +861,30 @@ func frameRLPLen(frame *Frame) uint64 {
 	return uint64(len(raw))
 }
 
-// CalldataFloorGasFor returns the EIP-7976 / EIP-8141@4ac9c0fd floor cost of the
-// transaction under the given protocol extensions. Every RLP-encoded byte of every
-// frame is priced at FloorGasPerByte (64); per-frame and value-transfer charges belong
+// CalldataFloorGasFor returns the EIP-7976 / EIP-8141 floor cost of the transaction
+// under the given protocol extensions. Every RLP-encoded byte of every frame is priced
+// at FloorGasPerByte (64), except the proof bytes of a PROOF frame targeting a protocol
+// verifier (SECP256K1_VERIFIER or LEANSPHINCS_VERIFIER), which are priced at
+// SignatureFloorGasPerByte (48, EIPs#12973). Per-frame and value-transfer charges belong
 // only to the standard intrinsic side.
 func (tx *FrameTx) CalldataFloorGasFor(ext FrameExtensions) uint64 {
-	contentBytes := uint64(0)
+	totalFrameBytes := uint64(0)
+	signatureBytes := uint64(0)
 
 	for _, frame := range tx.Frames {
-		contentBytes = saturatingAdd(contentBytes, frameRLPLen(frame))
+		totalFrameBytes = saturatingAdd(totalFrameBytes, frameRLPLen(frame))
+		signatureBytes = saturatingAdd(signatureBytes, protocolProofBytes(frame))
 	}
 
-	gas := saturatingAdd(uint64(FrameTxIntrinsicCost), saturatingMul(FloorGasPerByte, contentBytes))
+	contentBytes := totalFrameBytes - signatureBytes
+
+	gas := saturatingAdd(
+		uint64(FrameTxIntrinsicCost),
+		saturatingAdd(
+			saturatingMul(FloorGasPerByte, contentBytes),
+			saturatingMul(SignatureFloorGasPerByte, signatureBytes),
+		),
+	)
 	gas = saturatingAdd(gas, tx.DependencyProofGas())
 
 	if ext.Has(FrameExtKeyedNonces) {

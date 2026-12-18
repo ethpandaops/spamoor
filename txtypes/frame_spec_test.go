@@ -297,68 +297,6 @@ func TestFrameAssertBatchRules(t *testing.T) {
 	}
 }
 
-// TestFrameP256Verification checks that VerifyProofs verifies P256 proof frames, not
-// just their encoding.
-func TestFrameP256Verification(t *testing.T) {
-	key, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatalf("failed generating key: %v", err)
-	}
-
-	p256Key, err := generateP256Key()
-	if err != nil {
-		t.Fatalf("failed generating P256 key: %v", err)
-	}
-
-	sender := crypto.PubkeyToAddress(key.PublicKey)
-
-	p256Frame, err := ProtocolProofFrame(P256Verifier, common.Hash{1}, common.Hash{})
-	if err != nil {
-		t.Fatalf("failed building P256 proof frame: %v", err)
-	}
-
-	tx := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
-		[]*Frame{
-			Secp256k1ProofFrame(sender),
-			p256Frame,
-			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
-		})
-
-	if err := tx.SignProofP256(1, p256Key); err != nil {
-		t.Fatalf("failed signing P256 proof: %v", err)
-	}
-
-	if err := tx.SignPayload(testChainID.ToBig(), key); err != nil {
-		t.Fatalf("failed signing: %v", err)
-	}
-
-	if err := tx.VerifyProofs(); err != nil {
-		t.Fatalf("valid proofs rejected: %v", err)
-	}
-
-	// A flipped signature byte keeps the key and signer consistent but no longer
-	// verifies, which only a real P256VERIFY notices.
-	tampered := tx.CopyTx().(*FrameTx)
-	tampered.Frames[1].Data[ProofClaimLength+5] ^= 0x01
-
-	if err := tampered.VerifyProofs(); err == nil {
-		t.Fatal("a tampered P256 proof verified")
-	}
-
-	// A point off the curve, with a key derived from it so the key match passes.
-	offCurve := tx.CopyTx().(*FrameTx)
-	proof := offCurve.Frames[1].Data[ProofClaimLength:]
-	clear(proof[64:128])
-	proof[95] = 1
-	proof[127] = 1
-	offCurveKey := common.BytesToHash(P256Signer(uint256.NewInt(1).ToBig(), uint256.NewInt(1).ToBig()).Bytes())
-	copy(offCurve.Frames[1].Data[:32], offCurveKey[:])
-
-	if err := offCurve.VerifyProofs(); err == nil {
-		t.Fatal("a public key off the curve verified")
-	}
-}
-
 // TestRecentRootVerifyGasFitsCap checks that a full recent root frame still leaves room
 // for the account validation inside MaxVerifyGas now that it counts.
 func TestRecentRootVerifyGasFitsCap(t *testing.T) {

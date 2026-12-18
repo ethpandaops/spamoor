@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/ethpandaops/spamoor/txtypes/leansphincs"
 )
 
 func TestContractsCompile(t *testing.T) {
@@ -26,7 +28,17 @@ func TestContractsCompile(t *testing.T) {
 		}
 	}
 
-	publicKey := common.HexToHash("0x1122334455667788990011223344556677889900112233445566778899001122")
+	// Account code must not use dropped TXPARAM_SIG_HASH (0x08).
+	if bytes.Contains(runtime, []byte{0x60, 0x08, 0xb0}) {
+		t.Fatalf("account code still queries removed TXPARAM_SIG_HASH (0x08)")
+	}
+
+	var publicKey [leansphincs.PublicKeySize]byte
+	for i := range publicKey {
+		publicKey[i] = byte(i + 1)
+	}
+
+	slot0, slot1 := keySlots(publicKey)
 	template := common.HexToAddress("0x00000000000000000000000000000000000a11ce")
 
 	deploy, err := deployInitcode(publicKey)
@@ -34,8 +46,17 @@ func TestContractsCompile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !bytes.Contains(deploy, publicKey[:]) || !bytes.HasSuffix(deploy, runtime) {
-		t.Fatalf("deploy initcode %x does not store the key and return the account code", deploy)
+	if !bytes.Contains(deploy, slot0[:]) || !bytes.Contains(deploy, slot1[:]) || !bytes.HasSuffix(deploy, runtime) {
+		t.Fatalf("deploy initcode %x does not store both key slots and return the account code", deploy)
+	}
+
+	initcodeDeleg, err := initcodeAccountInitcode(publicKey, template)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Contains(initcodeDeleg, slot0[:]) || !bytes.Contains(initcodeDeleg, slot1[:]) || !bytes.HasSuffix(initcodeDeleg, []byte{0xa7}) {
+		t.Fatalf("initcode-delegate constructor %x must store both key slots and terminate with SETSELFDELEGATE (0xa7)", initcodeDeleg)
 	}
 
 	if _, err := templateInitcode(); err != nil {
@@ -54,7 +75,8 @@ func TestContractsCompile(t *testing.T) {
 		t.Fatalf("migrator code %x must terminate with SETSELFDELEGATE (0xa7)", migrator)
 	}
 
-	if data := migrateCalldata(publicKey, template); len(data) != 64 || !bytes.Equal(data[44:], template[:]) {
+	data := migrateCalldata(publicKey, template)
+	if len(data) != 96 || !bytes.Equal(data[:32], slot0[:]) || !bytes.Equal(data[32:64], slot1[:]) || !bytes.Equal(data[76:96], template[:]) {
 		t.Fatalf("migrate calldata %x", data)
 	}
 

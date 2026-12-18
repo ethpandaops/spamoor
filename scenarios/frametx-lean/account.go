@@ -24,9 +24,10 @@ import (
 // leanSPHINCS seed, the CREATE2 salt of its account and the ECDSA key of the EOA it
 // migrates.
 var (
-	keySeedDomain     = []byte("frametx-lean/key-seed/v1")
-	accountSaltDomain = []byte("frametx-lean/account/v1")
-	migrantKeyDomain  = []byte("frametx-lean/migrant-eoa/v1")
+	keySeedDomain             = []byte("frametx-lean/key-seed/v1")
+	accountSaltDomain         = []byte("frametx-lean/account/v1")
+	initcodeAccountSaltDomain = []byte("frametx-lean/initcode-account/v1")
+	migrantKeyDomain          = []byte("frametx-lean/migrant-eoa/v1")
 )
 
 const (
@@ -78,12 +79,10 @@ func newAccount(logger logrus.FieldLogger, owner *spamoor.Wallet) *account {
 	}
 }
 
-// publicKey returns keccak256(pk), the 32-byte claim key the account stores in slot 0
-// and tests with HASCLAIM against LEANSPHINCS_VERIFIER (0x81a3).
-func (a *account) publicKey() common.Hash {
-	pk := a.key.PublicKey()
-
-	return crypto.Keccak256Hash(pk[:])
+// publicKey returns the 40-byte leanSPHINCS public key (PK.seed || PK.root) stored
+// across slots 0 and 1 and tested with HASCLAIM against LEANSPHINCS_VERIFIER (0x81a3).
+func (a *account) publicKey() [leansphincs.PublicKeySize]byte {
+	return a.key.PublicKey()
 }
 
 // deriveKey derives the account's leanSPHINCS key from its owner. It builds the key's
@@ -112,6 +111,8 @@ func (a *account) prepare(ctx context.Context, s *Scenario, client *spamoor.Clie
 	switch s.options.AccountMode {
 	case AccountModeMigrate:
 		trackerKey, err = a.migrate(ctx, s, client, feeCap, tipCap)
+	case AccountModeInitcode:
+		err = a.deployInitcode(ctx, s, client, feeCap, tipCap)
 	default:
 		err = a.deploy(ctx, s, client, feeCap, tipCap)
 	}
@@ -160,6 +161,37 @@ func (a *account) deploy(ctx context.Context, s *Scenario, client *spamoor.Clien
 	}
 
 	if err := s.sendAndCheck(ctx, a.owner, tx, client, "account deployment"); err != nil {
+		return err
+	}
+
+	a.logger.WithField("account", addr.Hex()).Infof("deployed post-quantum account (%s)", s.options.AccountMode)
+
+	return nil
+}
+
+// deployInitcode creates the account through the CREATE2 factory using EIP-7851
+// SETSELFDELEGATE in initcode (EIPs#12947), depositing only the 23-byte 0xef0101
+// delegation indicator pointing at s.template.
+func (a *account) deployInitcode(ctx context.Context, s *Scenario, client *spamoor.Client, feeCap, tipCap *big.Int) error {
+	initcode, err := initcodeAccountInitcode(a.publicKey(), s.template)
+	if err != nil {
+		return err
+	}
+
+	salt := crypto.Keccak256Hash(initcodeAccountSaltDomain, a.owner.GetAddress().Bytes())
+
+	addr, tx, err := s.walletPool.GetDeploymentFactory().GetContractDeployment(ctx, initcode, salt, client, a.owner, feeCap, tipCap, false)
+	if err != nil {
+		return fmt.Errorf("prepare initcode-delegated account deployment: %w", err)
+	}
+
+	a.address = addr
+
+	if tx == nil {
+		return nil
+	}
+
+	if err := s.sendAndCheck(ctx, a.owner, tx, client, "initcode-delegated account deployment"); err != nil {
 		return err
 	}
 
@@ -285,7 +317,7 @@ func (a *account) check(ctx context.Context, s *Scenario, client *spamoor.Client
 }
 
 func (s *Scenario) expectedAccountCode() ([]byte, error) {
-	if s.options.AccountMode == AccountModeMigrate {
+	if s.options.AccountMode == AccountModeMigrate || s.options.AccountMode == AccountModeInitcode {
 		return ecdsaDisabledDelegation(s.template), nil
 	}
 
@@ -307,13 +339,24 @@ func (a *account) checkOnce(ctx context.Context, s *Scenario, client *spamoor.Cl
 		return fmt.Errorf("account %s does not have expected code (got %d bytes, want %d bytes)", a.address.Hex(), len(code), len(wantCode))
 	}
 
-	stored, err := client.GetStorageAt(ctx, a.address, keySlot)
+	want0, want1 := keySlots(a.publicKey())
+
+	stored0, err := client.GetStorageAt(ctx, a.address, keySlot0)
 	if err != nil {
-		return fmt.Errorf("read key slot of %s: %w", a.address.Hex(), err)
+		return fmt.Errorf("read key slot 0 of %s: %w", a.address.Hex(), err)
 	}
 
-	if stored != a.publicKey() {
-		return fmt.Errorf("account %s holds key %s, not this owner's key %s", a.address.Hex(), stored.Hex(), a.publicKey().Hex())
+	if stored0 != want0 {
+		return fmt.Errorf("account %s holds key slot 0 = %s, want %s", a.address.Hex(), stored0.Hex(), want0.Hex())
+	}
+
+	stored1, err := client.GetStorageAt(ctx, a.address, keySlot1)
+	if err != nil {
+		return fmt.Errorf("read key slot 1 of %s: %w", a.address.Hex(), err)
+	}
+
+	if stored1 != want1 {
+		return fmt.Errorf("account %s holds key slot 1 = %s, want %s", a.address.Hex(), stored1.Hex(), want1.Hex())
 	}
 
 	return nil

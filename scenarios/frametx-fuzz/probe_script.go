@@ -27,6 +27,7 @@ const (
 	opStoreTxParam   = 0x0f
 	opReadSLoad      = 0x10
 	opReadEventData  = 0x12
+	opSelfDestruct   = 0x13
 )
 
 // ProbeRecordSize is the width of one script record: the selector and three arguments, one
@@ -341,6 +342,17 @@ func (s *ProbeScript) ReadSLoad(slot common.Hash) *ProbeScript {
 		name:       "read_sload",
 		prefixSafe: true,
 		execGas:    2_150,
+	})
+}
+
+// SelfDestruct executes SELFDESTRUCT (0xff), which EIP-8141 (EIPs#12946) reverts inside
+// any frame transaction call frame with empty return data.
+func (s *ProbeScript) SelfDestruct(beneficiary common.Address) *ProbeScript {
+	return s.add(record{
+		op:      opSelfDestruct,
+		a:       common.BytesToHash(beneficiary.Bytes()),
+		name:    "selfdestruct",
+		execGas: 5_000,
 	})
 }
 
