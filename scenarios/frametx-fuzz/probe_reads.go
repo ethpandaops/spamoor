@@ -27,7 +27,7 @@ func appendReads(script *ProbeScript, recipe *Recipe, sender common.Address, fra
 func appendTxParamReads(script *ProbeScript, recipe *Recipe) {
 	for _, param := range []uint8{
 		TxParamTxType, TxParamNonce, TxParamSender,
-		TxParamGasTipCap, TxParamMaxFee, TxParamBlobHashCount, TxParamSigHash,
+		TxParamGasTipCap, TxParamMaxFee, TxParamBlobHashCount,
 		TxParamFrameCount, TxParamFrameIndex, TxParamStateGasLeft,
 	} {
 		script.ReadTxParam(param)
@@ -66,10 +66,10 @@ func appendFrameParamReads(script *ProbeScript, frameIndex int) {
 }
 
 // appendHasClaimReads exercises HASCLAIM against the sender's secp256k1 claim and an
-// unmatched claim.
+// unmatched claim under LEANSPHINCS_VERIFIER.
 func appendHasClaimReads(script *ProbeScript, sender common.Address) {
 	script.ReadHasClaim(txtypes.Secp256k1Verifier, common.BytesToHash(sender.Bytes()), common.Hash{})
-	script.ReadHasClaim(txtypes.P256Verifier, common.Hash{0x01}, common.Hash{0x02})
+	script.ReadHasClaim(txtypes.LeanSphincsVerifier, common.Hash{0x01}, common.Hash{0x02})
 }
 
 // appendAssertReads sweeps EIP-7906's assertion instructions from inside an ASSERT frame.

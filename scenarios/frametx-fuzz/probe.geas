@@ -116,6 +116,11 @@ loop:
 	eq
 	push @op_read_eventdata
 	jumpi
+	dup1
+	push 0x13
+	eq
+	push @op_selfdestruct
+	jumpi
 
 	;; an unknown selector is a caller bug, not something to skip
 	push 0
@@ -220,24 +225,36 @@ op_read_frameparam:
 	push @next
 	jump
 
-;;; 0x09 READ_HASCLAIM(verifier, key, msg): execute HASCLAIM and drop the result
+;;; 0x09 READ_HASCLAIM(verifier, key, msg): execute HASCLAIM over a 32/32 claim and drop the result
 ;;;
-;;; HASCLAIM pops verifier from the top of the stack, key beneath it, and msg beneath
-;;; that, so the operands are pushed in reverse.
+;;; Builds the 66-byte claim 0x2020 || key[32] || msg[32] in memory[0:66], then executes
+;;; HASCLAIM(verifier, offset=0, length=66). Stack order top-first: verifier, offset, length.
 op_read_hasclaim:
 	pop
+	push 0x20
+	push 0
+	mstore8
+	push 0x20
+	push 1
+	mstore8
+	dup1
+	push 64
+	add
+	calldataload
+	push 2
+	mstore
 	dup1
 	push 96
 	add
 	calldataload
-	dup2
-	push 64
-	add
-	calldataload
+	push 34
+	mstore
+	push 66                 ; length
+	push 0                  ; offset
 	dup3
 	push 32
 	add
-	calldataload
+	calldataload            ; verifier
 	#bytes 0xb4
 	pop
 	push @next
@@ -377,6 +394,14 @@ op_read_eventdata:
 	#bytes 0xb7
 	push @next
 	jump
+
+;;; 0x13 SELFDESTRUCT(beneficiary): exercises EIP-8141's SELFDESTRUCT ban in frames (EIPs#12946)
+op_selfdestruct:
+	pop
+	push 32
+	add
+	calldataload
+	#bytes 0xff
 
 op_failed:
 	push 0

@@ -1,6 +1,7 @@
 package spamoor
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"errors"
@@ -782,10 +783,15 @@ func (wallet *Wallet) ReplaceFrameTx(txData *txtypes.FrameTx, nonce uint64) (*tx
 	// The new nonce and fees change the signature hash, so the wallet's secp256k1 proofs
 	// over the signature hash go back to the zero placeholder and are signed again.
 	// Explicit-msg proofs do not depend on the signature hash.
-	ownKey := common.BytesToHash(wallet.address.Bytes())
+	var ownKey [txtypes.Secp256k1KeyLength]byte
+	copy(ownKey[12:], wallet.address.Bytes())
+
+	var zeroMsg [txtypes.Secp256k1MsgLength]byte
+
 	for _, frame := range txData.Frames {
 		key, msg, proof, ok := frame.ProofClaim()
-		if ok && frame.Target != nil && *frame.Target == txtypes.Secp256k1Verifier && key == ownKey && msg == (common.Hash{}) {
+		if ok && frame.Target != nil && *frame.Target == txtypes.Secp256k1Verifier &&
+			bytes.Equal(key, ownKey[:]) && bytes.Equal(msg, zeroMsg[:]) {
 			clear(proof)
 		}
 	}

@@ -1,7 +1,7 @@
 package frametxfuzz
 
 // Instructions and parameter indices introduced by the frame transaction EIPs
-// (EIP-8141@d44d2fd4, hegota-devnet-0).
+// (EIP-8141@d2bd6d42 + #12958, hegota-devnet-1).
 //
 // They live here rather than in txtypes because they describe the EVM, not the
 // transaction: only code written to run inside a frame encodes them. The probe contract
@@ -41,7 +41,7 @@ const (
 	OpEventDataCopy = 0xb7
 )
 
-// TXPARAM parameter indices (EIP-8141). 0x05 and 0x06 are unassigned.
+// TXPARAM parameter indices (EIP-8141). 0x05, 0x06, and 0x08 (dropped by EIPs#12958) are unassigned.
 const (
 	TxParamTxType        = 0x00
 	TxParamNonce         = 0x01
@@ -49,7 +49,6 @@ const (
 	TxParamGasTipCap     = 0x03
 	TxParamMaxFee        = 0x04
 	TxParamBlobHashCount = 0x07
-	TxParamSigHash       = 0x08
 	TxParamFrameCount    = 0x09
 	TxParamFrameIndex    = 0x0a
 	TxParamStateGasLeft  = 0x0b

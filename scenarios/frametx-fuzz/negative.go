@@ -402,10 +402,31 @@ var violations = []violation{
 		name:          "zero-key-proof",
 		alwaysInvalid: true,
 		apply: func(tx *txtypes.FrameTx) error {
+			zeroKey := common.Hash{}
+			explicitMsg := common.HexToHash("0x01")
 			frame := txtypes.ProofFrame(
 				txtypes.Secp256k1Verifier,
-				common.Hash{},
-				common.HexToHash("0x01"),
+				zeroKey[:],
+				explicitMsg[:],
+				bytes.Repeat([]byte{0x11}, txtypes.Secp256k1ProofLength),
+				txtypes.ProtocolVerifierEntryGas+txtypes.Secp256k1VerifierGas,
+			)
+			tx.Frames = append([]*txtypes.Frame{frame}, tx.Frames...)
+
+			return nil
+		},
+	},
+	{
+		// Variable-length claims require 32 <= k <= 64 and 32 <= m <= 64.
+		name:          "invalid-claim-length",
+		alwaysInvalid: true,
+		apply: func(tx *txtypes.FrameTx) error {
+			shortKey := bytes.Repeat([]byte{0x01}, txtypes.MinProofFieldLength-1)
+			explicitMsg := common.HexToHash("0x02")
+			frame := txtypes.ProofFrame(
+				txtypes.Secp256k1Verifier,
+				shortKey,
+				explicitMsg[:],
 				bytes.Repeat([]byte{0x11}, txtypes.Secp256k1ProofLength),
 				txtypes.ProtocolVerifierEntryGas+txtypes.Secp256k1VerifierGas,
 			)
@@ -430,14 +451,6 @@ var violations = []violation{
 		alwaysInvalid: true,
 		rewrite:       flipSignatureS,
 	},
-	{
-		// A P256 proof whose public key is left intact but whose signature no longer
-		// verifies. The distinction matters: a proof with a corrupted key fails the
-		// key-match check before verifying the ECDSA signature.
-		name:          "p256-signature-does-not-verify",
-		alwaysInvalid: true,
-		rewrite:       corruptP256Signature,
-	},
 }
 
 // insertFlaggedExplicitProof appends a leading secp256k1 PROOF frame over an explicit
@@ -448,10 +461,13 @@ func insertFlaggedExplicitProof(tx *txtypes.FrameTx, flags uint8) error {
 		return errViolationNotApplicable
 	}
 
+	senderKey := common.BytesToHash(tx.Sender.Bytes())
+	explicitMsg := common.HexToHash("0x01")
+
 	frame, err := txtypes.ProtocolProofFrame(
 		txtypes.Secp256k1Verifier,
-		common.BytesToHash(tx.Sender.Bytes()),
-		common.HexToHash("0x01"),
+		senderKey[:],
+		explicitMsg[:],
 	)
 	if err != nil {
 		return err
@@ -500,9 +516,8 @@ func findViolation(name string) *violation {
 
 // mutateSigned applies the violation's post-signing mutations to the encoded transaction.
 // It reports false when a mutation left the bytes unchanged, which is how a rewrite says
-// the transaction has nothing it can alter (a P256 corruption on a transaction without a
-// P256 entry, a high-s flip without a secp256k1 signature). Sending those would report a
-// valid transaction as an accepted violation.
+// the transaction has nothing it can alter (such as a high-s flip without a secp256k1
+// signature). Sending those would report a valid transaction as an accepted violation.
 func (v *violation) mutateSigned(tx *txtypes.Transaction, raw []byte) ([]byte, bool) {
 	if v.rewrite == nil && v.corrupt == nil {
 		return raw, true
@@ -560,18 +575,6 @@ func (s *Scenario) sendInvalid(ctx context.Context, client *spamoor.Client, resu
 		return err
 	}
 
-	if result.p256 != nil {
-		if signed, ok := tx.Inner().(*txtypes.FrameTx); ok {
-			if idx := p256ProofIndex(signed); idx >= 0 {
-				if err := signed.SignProofP256(idx, result.p256); err != nil {
-					return err
-				}
-
-				tx = txtypes.NewTx(signed)
-			}
-		}
-	}
-
 	raw, err := tx.MarshalNetwork()
 	if err != nil {
 		return err
@@ -615,36 +618,6 @@ func flipSignatureS(tx *txtypes.Transaction, raw []byte) []byte {
 		high := new(big.Int).Sub(order, s)
 
 		high.FillBytes(proof[33:65])
-
-		mutated, err := tx.MarshalNetwork()
-		copy(proof, original)
-
-		if err != nil {
-			return raw
-		}
-
-		return mutated
-	}
-
-	return raw
-}
-
-// corruptP256Signature flips a bit of a P256 PROOF frame's r value, leaving the public
-// key in place so the proof still matches the claim key.
-func corruptP256Signature(tx *txtypes.Transaction, raw []byte) []byte {
-	frameTx, ok := tx.Inner().(*txtypes.FrameTx)
-	if !ok {
-		return raw
-	}
-
-	for _, frame := range frameTx.Frames {
-		_, _, proof, ok := frame.ProofClaim()
-		if !ok || frame.Target == nil || *frame.Target != txtypes.P256Verifier || len(proof) != txtypes.P256ProofLength {
-			continue
-		}
-
-		original := common.CopyBytes(proof)
-		proof[31] ^= 0x01
 
 		mutated, err := tx.MarshalNetwork()
 		copy(proof, original)

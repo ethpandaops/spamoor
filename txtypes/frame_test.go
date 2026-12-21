@@ -2,9 +2,6 @@ package txtypes
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"encoding/json"
 	"math/big"
 	"testing"
@@ -141,11 +138,13 @@ func TestFrameSigHashElision(t *testing.T) {
 		t.Fatal("signing a proof frame changed the signature hash")
 	}
 
-	// An explicit-msg proof frame also elides its proof bytes from the signature hash
-	// (EIPs#12848): replacing proof bytes of the same length keeps SigHash identical
-	// while changing the transaction hash.
+	// An explicit-msg proof frame also elides its proof bytes from the signature hash:
+	// replacing proof bytes of the same length keeps SigHash and tx.Hash() identical
+	// (EIPs#12974) while changing FullHash.
 	digest := common.HexToHash("0x1122334455667788112233445566778811223344556677881122334455667788")
-	explicit, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(testTarget.Bytes()), digest)
+	targetKey := common.BytesToHash(testTarget.Bytes())
+
+	explicit, err := ProtocolProofFrame(Secp256k1Verifier, targetKey[:], digest[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,15 +153,20 @@ func TestFrameSigHashElision(t *testing.T) {
 
 	withEmptySigHash := sigHash(t, tx)
 	withEmptyTxHash := NewTx(tx).Hash()
+	withEmptyFullHash := tx.FullHash()
 
-	copy(tx.Frames[1].Data[ProofClaimLength:], bytes.Repeat([]byte{0xaa}, Secp256k1ProofLength))
+	copy(tx.Frames[1].Data[Secp256k1ClaimLength:], bytes.Repeat([]byte{0xaa}, Secp256k1ProofLength))
 
 	if withFilled := sigHash(t, tx); withFilled != withEmptySigHash {
 		t.Fatal("replacing explicit-msg proof bytes changed the signature hash")
 	}
 
-	if NewTx(tx).Hash() == withEmptyTxHash {
-		t.Fatal("replacing explicit-msg proof bytes did not change the transaction hash")
+	if NewTx(tx).Hash() != withEmptyTxHash {
+		t.Fatal("replacing explicit-msg proof bytes changed the identifying transaction hash")
+	}
+
+	if tx.FullHash() == withEmptyFullHash {
+		t.Fatal("replacing explicit-msg proof bytes did not change the full hash")
 	}
 }
 
@@ -206,75 +210,36 @@ func TestFrameSignatureRecovery(t *testing.T) {
 	}
 }
 
-// TestFrameP256Signature checks P256 proof signing and the derived key hash.
-func TestFrameP256Signature(t *testing.T) {
-	key, err := generateP256Key()
-	if err != nil {
-		t.Fatalf("failed generating P256 key: %v", err)
-	}
-
-	sender := common.HexToAddress("0xaaaa000000000000000000000000000000000001")
-	p256Frame, err := ProtocolProofFrame(P256Verifier, common.Hash{1}, common.Hash{})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	tx := NewFrameTx(testChainID, sender, 0,
-		FrameFees{GasFeeCap: uint256.NewInt(1e9)},
-		[]*Frame{
-			Secp256k1ProofFrame(sender),
-			p256Frame,
-			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
-		},
-	)
-
-	if err := tx.SignProofP256(1, key); err != nil {
-		t.Fatalf("failed signing P256 proof: %v", err)
-	}
-
-	keyHash, _, proof, ok := tx.Frames[1].ProofClaim()
-	if !ok || len(proof) != P256ProofLength {
-		t.Fatalf("P256 proof should be %d bytes, got %d (ok=%v)", P256ProofLength, len(proof), ok)
-	}
-
-	wantKey := common.BytesToHash(P256Signer(key.X, key.Y).Bytes())
-	if keyHash != wantKey {
-		t.Fatalf("P256 key hash %s, want %s", keyHash, wantKey)
-	}
-
-	// The key is part of the canonical signature hash, so the proof has to verify
-	// against the hash the finished transaction has rather than the one it had before
-	// SignProofP256 populated the key.
-	digest := sigHash(t, tx)
-	r := new(big.Int).SetBytes(proof[0:32])
-	s := new(big.Int).SetBytes(proof[32:64])
-
-	if !ecdsa.Verify(&key.PublicKey, digest[:], r, s) {
-		t.Fatal("P256 proof does not verify against the transaction's signature hash")
-	}
-}
-
 // TestFrameIntrinsicGas checks the intrinsic and floor gas formulas against values
 // computed directly from the EIP's definitions.
 func TestFrameIntrinsicGas(t *testing.T) {
 	sender := common.HexToAddress("0xaaaa000000000000000000000000000000000001")
 	data := []byte{0x00, 0x01, 0x02, 0x00}
 	proofFrame := Secp256k1ProofFrame(sender)
-	copy(proofFrame.Data[ProofClaimLength:], bytes.Repeat([]byte{0x11}, Secp256k1ProofLength))
+	copy(proofFrame.Data[Secp256k1ClaimLength:], bytes.Repeat([]byte{0x11}, Secp256k1ProofLength))
+
+	contractVerifier := common.HexToAddress("0xc0de")
+	contractKey := common.HexToHash("0x01")
+	contractMsg := common.HexToHash("0x02")
+	contractProof := []byte{0xaa, 0xbb, 0xcc}
+	contractFrame := ProofFrame(contractVerifier, contractKey[:], contractMsg[:], contractProof, 40_000)
 
 	tx := NewFrameTx(testChainID, sender, 0,
 		FrameFees{GasFeeCap: uint256.NewInt(1e9)},
 		[]*Frame{
 			proofFrame,
+			contractFrame,
 			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
 			UserOpFrame(&testTarget, uint256.NewInt(1), data, FrameLimits{Execution: 30_000, State: 1_000}),
 		},
 	)
 
-	// 12000 base + 3*475 per frame.
-	want := uint64(12_000 + 3*475)
-	// Proof frame data: weighted claim (64 bytes) + flat all-non-zero proof (65 bytes).
-	want += StandardTokenCost * (weightedTokens(proofFrame.Data[:ProofClaimLength]) + floorTokens(proofFrame.Data[ProofClaimLength:]))
+	// 9000 base (EIPs#12966) + 4*475 per frame.
+	want := uint64(9_000 + 4*475)
+	// Protocol proof frame data: weighted claim (66 bytes) + flat all-non-zero proof (65 bytes).
+	want += StandardTokenCost * (weightedTokens(proofFrame.Data[:Secp256k1ClaimLength]) + floorTokens(proofFrame.Data[Secp256k1ClaimLength:]))
+	// Contract proof frame data: weighted claim (66 bytes) + flat all-non-zero proof (3 bytes).
+	want += StandardTokenCost * (weightedTokens(contractFrame.Data[:Secp256k1ClaimLength]) + floorTokens(contractFrame.Data[Secp256k1ClaimLength:]))
 	// User op frame data: two zero bytes (1 token each) and two non-zero (4 tokens each).
 	want += StandardTokenCost * (1 + 4 + 4 + 1)
 	// The user op carries value to a foreign target.
@@ -284,23 +249,25 @@ func TestFrameIntrinsicGas(t *testing.T) {
 		t.Fatalf("intrinsic gas = %d, want %d", got, want)
 	}
 
-	// EIP-8141@4ac9c0fd: floor prices every RLP-encoded byte of every frame at FloorGasPerByte (64),
-	// excluding per-frame and value-transfer charges.
-	contentBytes := uint64(0)
+	// EIPs#12973: floor prices protocol-verifier proof bytes at SignatureFloorGasPerByte (48)
+	// and all remaining frame RLP bytes (including contract-verifier proofs) at FloorGasPerByte (64).
+	totalFrameBytes := uint64(0)
 	for _, f := range tx.Frames {
 		raw, err := rlp.EncodeToBytes(f)
 		if err != nil {
 			t.Fatal(err)
 		}
-		contentBytes += uint64(len(raw))
+		totalFrameBytes += uint64(len(raw))
 	}
-	wantFloor := uint64(12_000) + FloorGasPerByte*contentBytes
+
+	sigBytes := uint64(Secp256k1ProofLength)
+	wantFloor := uint64(9_000) + FloorGasPerByte*(totalFrameBytes-sigBytes) + SignatureFloorGasPerByte*sigBytes
 
 	if got := tx.CalldataFloorGas(); got != wantFloor {
 		t.Fatalf("calldata floor gas = %d, want %d", got, wantFloor)
 	}
 
-	wantMax := want + proofFrame.Limits.Execution + 5_000 + 30_000 + 1_000
+	wantMax := want + proofFrame.Limits.Execution + contractFrame.Limits.Execution + 5_000 + 30_000 + 1_000
 	if got := tx.MaxGas(); got != wantMax {
 		t.Fatalf("max gas = %d, want %d", got, wantMax)
 	}
@@ -409,11 +376,13 @@ func TestFrameValidatePayload(t *testing.T) {
 		{"value outside SENDER mode", func(tx *FrameTx) { tx.Frames[1].Value = uint256.NewInt(1) }},
 		{"unknown mode", func(tx *FrameTx) { tx.Frames[2].Mode = FrameModeDepVerify + 1 }},
 		{"proof after non-proof", func(tx *FrameTx) { tx.Frames[0], tx.Frames[1] = tx.Frames[1], tx.Frames[0] }},
-		{"proof short claim", func(tx *FrameTx) { tx.Frames[0].Data = tx.Frames[0].Data[:63] }},
-		{"proof zero key", func(tx *FrameTx) { clear(tx.Frames[0].Data[:32]) }},
+		{"proof short claim", func(tx *FrameTx) { tx.Frames[0].Data = tx.Frames[0].Data[:65] }},
+		{"proof k below 32", func(tx *FrameTx) { tx.Frames[0].Data[0] = 31 }},
+		{"proof m above 64", func(tx *FrameTx) { tx.Frames[0].Data[1] = 65 }},
+		{"proof zero key", func(tx *FrameTx) { clear(tx.Frames[0].Data[2 : 2+Secp256k1KeyLength]) }},
 		{"proof with removed commit flag", func(tx *FrameTx) { tx.Frames[0].Flags = 0x8 }},
 		{"proof with explicit msg and removed commit flag", func(tx *FrameTx) {
-			tx.Frames[0].Data[63] = 1
+			tx.Frames[0].Data[Secp256k1ClaimLength-1] = 1
 			tx.Frames[0].Flags = 0x8
 		}},
 		{"bad blob hash version", func(tx *FrameTx) {
@@ -669,11 +638,6 @@ func TestFrameTxNotRepresentableInGeth(t *testing.T) {
 	}
 }
 
-// generateP256Key returns a fresh key on the P-256 curve.
-func generateP256Key() (*ecdsa.PrivateKey, error) {
-	return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-}
-
 // TestFrameExpiryValidity checks the expiry verifier frame's own validity rules.
 func TestFrameExpiryValidity(t *testing.T) {
 	key, err := crypto.GenerateKey()
@@ -826,14 +790,14 @@ func TestFrameProofBytesValidation(t *testing.T) {
 		name   string
 		mutate func(frame *Frame)
 	}{
-		{"short signature", func(f *Frame) { f.Data = f.Data[:ProofClaimLength+64] }},
-		{"recovery id out of range", func(f *Frame) { f.Data[ProofClaimLength] = 27 }},
-		{"zero r", func(f *Frame) { clear(f.Data[ProofClaimLength+1 : ProofClaimLength+33]) }},
-		{"zero s", func(f *Frame) { clear(f.Data[ProofClaimLength+33 : ProofClaimLength+65]) }},
+		{"short signature", func(f *Frame) { f.Data = f.Data[:Secp256k1ClaimLength+64] }},
+		{"recovery id out of range", func(f *Frame) { f.Data[Secp256k1ClaimLength] = 27 }},
+		{"zero r", func(f *Frame) { clear(f.Data[Secp256k1ClaimLength+1 : Secp256k1ClaimLength+33]) }},
+		{"zero s", func(f *Frame) { clear(f.Data[Secp256k1ClaimLength+33 : Secp256k1ClaimLength+65]) }},
 		{"high s", func(f *Frame) {
 			// N - s is the malleable counterpart of a canonical low-s value.
 			order := crypto.S256().Params().N
-			sBytes := f.Data[ProofClaimLength+33 : ProofClaimLength+65]
+			sBytes := f.Data[Secp256k1ClaimLength+33 : Secp256k1ClaimLength+65]
 			s2 := new(big.Int).Sub(order, new(big.Int).SetBytes(sBytes))
 			s2.FillBytes(sBytes)
 		}},
@@ -1488,5 +1452,36 @@ func TestSetDelegateFrame(t *testing.T) {
 
 	if !bytes.Equal(frame.Data[4:], delegate.Bytes()) {
 		t.Fatalf("delegate = %x, want %x", frame.Data[4:], delegate.Bytes())
+	}
+}
+
+// TestSetKeyFrame checks EIP-8141's default-code set-key frame builder (EIPs#12975):
+// SENDER frame targeting tx.sender with 0x327ef592 || verifier || key (32..64 bytes).
+func TestSetKeyFrame(t *testing.T) {
+	key40 := bytes.Repeat([]byte{0xab}, LeanSphincsPublicKeyLength)
+	limits := FrameLimits{
+		Execution: SetSelfDelegateAccessGas + SetSelfDelegateWriteGas + 5_000,
+		State:     (StateBytesPerAuthBase + 2*StateBytesPerStorageSet) * CostPerStateByte,
+	}
+
+	frame := SetKeyFrame(LeanSphincsVerifier, key40, limits)
+	if frame.Mode != FrameModeSender || frame.Flags != ApproveNone || frame.Target != nil {
+		t.Fatalf("unexpected frame header: mode=%d flags=%d target=%v", frame.Mode, frame.Flags, frame.Target)
+	}
+
+	if got, want := len(frame.Data), 4+20+len(key40); got != want {
+		t.Fatalf("data length = %d, want %d", got, want)
+	}
+
+	if !bytes.Equal(frame.Data[:4], SetKeySelector[:]) {
+		t.Fatalf("selector = %x, want %x", frame.Data[:4], SetKeySelector)
+	}
+
+	if !bytes.Equal(frame.Data[4:24], LeanSphincsVerifier.Bytes()) {
+		t.Fatalf("verifier = %x, want %x", frame.Data[4:24], LeanSphincsVerifier)
+	}
+
+	if !bytes.Equal(frame.Data[24:], key40) {
+		t.Fatalf("key = %x, want %x", frame.Data[24:], key40)
 	}
 }

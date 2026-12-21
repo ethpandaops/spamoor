@@ -10,10 +10,10 @@ import (
 )
 
 // The vectors in testdata are copied verbatim from crates/lean_sphincs/tests/lean_sphincs/
-// of leanEthereum/leanVM at bindings-v0.23.0-beta.3 (commit c61a17c4349fc810cb3715cf6d7ae71a871da365).
+// of leanEthereum/leanVM at bindings-v0.25.0 (commit 9e2be15fa108cebd2b374f20e7e5955af6cacdbf).
 //
 // known_answer.hex: seed S[i] = byte(37*i + 11), message m[i] = byte(7*i + 3);
-// line 1 is the 36-byte public key, line 2 is the 5646-byte signature.
+// line 1 is the 40-byte public key, line 2 is the 6772-byte signature.
 func knownSeed() []byte {
 	seed := make([]byte, SeedSize)
 	for i := range seed {
@@ -44,7 +44,7 @@ func mustDecodeHex(t *testing.T, s string) []byte {
 }
 
 // TestKnownAnswer checks key generation, signing, and verification byte-for-byte
-// against leanVM@bindings-v0.23.0-beta.3 known_answer.hex.
+// against leanVM@bindings-v0.25.0 known_answer.hex.
 func TestKnownAnswer(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("testdata", "known_answer.hex"))
 	if err != nil {
@@ -77,7 +77,7 @@ func TestKnownAnswer(t *testing.T) {
 	}
 
 	if !bytes.Equal(sig, wantSig) {
-		t.Fatalf("signature differs from known_answer.hex (first bytes %x, want %x)", sig[:18], wantSig[:18])
+		t.Fatalf("signature differs from known_answer.hex (first bytes %x, want %x)", sig[:20], wantSig[:20])
 	}
 
 	if !Verify(pk[:], msg, sig) {
@@ -86,7 +86,7 @@ func TestKnownAnswer(t *testing.T) {
 }
 
 // TestKnownAnswerRejects checks that Verify rejects all 21 negative vectors from
-// leanVM@bindings-v0.23.0-beta.3 known_answer_rejects.hex (single-bit flips across
+// leanVM@bindings-v0.25.0 known_answer_rejects.hex (single-bit flips across
 // every section plus forged off-by-one target-sum signatures).
 func TestKnownAnswerRejects(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("testdata", "known_answer_rejects.hex"))
@@ -195,8 +195,8 @@ func mustSign(t *testing.T, seed, msg []byte) []byte {
 }
 
 func TestSizes(t *testing.T) {
-	if SignatureSize != 5646 || PublicKeySize != 36 || MessageSize != 36 || SeedSize != 32 {
-		t.Fatalf("sizes are sig=%d pk=%d msg=%d seed=%d, want 5646/36/36/32",
+	if SignatureSize != 6772 || PublicKeySize != 40 || MessageSize != 40 || SeedSize != 32 {
+		t.Fatalf("sizes are sig=%d pk=%d msg=%d seed=%d, want 6772/40/40/32",
 			SignatureSize, PublicKeySize, MessageSize, SeedSize)
 	}
 }

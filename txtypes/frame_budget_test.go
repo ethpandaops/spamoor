@@ -109,7 +109,7 @@ func TestFrameSigHashCommitsToProofLength(t *testing.T) {
 
 	base := sigHash(t, tx)
 
-	copy(tx.Frames[0].Data[ProofClaimLength:], bytes.Repeat([]byte{0x02}, Secp256k1ProofLength))
+	tx.Frames[0].Data[Secp256k1ClaimLength] ^= 0x02
 	if sigHash(t, tx) != base {
 		t.Fatal("rewriting proof bytes changed the signature hash")
 	}
@@ -121,12 +121,13 @@ func TestFrameSigHashCommitsToProofLength(t *testing.T) {
 }
 
 // TestFrameElidedProofPricing checks that proof bytes in a PROOF frame are priced at
-// the flat all-non-zero rate while the 64-byte claim uses weighted calldata pricing.
+// the flat all-non-zero rate while the variable-length claim uses weighted calldata pricing.
 func TestFrameElidedProofPricing(t *testing.T) {
 	sender := crypto.PubkeyToAddress(mustKey(t).PublicKey)
 	zeros := make([]byte, 10)
 	verifier := common.HexToAddress("0xc0de")
 	keyHash := common.HexToHash("0x01")
+	zeroMsg := common.Hash{}
 
 	baseTx := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
 		[]*Frame{SelfVerifyFrame(FrameLimits{Execution: 5_000})})
@@ -134,11 +135,11 @@ func TestFrameElidedProofPricing(t *testing.T) {
 
 	withProof := NewFrameTx(testChainID, sender, 0, FrameFees{GasFeeCap: uint256.NewInt(1e9)},
 		[]*Frame{
-			ProofFrame(verifier, keyHash, common.Hash{}, zeros, 5_000),
+			ProofFrame(verifier, keyHash[:], zeroMsg[:], zeros, 5_000),
 			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
 		})
 
-	claim := withProof.Frames[0].Data[:ProofClaimLength]
+	claim := withProof.Frames[0].Data[:Secp256k1ClaimLength]
 	want := uint64(FrameTxPerFrameCost) + StandardTokenCost*(weightedTokens(claim)+floorTokens(zeros))
 
 	if got := withProof.IntrinsicGas() - without; got != want {
@@ -269,7 +270,10 @@ func TestFrameMixedProofShapes(t *testing.T) {
 	key := mustKey(t)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 
-	explicit, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(sender.Bytes()), common.HexToHash("0x42"))
+	senderKey := common.BytesToHash(sender.Bytes())
+	explicitMsg := common.HexToHash("0x42")
+
+	explicit, err := ProtocolProofFrame(Secp256k1Verifier, senderKey[:], explicitMsg[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,8 +298,9 @@ func TestFrameMixedProofShapes(t *testing.T) {
 	// stays valid after the other party signs later.
 	otherKey := mustKey(t)
 	otherAddr := crypto.PubkeyToAddress(otherKey.PublicKey)
+	otherKeyHash := common.BytesToHash(otherAddr.Bytes())
 
-	pending, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(otherAddr.Bytes()), common.HexToHash("0x42"))
+	pending, err := ProtocolProofFrame(Secp256k1Verifier, otherKeyHash[:], explicitMsg[:])
 	if err != nil {
 		t.Fatal(err)
 	}

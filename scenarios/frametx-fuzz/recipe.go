@@ -36,10 +36,6 @@ type Recipe struct {
 	// Signatures describes the signature list beyond the sender's own entry.
 	Witness bool `json:"witness"`
 
-	// P256 adds a P256 entry, whose verification gas is more than twice a secp256k1
-	// entry's and counts against the same validation prefix cap.
-	P256 bool `json:"p256"`
-
 	// NonceKeys is how many EIP-8250 keys the transaction selects. Zero means the
 	// legacy account nonce.
 	NonceKeys int `json:"nonceKeys"`
@@ -160,10 +156,11 @@ type ScriptKind string
 
 // Script kinds.
 const (
-	ScriptNone   ScriptKind = "none"
-	ScriptRevert ScriptKind = "revert"
-	ScriptLog    ScriptKind = "log"
-	ScriptStore  ScriptKind = "store"
+	ScriptNone         ScriptKind = "none"
+	ScriptRevert       ScriptKind = "revert"
+	ScriptSelfDestruct ScriptKind = "selfdestruct"
+	ScriptLog          ScriptKind = "log"
+	ScriptStore        ScriptKind = "store"
 )
 
 // TargetKind is what a frame addresses.
@@ -355,7 +352,6 @@ func Draw(rng *utils.DeterministicRNG, index uint64, opts DrawOptions) *Recipe {
 	expiryDraw := rng.Float64()
 	senderDraw := rng.Float64()
 	witnessDraw := rng.Float64()
-	p256Draw := rng.Float64()
 	assertDraw := rng.Float64()
 
 	nonceKeyDraw := rng.Intn(4) + 1
@@ -414,7 +410,6 @@ func Draw(rng *utils.DeterministicRNG, index uint64, opts DrawOptions) *Recipe {
 	recipe.FuzzedPaymaster = opts.AllowFuzzedAccount && recipe.Prefix == PrefixPaymaster && paymasterDraw < 0.1
 
 	recipe.Witness = opts.Axes.enabled(axisSignature) && witnessDraw < 0.4*opts.Axes.chance(axisSignature)
-	recipe.P256 = opts.Axes.enabled(axisSignature) && p256Draw < 0.2*opts.Axes.chance(axisSignature)
 
 	if opts.AllowKeyed && opts.Axes.draws(rng, axisNonces) && nonceDraw < 0.6 {
 		recipe.NonceKeys = nonceKeyDraw
@@ -501,8 +496,10 @@ func drawBodyFrame(rng *utils.DeterministicRNG, opts DrawOptions) BodyFrame {
 		frame.Budget = BudgetStarved
 	}
 
-	if frame.Kind == KindProbe && opts.Axes.enabled(axisFailures) && scriptDraw < 0.15 {
+	if frame.Kind == KindProbe && opts.Axes.enabled(axisFailures) && scriptDraw < 0.12 {
 		frame.Script = ScriptRevert
+	} else if frame.Kind == KindProbe && opts.Axes.enabled(axisFailures) && scriptDraw < 0.18 {
+		frame.Script = ScriptSelfDestruct
 	} else if frame.Kind == KindProbe {
 		switch {
 		case scriptDraw < 0.45:

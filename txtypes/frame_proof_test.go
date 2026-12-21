@@ -2,9 +2,7 @@ package txtypes
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"testing"
 
@@ -15,44 +13,6 @@ import (
 
 	"github.com/ethpandaops/spamoor/txtypes/leansphincs"
 )
-
-// proofVectors are PROOF-frame transactions aligned to EIP-8141@4ac9c0fd
-// (EIPs#12848, EIPs#12852, floor-over-frames 4ac9c0fd; hegota-devnet-0), with
-// the signature hash, transaction hash, intrinsic cost and floor confirmed against the
-// spec functions. The sender's key is 0x1111.
-var proofVectors = []struct {
-	name      string
-	rlp       string
-	sigHash   string
-	hash      string
-	intrinsic uint64
-	floor     uint64
-}{
-	{
-		name:      "secp256k1_sighash",
-		rlp:       "0x06f8fe01c0809462d283fe6939c01fc88f02c6d2c9a547cc3e2656f8d5f8a003809400000000000000000000000000000000000081a1c4820c1c8080b88100000000000000000000000062d283fe6939c01fc88f02c6d2c9a547cc3e26560000000000000000000000000000000000000000000000000000000000000000012879a275b3250e85d44ae9ae3d05cd43c57cd66b234bbbf42aabde0d95176f1941eed06356ce7dfc99ba062fbe1fba526472055ac10111f3267aa70279e1e9d2ce010380c8830186a083061a808080e30280940000000000000000000000000000000000001234c782c35083061a8080820102cd87038d7ea4c68000843b9aca00c0",
-		sigHash:   "0xd3e4e5eabb0a2dab76dd4ed10adc04c80853b509f7fdfa57af0dbd3d6791bb0b",
-		hash:      "0xfbd06dfc90ac48c47ba19da5fe3638e66b801fa85be4c8d3372347f5d87eec82",
-		intrinsic: 14993,
-		floor:     25632,
-	},
-	{
-		name:      "p256_explicit_and_secp_sighash",
-		rlp:       "0x06f901de01c0809462d283fe6939c01fc88f02c6d2c9a547cc3e2656f901b4f8a003809400000000000000000000000000000000000081a1c4820c1c8080b88100000000000000000000000062d283fe6939c01fc88f02c6d2c9a547cc3e26560000000000000000000000000000000000000000000000000000000000000000009de6c6a3508073e585cee29dc355638e62a1a9865c69e0457b3b931d7c0ff329721550124f00857442060ab1c157217be7b259ec70a7a2811d7cab5aae38562ff8df03809400000000000000000000000000000000000081a2c4821b588080b8c0000000000000000000000000a73f4844aa04f08e6b016fb629647911b9f017a8000000000000000000000000000000000000000000000000000000000000abcdbc7019d067e40290fa41c4f28cab84e33939ee7dd30b8aad4bd053e47d1c6cad297ac07c4e8885f7f0cbbb7c8bcc418cb89afd204814254fd83046334263d32d777a504460ae6b04448a2a2b0dbc949030e5b26ca7e0e47dc88ee8c20c8a45a446b2ab44cbb2a804912e9ba935c415e0d747e0e6219456c3095637e3743e3079ce010380c8830186a083061a808080e10280940000000000000000000000000000000000001234c782520883061a808080cd87038d7ea4c68000843b9aca00c0",
-		sigHash:   "0xdd2e366742955586cc4f7c96f27157599b11bc564e1dcf07966dd7eb54a16c7d",
-		hash:      "0xaa9c2be58d65c24efc13309c6663e29573e64769f451e99af8a9827446174e43",
-		intrinsic: 18004,
-		floor:     39904,
-	},
-	{
-		name:      "contract_verifier",
-		rlp:       "0x06f9016101c0809462d283fe6939c01fc88f02c6d2c9a547cc3e2656f90137f8a003809400000000000000000000000000000000000081a1c4820c1c8080b88100000000000000000000000062d283fe6939c01fc88f02c6d2c9a547cc3e265600000000000000000000000000000000000000000000000000000000000000000024bb20083161e650a80de5cbfdd6d66fd13386453e662d85fdb94f51c3d7adbd3e929b8e74f700d93aa3d823d2de6e19012ef8ef51df830e03c12a82fc31c842f862038094000000000000000000000000000000000000c0dec4829c408080b8430000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000abcd001122ce010380c8830186a083061a808080e18080940000000000000000000000000000000000001234c782753083061a808080cd87038d7ea4c68000843b9aca00c0",
-		sigHash:   "0x3fa9da904c8eec9737b2f097e6191a285db2b7769cb10e10e54d2505078e54c6",
-		hash:      "0xd3d025a3e34eed0abe06454ddf47610b99efe4cdba766e7e091315f1c2144d7f",
-		intrinsic: 15776,
-		floor:     31904,
-	},
-}
 
 const proofVectorSenderKey = "0000000000000000000000000000000000000000000000000000000000001111"
 
@@ -72,129 +32,96 @@ func decodeProofVector(t *testing.T, raw string) (*Transaction, *FrameTx) {
 	return tx, inner
 }
 
-func TestProofVectors(t *testing.T) {
-	for _, v := range proofVectors {
-		t.Run(v.name, func(t *testing.T) {
-			tx, inner := decodeProofVector(t, v.rlp)
+// TestMixedSignaturesVector checks the official mixed secp256k1 + 160-bit leanSPHINCS
+// vector from ethereum/EIPs#12932 (assets/eip-8141/mixed-signatures.json), with the
+// identifying hash matching sigHash per EIPs#12974.
+func TestMixedSignaturesVector(t *testing.T) {
+	const (
+		rawTx        = "0x06f91be401c007941111111111111111111111111111111111111111f91bb9f8a203809400000000000000000000000000000000000081a1c4820c1c8080b88320200000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdf0000000000000000000000000000000000000000000000000000000000000000002ab6665dadb45bbdb10f3c2ffde3d4f37795fea327a97268c2d48d05b0ab13e045c79b54bfa3ab0d968f50577ed936c254fe6440fadb3eebbce43879a19bb007f91ae603809400000000000000000000000000000000000081a3c4825c308080b91ac628287738fcd7f59fb18e3bbc9fd651c118d08f24fa60061fe4e5792cf79cf3fd4b17397b1206a7a180c2000000000000000000000000000000000000000000000000000000000000000000000000000000003d9a5725d3ce7fb6c527d642004101a8405d5f0a10f3fb4afe7ccb271e5e0ab78a4891134db8a64e6578ac2123afd21180c8d2330f054369d3c1646e78fe8162dc9d2cbbf34fd9b224d46a6b888914d45ad210739ac36eac430ef11a321d9658617cf20d59a35b4ac8a856bd5047d96a75dc1715be7de3ed3c36289762569a837d368fb6acb66904acf65f3a55c7bfcfc64b2257178ff1aaf35a80e72a6197d0321fe7d4d152068daaec92cdb2bff090d5aa87f3ecf848c289e9f7c26b36e3890259b2f1604175a4f42c700535bf80f3a8241db4a3633ccee40418bda0438a55656132cd5c15ef2626076e199de42c99356d2eeb26bde940592261ce5f83fb5e9161d6f63f2c700d209efe3aff0cb543ae9f461c34b9920adf4b190b1a37d1124864d8230e8a096e433dd0659d2ae7213aa6e1dba0a671fa7ab132b23cc09fd58922a2352ee5b2bd2ab146669ad3a5ad5c24bc2778ba2708849688fa4f168d1dac225fba05b5d64de0e77b9a5f9919c93f8ebb81e32932f8803b0298b8e2c563a8f053b4d3243ca42fe7f67afdf73461bf9f2d8dce295400846e49f853711baae37d7dd6c9f51ab4f12aff470d5ea541f106bb860d596a28df3a3f99cabf78defb0e341f8380a75db17a7a64fd785e2508e2dbb0cb9980b30c1db30a49dcaf99f9af88fc93ddfda8141ebdf55ddedada369a60738df2e19cf8a9d5219d70c0f1ab3f4a271ada84c1eedb7a5da7b7b30051442339e0c16138c9cec69939acbe5a0a6995cb79c036f61f8cb4fb973b9a9b83f402558fb1d324bde272b18efa283beb6065264416712b42babff936ae14f5f351c3187e486aaebf48bddeef631e33e8ce8c1fd23f8d31464b7cd4b15d34c6b80d478ccc6cf92dac3e332a404881dcb88cd5274e59e7c5924ca3584b2c0980c67e4b30fe364f211fbc1e10a8f2c68ef8bea50738b3dbf460db75ea0865281d717b533e9fdb3221a663040a4caa14bbcbbff71d0a5d157da33eb14bda4d4cc99058e2011e0213a6040003e473a8be05ef782664fe6587f46330dd7f4383b79e5d3bbdc842727b92fde8f12e038632a55cf2ef0661fa5d22e61cc6b691e6d6448cb9c740548ceaea6a477e8dcbf4e02cdad055d19d899f535512fe8840a51b8125c9015d0fe6b2a59f20986c0b164d6072110579851275d5cf3812b44c0bb39b19f118e1d0f8623d380cc5aab3fb765dd05375692ae0ae8037d1ed3e06e38a97b96168537597fcf2b991d852146b1f21cb3f21f08b4223a221c822126fa407b5cf0767c5f2fbd3b86e736e456d0c5e81652be0dd5b9975ecb7dbb799c46ae0dd0efe9d3b14ff3c538bc4f48cefb6a3904dbb9bcd5c77c41827f882daef7b0fae2dbb3b03524ece3d6e20a0abd22379068dfa909b89344a6952d854bdcb724b03e5c1312cbc858275d12d8a8bed48c85fa993987064bdcd682f4f6051a94fd746082ba1ca91d6aac83a8a0ef6aeb67731a50ff0236666239ddce6f831d358e536fc2b40375eb8a661fd745b7090b1b58abc1e253ffb6dac852284e4b8a073d4bc8d9b0d13e5d7541bcfbe01bde37bdc79e3bcbe684afb1db194e8620d90ad29c58c35b30e4d7a299c9643c9c64eb85b40e1865436a64c7fe315e7fe6437ad85485337fb456207a01336e07b3b806c9b7a9f6e41e9e4a315b959c8c148d42eb6b4f973b5f60972720049b5c11b2f01c4351d8e16fae6898327bfc731bb0ac3578dbf346b0a0784650ab047eb4d8e584b2adf92067369715e57b579b0441b5c96081ebf9ac361ee2e8abc97442909bac86361bd60de46eae83cffd56611048a84246835a80254affb3596d157c7eddb7de2e989c11c428c6a31e4259c0eb20200f18efcf98a386c32cdd26bdd0f550601e72c01f6dcb60e16149c8adef16eeae48cca2d4e83789773915c1ace023d45ca5d251340e2bfe5d841bdb721a1ec742288f4de1432d1a76e04f153886789c8ee90e39f9cb7d99ec3cace2be231f668dd2ba6c4e2f2491efd4d8d139dc576ad2d72497feb7540a8f0d106e58e9978011ba42e72bf7f482735f9dad3edf2a1636ac79703984ba80aaefcfb97f64187f8b6e2eb0ff7bc59009f31d85e303460a37dfff94b195fc1b69c62532e9e7dc906d02dd6191a1dc3ab34027e9d23f2a0b414698ade35236fe813792602474e2b2e8de04db21a21787212a18559693edce9724e23990e32f3975792bb2fa4968d48e9c94c4469671f226d64c3e800fe4ab4b2cf6d603883b8ab6f0529560d5ff9b01f693d717d36858b7feb25cc92dfa261c3f22b70010408a4c1cc9ed85e673b4614fab5fa4d42f479379c2f05c5ba7630359dbe02b2f9c614fc6ab84a642537ba57dd25d7bc8c6308d3aeae8f363c1d120166826853cf04c6ea12351721cf80a96c72c2ef9605a0e17a7eea119fa8675d8ab657715eeec2bf0b54aacd7941ed7dc11f4e98c9aa8949981957441d9249ee6139e6596adad819fe2cfb2faa051616ab3f6f94deff423bffb2e7bc0aac1fadf8093665e345558dd3e6ddb5b395bb2b06915887d6704003634d2369fa7d7509fd7ed23146f0ab040bb9a68e7044b5d18e6c3e9c16202f97311d2c33a17b81ae56761136432a861cafc3adb68a6b453b9ca3099f6ebc97f1d5b91a50024aae71b9969a32e5ac4fe744c4f712e4212c6c37a0235bc3aaa733d53544e70855a8a351613de2748e80a4a8bcd5ced6c627736e95fdacb387b97f6c12bdef1cae757b5f1ac1c469237539ea5300ba7a0f569ed95430d2e18a528cde1409792799c2b75057f4ad816ef459442670454821980c9a582cbf5038b31820078a30511c17d5b2ee8a91ff560c7b4d869727eae33ef94d9e19e5e056dbb3b7280aeb34377df48c33601b75ae40515e084e1e2b69aea07722642b8c89d40eb84a2d765aa50d7ce8e3ebfcfbc2c9e2d3fa350997e08d8397a59dfcf364768362e903424420077597e2bd0cc3ca5f3ec6bfa639a44e294fada301af6fc844631378a84db02eb9c32cff09161be9a2f6477ff516b03915adb821ae17fcb854e138664e9d9ae91eb2175fec83d250339a47fb86787fcfaa5f18f2d146144777f5d3bc1073a6aff64ca6ec70fe491f5c274bf036749c8fd2faca42dbd34211afc0de3ee6d38448caea0d84f22ff9764f231f88a27536b6f6e14301c3bcaa9725fca9b74af3962dabf968715a0f14d83a0ba4a0d966cc87afb541e378b85677f7082955e01fd5aaa096e1516faa6ad7cc0d7e32dcb12421ec6060afc417d1e9d7907ece1c7d1f0fb0ce3f222a0a864da1805d6c198434f8fae25a2cd2014e341f10efd18226610916002f51daddeca2d348ff81430fab611d59a07511e89d9cec15de872d2b6db888b432965b54fff59d81ba9c786477566c576ac9cd0e363feeea5b16d1e798a346454cec1c34281cfb6c4507691f303f9ecd71b10079099a7f22ed9070524dfed2c5f22642bcc53a2c2596d6bd58c7155bfa42679dd959f6f5d459a4f21950b7d769c739c10171ab2c4c02fcbb308c6530004db5355b0c4b2ca39a96ef99f2702824e4420b437de56026f3aae22fd2f772ed3d47cff6dc8a0f56f829713f7d4b1cac690f57654212328e1e6be4f9f895f41d61c549db3374a29ec502a019aae8d889fa7e993b35773771ba501871ea94be7563743639823300816d1ba0c1672efabe222ecc2c99a7b43e485ef02ed0a1a98c214d8d3e788a7a7f76793f5960c7286dccd2c04349734b0d6120968b6c8749f4139913f6dd318332ac12bbb0a887a838b7056973d64e596cba5d860e4b19282efad6cd3be338243d3f6fbd1336ca08ab87f106c00aa94169e03c75ab97161e01f1ed755853831ba47b8cab0bbd42139ca953411c347c600edcb03d538f72eda25ff278a2b3fd2d27e488aed8d481453b31a882a6bddaff7514b4d773eaf65d00314093880588cf4c33d7190218f74c6142e7c482d0f82cb010373a0f4a75102124c6b47500587ca5bccf0822248d2490f2011e58e37f399f1420d9399772e4b647b4be4f97bca9d1ad0d50cfbdb0d9f4944d2c624ec3b8a772c5f855b9b24de589de8d5dc89296f0ce76b28af6592e9e0837a8ce4fa3daaf48772186c203beab1a3beb20d2ed57c61bbb2c577fa7bdb32669ce0a13d10af38b994978156d24a42fe88d2a6cbeb4c766684a2ffd2ded1940ae24e5aa1a00c97f5939378ea7c22187239d844b8d3f758ac072d024275b3c376ed612b6fded488e44638cb94a4ca037fa3c71c5dd9495b877d28c987aad356a79847e06292943c1a8cf128be42ea51a51eacbab2a49bef48c7d5cc88dd0ccd73f691f630272ff7bed38e87593e48d8872f1a937faa2b2de6b00b0fce2d116b514fa5f43df94bdf82f4dcf9ac19e74e2bbd8273791ab0ef8fcf3411a57d2bb546d001111dd7b5d6b94bb72dc567fe693ab3b0da49d9bcae4353f2c005415741a2c9dd7abd012ab9b2d4a624fb047d00dbc52a94405506c841f7f81af0e96815bf30246087c4a80e8b4cef14c3961053a21249e11fd410b9fb30c7c7d7b6dd92e2065515b631d725a6c4bad4098532cc671343eb57d25b7312a75b1c6009e6fd6c5cd87ec69d1224bfdb2845edc0fe2cea6b6ffba1186d23854bdd6be58b6aadbc16d7580f037c9a5bc24e5bc808a00b5cdf452d76fd33c0165506b4d4a7a64d2116d57369d6a090b639f5e046a136b2063898e495c042be96b612e037569f793c96856993308bb598b9331932842654c0694f409ab9426fbfd522e4d18e5abde9de4c950d1376bf13410a8dfb933b59364fad77f02d182fbda370f318eeace2834b0cbf0a9b396b01a3d01257e5025ef3e2e9847a9513d0e9aecf0d5d548e6940483265af25903c4758042efbd93718ad14a7a77d1201373b3f2a16a8971e62fe370658d96f354035ea1a2e48661d2b384f7b883a467e55f1c9e093ef612de7da7cdc14293485fb76ef74ebda5cc09aca208a0598d25f05acab9be23bc8c28c794804b247e9d1d6ccb976303394fdd7ff781f8105125ac73dbe825496c67f00ef98ed5d8e49bf204c2919bc2e08379342024f527afee96a2d7374c54c2da0b932ee58e2202435b8012fbb3b02fbfba5dca4c0096761f5582a23c81e2aaa5c43f3579bdcd1070a4f0036be75beb102db3e45989f205a4e42c9f5be4ccecb3da71dbfdbdb9956b6a3364f2a4abdbef2fe68fdcd611267a51d79103012b5c26238771e48daa3ff11dec1322d88e3b65ac8df8720c6d7ab05ef671bd0307078451f387c59c89dc7959dc2a59857c7adc952a2900001149b694448ca0062707d9b0f3ff64325faa0ea08fbbd1282d221b11dcf9068dc9796239dcbecccc0b703c54e4e67b837a29aaa0cc178fcd252903dc94ea16ac315e8304e8de8b4d73a01a23ec66ed40b78ca223dc5adb22de9b3718140ccaedb2a5dff22d9c7de33479b378e98581b7e00bdb89fca619efe6a044158cc2847f41ff22d8eb7f81b80e5afdc7214afc912b25444e44361110cc582cb92c527e640fcfe244a14997d26054bcf1f71a6d58eeba5e07b47f7aca9a3df38b11059231bfc3a9ff0d70a9e7f849efcb8cf2cc1e7d41b83af36bc426e38a36e7a6099e74f3ccff9930f3d6046ac8761092f9b833fe8d45012ae8c73b8f41cc889d9dfc469357398f1cee1495542446e601f17e6ec2397831a588c381f9d7bec901a6fcc6452528f66a7bb82b8779a654d3a4b50b9aa870aec69c797b64870e486dc5ca0e9a9c2c30b2eb885269b65da8c5fbb475061972ab2fde3039e2e4ebb0510fb573a35e61a8f72365f0d1fecc640ec857030beb469c4979a31df8a0a6f8d234ae27df0d45f6cd73b646e83bfc7e82a66443b13cafbefe4154fdf4281d7beed4450dee749d71903595592968ce653cf4e5b314c3abe0a7c2e2566fee69876953f335688fd60acb60d2d3c228c676b99cc443af702e6afd8375905345c5f4ac8a5dc81dd7d7f2d022d476021e4ea415b25ebb0291d6435e189c3a5338d2f9ad7da40ed8688e1c9316dfb12d60567b8a4a64978474b2ca650a711f7244e55da5626941b6ec15392cfdd39ed076cb008784a05c7a42609ea8f35802b7c0969f4c494be40b475ce1f51ddc43f9d41278661b2a923eb50de54e7a9c40ff4bce4acdb6440e4ed5f0de79b6e36ea72a2e273eae0434cc41b5c082f8d404085a77f0ba960c4cfe96e3f1a78dcebf58eb4e09c3884913db82446c38c8b50019e9039875faf43e300fffd134097bde3cd2bae4133f787732ccefb514ba4e5fa05a62cced918d4de9c2e3362a29551b5c0a21358979c263ee9e6b5a47c1f81653d529e899ff91d20ed03ea188323dce2f8d6d97c3be43f55c6e0abed3d7c888bf372b57e16a9c05e776d39ff10d77a1be45d8ed9c0a88b5de9fc33af0f059a51d6718b180ffd676e18c01a513271ad53de0e34250bd06d46225a4fa6566fcb6d71dcef9c7aa2cc5804ce5d647077f884c0e1f0a08d6a6373ff6748b106212e701cb24ed49527183442db6d13f7af2dd4fd953c650014b22b12bff529d7fc67e38c5df9191699afe54a59b99a73700000adde7b5144c2472b06c4706ff5f99d28d5c5051f027268e2eb8fe96d76c114528c4ae998b914cb6ffb9a8453eb9f42dccf20f67c3414be66b3325fc91aea0f61e1e72e579372ad6dcd1976365ab8375c457fc0837dc5fde25bd50373748504cc47a96d3d12a52c0faec8cee265fd6774272ae1949e4d49f701f6ba1880ce0cf56fb8b162b863f6c5d232e8777bcab0710a548eab454826bd72e0c5f3b1adba1309e804d6d4dfae21abe3cda397885e6d8bb4bb09620e91421e625158926d5103b433c2f476c3269116fbb1406664454b98a8d42e2b7180a4b0b011900a926963652a6446961847508c0c59e155c00282fc3ce91397b8091f21330ce42f9ad139986a2258e110f4b19fbfba0e788d7a3f0e71b4a6d1051bb251f283f3f7d7d934e16c2271763f01fee8f1ed3c111178284d307527a0b8176acbe76a37eebf809eb749ddf821cfcc1553ef00d77f62dbe70fc352ee9c88677b565b4d4cc69451915395792c6ec9c4cc36c683ef8fcd08c537d0e63330d52496ca3629cb8cb6cdcca06b2741aa1d169a5daf7cbc5e92c46bcef71a122b8c01f3469c6106286598babfd9db0417fb7f85ca45622f56b40dc4b6cf928091eadfc323a3e0624fdf43bf39130dcfe2d3dbb3a7f354b478a49a9d12140ae7c49ffa0ea00b7bdf19b270b5d9e71030195617a58f445da9e533e02469dbfc70c1eb24b019feeb8c2bcc35d372d42abeaf84e53d4afdf17d989dd3c2d925f1bb845146d2215dd2ed6deac3ec84f470f02158669b8d6feba22c6e4ebd3424a127d4e355b0c8a5ddf4661387d1d631f90d54990db741a048ec4b44d3ef6b2d3f04e242e03b2e650376e08471e51f304feab0ff733ca55d7e7e0ac407e7f59024d414a76f16d4adf4bda1310ef56cb7137ab2f969a33e20693800a2da0cd5ad84d41a6161e112806168001df37b3d3088369083342d9063ba26dcfae741ab8e73214943f0df9865f68939ca6eca862417d36f0f164ec3e8ade23118ebb01f8a18bbab4e8598809ca898f3c038594e31f7ab9da87d1dc1a16f3d3594e98529111940948319aa0838f9857c9c3181f3b15b76e3adcfe631b9fe1a94f3fac1e3c253a603ebff32d576cb2e957135e73383524f83da2ffa49d9a076b34ff6313a28ee890ff06c67d39394b37cf62a0e5e66313b99c906841996e325654c9252c84d8931e0c7f9e4b8a18b4945664505d112ae6cab89db2836fdd360b29997b7d1a24f40eba7b6442d77dae297f5b761f8e0ad3e67b00000ada3b23e8266a1118cde4bdbb7b8fafb5a9073bd4312a970817559aa4cd9835ab99d51f9c83c5b662535b567329e91dd45c0e4e5bb3f92fd9f70dc405e125ba2044a91658056f37e4fdcd5a9f2b5e86715f0eb948d7732c0e0efe0a1d6dedc7f7b190305f5f705ef4190afdc5f755fbf9b40f0e15729bfee158590769c383624bd9eeed52ac0c229d0d2476e9dd1bd0d9efc72aa035852a5d68e14beb8ca2beac7af17956aad7486991691706d5ba907ff8a01b8c82726743438fb28b39f328a018b237c0891cf3f4a8a249a33853255b639b547943cf9164ccb2cd8142ffece4acb25b5cdec3773c0cc5da59290dc2a0742b16341989747c6863a9703635911bab353705172dec8c961fd6886a235f27f31d149f36bf6484a5cc09c046cbcbf2ddee0aed5edfdb2a0e77e7effc83d747dfdced2cac5518c61ce2e87851c3b506e227cdbf55d646fff851607ca7d14e7bbf67bd4525d35f15a7233af97e134afc6d5b293b16f1084a4662667d46b0cbcad16a5ca82f0506d3c839c150afa5c8ee244e56893c98dbe96edc62cd75367c9ff465fc72bcd8b857e2d74e4e6890224999553e58c46d3e89ae0c8c44cffcec805c25e11b84518300954478b61b464db673171e313b62ea18084006f0df840b77268b5b73f20e453c7413b1a2a6c19907e5ea25cacc22039b2405f258cdac5e021aa2442ccfc065acec3f2f2fcc11bf5dcd762e45be77d8aac9fe07dbc4202301a0afe7bce03c1cbf825e781cbdd438497e6a1fc8fa0ace925171876c59275289986306065b2cebbe01fc25b91f31b2ce74c00b4c3f015380d3551da1b5293725ab03aebc61b01dfdc7028d313ab1c7996f54d019f4de4d9a7c76929b30923d617a959a91cfaf3ff86d18e9cb1d004345bb9d2400d2569cf63896ec63f82e177b258963caacd6f4a12a43bb22a134a63186b09f53bccc0c00ebf410016459045ced838d8c7a2e4655cabd0be7ae73c68c096b54b3d150e30fc3ff88243c6e3c1316f35f696ecbc2d4a6794f1e42d1fb0f3213c32ec87cd152360c8aa02afcab2846146590594ed34c152243df81b04a2511aad3129a848894bd2c22ab1029b1f6536317103072a9b56b2ef5f852e49303f265c0dd87b0d09be38b2ccad37c16383afbc0c16d37ef37bb33e204f5b41a93338d6d691f343b7cfa92e1dc4a20e0ad154ab8d38f21141f4795c7dcd33c4bd5ad8be1c847f499664bd068e386a6b61caa90de8515dbf2e9b2b9ec7eb4ac907f4659dd3a891f8022db4f76887a052fc711feece6d74c2b275282144640f0cd059d31954da3fca8dc1939bee241ed366d1314a2671aedc23ee71770e14582e74ca9e56ccbb6f6f6b537fb2517f3f413ecea91df378292b6fd9b29368f065e723e4add0a1447d7747105296ba161087a7fbc9ef020abc9d33c7400c51811e8c5f9faa82da4e04fa7cf0ae01996d8878a81913aa70a163b670544b500e928ba18f1a8e006634f451b9950fea65c97617a9f9105a855bf825b0fe31dfa9062bcda06ae19b1b3fd2df799c2ede3abdb7dd27d667c16c2d440315d88a729b6adc4959008596d84ba82aee16a5235a1a887af781141f905d94b1be4a549c9362fcb3e44da3ba6c53d1c00f47817e242ccc5acd0836ce8c6217d67234c627554b6b8d82c1e1b4eebdcb11affef88c9f57471370566ca010380c482ea60808080e00280943333333333333333333333333333333333333333c48275308080820102ce880de0b6b3a7640000843b9aca00c0"
+		wantSigHash  = "0xfe7d6b7bc105a665ac56ee863ba03f4baebf95e1c7da10542800d2ea61914d27"
+		wantWideHash = "0xfe7d6b7bc105a665ac56ee863ba03f4baebf95e1c7da10542800d2ea61914d272d57779211155b66"
+		wantClaim0   = "0x20200000000000000000000000007e5f4552091a69125d5dfcb7b8c2659029395bdffe7d6b7bc105a665ac56ee863ba03f4baebf95e1c7da10542800d2ea61914d27"
+		wantClaim1   = "0x28287738fcd7f59fb18e3bbc9fd651c118d08f24fa60061fe4e5792cf79cf3fd4b17397b1206a7a180c2fe7d6b7bc105a665ac56ee863ba03f4baebf95e1c7da10542800d2ea61914d272d57779211155b66"
+	)
+	tx, inner := decodeProofVector(t, rawTx)
 
-			if inner.Extensions != 0 {
-				t.Fatalf("revision: Extensions=%v", inner.Extensions)
-			}
-
-			encoded, err := tx.MarshalBinary()
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			if hexutil.Encode(encoded) != v.rlp {
-				t.Fatalf("re-encoding differs")
-			}
-
-			sigHash, err := inner.SigHash()
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			if sigHash.Hex() != v.sigHash {
-				t.Errorf("signature hash %s, want %s", sigHash.Hex(), v.sigHash)
-			}
-
-			if tx.Hash().Hex() != v.hash {
-				t.Errorf("hash %s, want %s", tx.Hash().Hex(), v.hash)
-			}
-
-			if got := inner.IntrinsicGas(); got != v.intrinsic {
-				t.Errorf("intrinsic gas %d, want %d", got, v.intrinsic)
-			}
-
-			if got := inner.CalldataFloorGas(); got != v.floor {
-				t.Errorf("calldata floor %d, want %d", got, v.floor)
-			}
-
-			if err := inner.ValidatePayload(); err != nil {
-				t.Errorf("ValidatePayload: %v", err)
-			}
-
-			if err := inner.VerifyProofs(); err != nil {
-				t.Errorf("VerifyProofs: %v", err)
-			}
-		})
-	}
-}
-
-// TestProofVectorResign blanks the sender's secp256k1 proof over the signature hash and
-// signs it again: deterministic ECDSA has to reproduce the framework's bytes.
-func TestProofVectorResign(t *testing.T) {
-	key, err := crypto.HexToECDSA(proofVectorSenderKey)
+	encoded, err := tx.MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	for _, v := range proofVectors {
-		t.Run(v.name, func(t *testing.T) {
-			_, inner := decodeProofVector(t, v.rlp)
-
-			// Frame 0 is the sender's proof over the signature hash in every vector.
-			proof := inner.Frames[0].Data[ProofClaimLength:]
-			for i := range proof {
-				proof[i] = 0
-			}
-
-			if err := inner.SignPayload(nil, key); err != nil {
-				t.Fatal(err)
-			}
-
-			encoded, err := NewTx(inner).MarshalBinary()
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			if hexutil.Encode(encoded) != v.rlp {
-				t.Fatalf("re-signed transaction differs from the vector")
-			}
-		})
+	if hexutil.Encode(encoded) != rawTx {
+		t.Fatal("re-encoding differs")
 	}
-}
 
-func TestProofVectorTampering(t *testing.T) {
-	v := proofVectors[1] // secp256k1 over the signature hash, then an explicit-msg P256 proof
+	sigHash, err := inner.SigHash()
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	t.Run("p256 proof byte", func(t *testing.T) {
-		_, inner := decodeProofVector(t, v.rlp)
-		inner.Frames[1].Data[ProofClaimLength] ^= 1
+	if sigHash.Hex() != wantSigHash {
+		t.Errorf("sigHash = %s, want %s", sigHash.Hex(), wantSigHash)
+	}
 
-		if err := inner.VerifyProofs(); err == nil {
-			t.Fatal("tampered P256 proof verified")
-		}
-	})
+	wideHash, err := inner.SigHash40()
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	t.Run("explicit proof keeps the signature hash but changes tx hash", func(t *testing.T) {
-		_, inner := decodeProofVector(t, v.rlp)
-		inner.Frames[1].Data[ProofClaimLength] ^= 1
+	if got := "0x" + hex.EncodeToString(wideHash[:]); got != wantWideHash {
+		t.Errorf("wideSigHash = %s, want %s", got, wantWideHash)
+	}
 
-		sigHash, _ := inner.SigHash()
-		if sigHash.Hex() != v.sigHash {
-			t.Fatal("signature hash commits to proof bytes")
-		}
+	// Under EIPs#12974, the user-facing transaction hash is the 32-byte sigHash.
+	if tx.Hash().Hex() != wantSigHash {
+		t.Errorf("tx.Hash() = %s, want %s", tx.Hash().Hex(), wantSigHash)
+	}
 
-		if NewTx(inner).Hash().Hex() == v.hash {
-			t.Fatal("transaction hash ignores the proof")
-		}
-	})
-
-	t.Run("contract verifier proof keeps the signature hash", func(t *testing.T) {
-		_, inner := decodeProofVector(t, proofVectors[2].rlp)
-		inner.Frames[1].Data[ProofClaimLength] ^= 1
-
-		sigHash, _ := inner.SigHash()
-		if sigHash.Hex() != proofVectors[2].sigHash {
-			t.Fatal("signature hash commits to proof bytes")
+	for i, want := range []string{wantClaim0, wantClaim1} {
+		resolved, ok := ResolveProofClaim(inner.Frames[i].Data, wideHash)
+		if !ok {
+			t.Fatalf("frame %d: ResolveProofClaim failed", i)
 		}
 
-		if NewTx(inner).Hash().Hex() == proofVectors[2].hash {
-			t.Fatal("transaction hash ignores the proof")
+		if got := hexutil.Encode(resolved); got != want {
+			t.Errorf("frame %d resolvedClaim = %s, want %s", i, got, want)
 		}
-	})
+	}
+
+	if err := inner.ValidatePayload(); err != nil {
+		t.Errorf("ValidatePayload: %v", err)
+	}
+
+	// EIPs#12972: calldata floor exceeds MaxVerifyGas (100,000) for leanSPHINCS,
+	// yet the validation prefix (3100 + 23600 + 60000 = 86700) still passes.
+	if inner.CalldataFloorGas() <= MaxVerifyGas {
+		t.Fatalf("expected leanSPHINCS calldata floor (%d) > MaxVerifyGas (%d)", inner.CalldataFloorGas(), MaxVerifyGas)
+	}
+
+	if err := inner.ValidateMempoolPrefix(); err != nil {
+		t.Errorf("ValidateMempoolPrefix: %v", err)
+	}
+
+	if err := inner.VerifyProofs(); err != nil {
+		t.Fatalf("VerifyProofs: %v", err)
+	}
+
+	// Tampering with the leanSPHINCS proof fails verification, keeps sigHash / tx.Hash()
+	// identical (EIPs#12974), and changes FullHash.
+	fullBefore := inner.FullHash()
+	inner.Frames[1].Data[LeanSphincsClaimLength] ^= 0x01
+
+	if err := inner.VerifyProofs(); err == nil {
+		t.Fatal("tampered leanSPHINCS proof verified")
+	}
+
+	if NewTx(inner).Hash().Hex() != wantSigHash {
+		t.Fatal("tampered proof changed tx.Hash()")
+	}
+
+	if inner.FullHash() == fullBefore {
+		t.Fatal("tampered proof did not change FullHash()")
+	}
 }
 
 func TestProofFrameStaticRules(t *testing.T) {
@@ -223,11 +150,15 @@ func TestProofFrameStaticRules(t *testing.T) {
 		"proof after another frame":    func(tx *FrameTx) { tx.Frames[0], tx.Frames[1] = tx.Frames[1], tx.Frames[0] },
 		"approval flag":                func(tx *FrameTx) { tx.Frames[0].Flags = ApprovePayment },
 		"removed commit flag (0x8)":    func(tx *FrameTx) { tx.Frames[0].Flags = 0x8 },
-		"flag 0x8 with explicit msg":   func(tx *FrameTx) { tx.Frames[0].Data[63] = 1; tx.Frames[0].Flags = 0x8 },
+		"flag 0x8 with explicit msg":   func(tx *FrameTx) { tx.Frames[0].Data[Secp256k1ClaimLength-1] = 1; tx.Frames[0].Flags = 0x8 },
 		"reserved flag (0x10)":         func(tx *FrameTx) { tx.Frames[0].Flags = 0x10 },
 		"state budget":                 func(tx *FrameTx) { tx.Frames[0].Limits.State = 1 },
-		"short claim":                  func(tx *FrameTx) { tx.Frames[0].Data = tx.Frames[0].Data[:63] },
-		"zero key":                     func(tx *FrameTx) { copy(tx.Frames[0].Data[:32], make([]byte, 32)) },
+		"short claim":                  func(tx *FrameTx) { tx.Frames[0].Data = tx.Frames[0].Data[:65] },
+		"k below 32":                   func(tx *FrameTx) { tx.Frames[0].Data[0] = 31 },
+		"k above 64":                   func(tx *FrameTx) { tx.Frames[0].Data[0] = 65 },
+		"m below 32":                   func(tx *FrameTx) { tx.Frames[0].Data[1] = 31 },
+		"m above 64":                   func(tx *FrameTx) { tx.Frames[0].Data[1] = 65 },
+		"zero key":                     func(tx *FrameTx) { clear(tx.Frames[0].Data[2 : 2+Secp256k1KeyLength]) },
 		"non-empty nonce keys in 8141": func(tx *FrameTx) { tx.NonceKeys = []*uint256.Int{uint256.NewInt(1)} },
 		"max nonce in 8141":            func(tx *FrameTx) { tx.NonceSeq = MaxNonceSeq },
 	}
@@ -289,45 +220,17 @@ func TestProofFramesKeyedRoundTrip(t *testing.T) {
 	}
 }
 
-func TestSignProofP256(t *testing.T) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	sender := common.HexToAddress("0x1000")
-	frame, err := ProtocolProofFrame(P256Verifier, common.Hash{1}, common.Hash{})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	tx := &FrameTx{
-		ChainID: uint256.NewInt(1), Sender: sender,
-		Fees:   FrameFees{MaxFee: uint256.NewInt(1e15), GasTipCap: uint256.NewInt(1)},
-		Frames: []*Frame{frame, SelfVerifyFrame(FrameLimits{Execution: 20_000})},
-	}
-
-	if err := tx.SignProofP256(0, key); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := tx.VerifyProofs(); err != nil {
-		t.Fatal(err)
-	}
-
-	if got := frame.Limits.Execution; got != ProtocolVerifierEntryGas+P256VerifierGas {
-		t.Fatalf("budget %d", got)
-	}
-}
-
-// Signing only an explicit-msg proof still fills in the max_fee the caps buy.
+// TestSignProofLeanSphincs checks 160-bit leanSPHINCS signing (40B key in claim, 40B
+// unpadded wide sighash, 6,772B signature proof, 23,500 verification gas, 48 gas/byte
+// signature floor).
 func TestSignProofLeanSphincs(t *testing.T) {
 	key, err := leansphincs.NewKey(bytes.Repeat([]byte{7}, leansphincs.SeedSize))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	frame := LeanSphincsProofFrame(common.Hash{1})
+	pk := key.PublicKey()
+	frame := LeanSphincsProofFrame(pk)
 	tx := &FrameTx{
 		ChainID: uint256.NewInt(1), Sender: common.HexToAddress("0x1000"),
 		Fees:   FrameFees{MaxFee: uint256.NewInt(1e15), GasTipCap: uint256.NewInt(1)},
@@ -342,36 +245,38 @@ func TestSignProofLeanSphincs(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := tx.ValidateMempoolPrefix(); err != nil {
+		t.Fatalf("ValidateMempoolPrefix: %v", err)
+	}
+
 	if err := tx.VerifyProofs(); err != nil {
 		t.Fatal(err)
 	}
 
-	pk := key.PublicKey()
-	wantKeyHash := crypto.Keccak256Hash(pk[:])
-
-	claimed, _, proof, _ := frame.ProofClaim()
-	if claimed != wantKeyHash || len(proof) != LeanSphincsProofLength || len(frame.Data) != ProofClaimLength+LeanSphincsProofLength {
-		t.Fatalf("claim key %x with a %d byte proof (%d total data)", claimed, len(proof), len(frame.Data))
-	}
-
-	if !bytes.Equal(proof[:LeanSphincsPublicKeyLength], pk[:]) {
-		t.Fatal("proof prefix does not carry the 36-byte leanSPHINCS public key")
+	claimed, msg, proof, ok := frame.ProofClaim()
+	if !ok || !bytes.Equal(claimed, pk[:]) || len(msg) != LeanSphincsMessageLength ||
+		len(proof) != LeanSphincsProofLength || len(frame.Data) != LeanSphincsClaimLength+LeanSphincsProofLength {
+		t.Fatalf("claim key len=%d msg len=%d proof len=%d total=%d", len(claimed), len(msg), len(proof), len(frame.Data))
 	}
 
 	if got := frame.Limits.Execution; got != ProtocolVerifierEntryGas+LeanSphincsVerifierGas {
-		t.Fatalf("budget %d", got)
+		t.Fatalf("budget %d, want %d", got, ProtocolVerifierEntryGas+LeanSphincsVerifierGas)
 	}
 
-	// Tampering with the embedded public key must fail the key-hash check.
-	frame.Data[ProofClaimLength] ^= 0x01
-	if err := tx.VerifyProofs(); err == nil {
-		t.Fatal("VerifyProofs accepts a leanSPHINCS proof whose public key hash does not match the claim key")
+	// EIPs#12973: the 6,772-byte signature is priced at 48 gas/byte instead of 64.
+	if got := protocolProofBytes(frame); got != LeanSphincsProofLength {
+		t.Fatalf("protocolProofBytes = %d, want %d", got, LeanSphincsProofLength)
 	}
-	frame.Data[ProofClaimLength] ^= 0x01
+
+	// Tampering with the claimed public key must fail verification.
+	frame.Data[2] ^= 0x01
+	if err := tx.VerifyProofs(); err == nil {
+		t.Fatal("VerifyProofs accepts a leanSPHINCS proof whose claimed public key was modified")
+	}
+	frame.Data[2] ^= 0x01
 
 	// A signature over other content must not pass as this transaction's.
 	tx.NonceSeq++
-
 	if err := tx.VerifyProofs(); err == nil {
 		t.Fatal("VerifyProofs accepts a leanSPHINCS proof over a different signature hash")
 	}
@@ -384,7 +289,10 @@ func TestSignProofExplicitMsgDerivesMaxFee(t *testing.T) {
 	}
 
 	sender := crypto.PubkeyToAddress(key.PublicKey)
-	frame, err := ProtocolProofFrame(Secp256k1Verifier, common.BytesToHash(sender.Bytes()), common.Hash{2})
+	senderKey := common.BytesToHash(sender.Bytes())
+	explicitMsg := common.Hash{2}
+
+	frame, err := ProtocolProofFrame(Secp256k1Verifier, senderKey[:], explicitMsg[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -406,98 +314,207 @@ func TestSignProofExplicitMsgDerivesMaxFee(t *testing.T) {
 }
 
 // TestOfficialHashVectors checks EIP-8141 and EIP-8250 transaction-hash-vectors.json
-// from ethereum/EIPs@d44d2fd4 (EIPs#12848 and EIPs#12852; hegota-devnet-0).
+// from ethereum/EIPs master (including EIPs#12882 ELIDED_FLAG = 0x40 and #12932).
 func TestOfficialHashVectors(t *testing.T) {
 	vectors := []struct {
-		name    string
-		rlp     string
-		sigHash string
-		hash    string
-		keyed   bool
+		name           string
+		rlp            string
+		sigHash        string
+		wideSigHash    string
+		txHash         string
+		fullHash       string
+		resolvedClaims []string
+		keyed          bool
+		invalid        bool
 	}{
 		{
-			name:    "8141_no-proofs",
-			rlp:     "0x06f85b01c007941111111111111111111111111111111111111111f2cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
-			sigHash: "0xafa279cff409f933fc1c7551c08bf7ec5f7cc35124f6d8ac62ccb7aa8578aa8d",
-			hash:    "0x4a9d8f6d79d68cce3718e08df2317e39e5422098d54fbd4faa4fa37102d415a0",
-			keyed:   false,
+			name:        "8141_no-proofs",
+			rlp:         "0x06f85b01c007941111111111111111111111111111111111111111f2cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
+			sigHash:     "0xa6fc75ff8908789307deaad9f97335506b5f87088fa8ee5b8118c2cdab720530",
+			wideSigHash: "0xa6fc75ff8908789307deaad9f97335506b5f87088fa8ee5b8118c2cdab720530355992042c59d285",
+			txHash:      "0xa6fc75ff8908789307deaad9f97335506b5f87088fa8ee5b8118c2cdab720530",
+			fullHash:    "0xafa279cff409f933fc1c7551c08bf7ec5f7cc35124f6d8ac62ccb7aa8578aa8d",
 		},
 		{
-			name:    "8141_empty-proof",
-			rlp:     "0x06f8bd01c007941111111111111111111111111111111111111111f893f85f0380942222222222222222222222222222222222222222c4821f408080b84000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
-			sigHash: "0x4204634a76c3462cbf6e5f52c6dc7136f0ee942c0df47a21d669eb4827a1bca4",
-			hash:    "0x0a120eec750116dcba2c8c001d20ea388199c761339319ae48f17847923ed974",
-			keyed:   false,
+			name:        "8141_empty-proof",
+			rlp:         "0x06f8bf01c007941111111111111111111111111111111111111111f895f8610380942222222222222222222222222222222222222222c4821f408080b842202000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
+			sigHash:     "0x783dcaf4b18648ae9fc91ee0c4d3533bfaa573faa700fecddfcb867a60b8f9a2",
+			wideSigHash: "0x783dcaf4b18648ae9fc91ee0c4d3533bfaa573faa700fecddfcb867a60b8f9a2c79e77bdbb9da2cc",
+			txHash:      "0x783dcaf4b18648ae9fc91ee0c4d3533bfaa573faa700fecddfcb867a60b8f9a2",
+			fullHash:    "0x614f97959574b89969a4e67ad5a733b58e4759efa7d454c5365fcfdf0e49d788",
 		},
 		{
-			name:    "8141_mixed",
-			rlp:     "0x06f9014301c007941111111111111111111111111111111111111111f8f8f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
-			sigHash: "0x0359a55e5b1a9adf3d23ce51ddbcb28730d019f2baf784adc420c0f634871cd6",
-			hash:    "0x917901eaab808f576364c038681fc7b3ce5e222611c6e93ba8156b2dafb89095",
-			keyed:   false,
+			name:        "8141_mixed",
+			rlp:         "0x06f9014701c007941111111111111111111111111111111111111111f8fcf8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+			sigHash:     "0x7838dee39c2d283c38d2c4dd2cc884ed8901f2e5d1d6b21aa98ffa4b8fb4ea10",
+			wideSigHash: "0x7838dee39c2d283c38d2c4dd2cc884ed8901f2e5d1d6b21aa98ffa4b8fb4ea102e991cfca6f763ff",
+			txHash:      "0x7838dee39c2d283c38d2c4dd2cc884ed8901f2e5d1d6b21aa98ffa4b8fb4ea10",
+			fullHash:    "0xf8ddb4c7364991792bcdc3f81668764d7ab66a044b1a02ba87c4252e33f7675e",
 		},
 		{
-			name:    "8141_replace-sighash-proof",
-			rlp:     "0x06f9014301c007941111111111111111111111111111111111111111f8f8f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000002f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
-			sigHash: "0x0359a55e5b1a9adf3d23ce51ddbcb28730d019f2baf784adc420c0f634871cd6",
-			hash:    "0x827665a287b0f8b41bd0627f4900f6fa63d77fecc6b450773d9208221001aef6",
-			keyed:   false,
+			name:        "8141_replace-sighash-proof",
+			rlp:         "0x06f9014701c007941111111111111111111111111111111111111111f8fcf8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000002f8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+			sigHash:     "0x7838dee39c2d283c38d2c4dd2cc884ed8901f2e5d1d6b21aa98ffa4b8fb4ea10",
+			wideSigHash: "0x7838dee39c2d283c38d2c4dd2cc884ed8901f2e5d1d6b21aa98ffa4b8fb4ea102e991cfca6f763ff",
+			txHash:      "0x7838dee39c2d283c38d2c4dd2cc884ed8901f2e5d1d6b21aa98ffa4b8fb4ea10",
+			fullHash:    "0x96079f835e412a504938a32a6ce878a37de719837d4ee1b7e7800f4f85c3c18b",
 		},
 		{
-			name:    "8141_replace-explicit-proof",
-			rlp:     "0x06f9014301c007941111111111111111111111111111111111111111f8f8f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030001cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
-			sigHash: "0x0359a55e5b1a9adf3d23ce51ddbcb28730d019f2baf784adc420c0f634871cd6",
-			hash:    "0xf757c8496517b98f9f179b953c0294f0ac24655095317a5c5c7a7728eb9372f0",
-			keyed:   false,
+			name:        "8141_replace-explicit-proof",
+			rlp:         "0x06f9014701c007941111111111111111111111111111111111111111f8fcf8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030001cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+			sigHash:     "0x7838dee39c2d283c38d2c4dd2cc884ed8901f2e5d1d6b21aa98ffa4b8fb4ea10",
+			wideSigHash: "0x7838dee39c2d283c38d2c4dd2cc884ed8901f2e5d1d6b21aa98ffa4b8fb4ea102e991cfca6f763ff",
+			txHash:      "0x7838dee39c2d283c38d2c4dd2cc884ed8901f2e5d1d6b21aa98ffa4b8fb4ea10",
+			fullHash:    "0x09617886430e68a8a80416d21194e60138817b39ce27488b3472fe3302ccde3e",
 		},
 		{
-			name:    "8250_legacy-domain-no-proofs",
-			rlp:     "0x06f85b01c007941111111111111111111111111111111111111111f2cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
-			sigHash: "0xafa279cff409f933fc1c7551c08bf7ec5f7cc35124f6d8ac62ccb7aa8578aa8d",
-			hash:    "0x4a9d8f6d79d68cce3718e08df2317e39e5422098d54fbd4faa4fa37102d415a0",
-			keyed:   false,
+			name:        "8141_variable-sighash",
+			rlp:         "0x06f8c701c007941111111111111111111111111111111111111111f89df8690380942222222222222222222222222222222222222222c4821f408080b84a2820000000000000000000000000000000000000000000000000000000000000000001010101010101010000000000000000000000000000000000000000000000000000000000000000cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
+			sigHash:     "0x400d1f686fd04dbf9e4546cb35c817845324005616f854214eb26812738bf9cf",
+			wideSigHash: "0x400d1f686fd04dbf9e4546cb35c817845324005616f854214eb26812738bf9cf6883e28fc7cb5582",
+			txHash:      "0x400d1f686fd04dbf9e4546cb35c817845324005616f854214eb26812738bf9cf",
+			fullHash:    "0x4e82442187959212ac75f1097c5573b9e44ed07338ba61b6a83cc3f6e7819a6d",
 		},
 		{
-			name:    "8250_single-key-empty-proof",
-			rlp:     "0x06f8c101c18080941111111111111111111111111111111111111111f896f85f0380942222222222222222222222222222222222222222c4821f408080b84000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
-			sigHash: "0xe7b84d0a615813ac5d4ca299b29082184f81ff739c44d4116268c90804ec3072",
-			hash:    "0x93a8ede615cb8a257722c3a3e6ce51e587c196d579e41c47c266acfa1b81a568",
-			keyed:   true,
+			name:        "8141_variable-32-40",
+			rlp:         "0x06f8c901c007941111111111111111111111111111111111111111f89ff86b0380942222222222222222222222222222222222222222c4821f408080b84c20280102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40414243444546474800fecf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
+			sigHash:     "0x969d565d9cebe2d400f83e48236622a126b23550e570bd21e932267535c5421c",
+			wideSigHash: "0x969d565d9cebe2d400f83e48236622a126b23550e570bd21e932267535c5421c28c5e7645b3cd6b1",
+			txHash:      "0x969d565d9cebe2d400f83e48236622a126b23550e570bd21e932267535c5421c",
+			fullHash:    "0x9bbe33d135e441346734f7976ccbdf3ea433b0bc7939d70e893001a8ed0f1d6b",
 		},
 		{
-			name:    "8250_mixed",
-			rlp:     "0x06f9016901e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fbf8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
-			sigHash: "0xdba43a21662fc237308f610926276f6a313618d62f8e91771ab378c99a56f71f",
-			hash:    "0xf6a5cd806474ccd1d4f5fb6566b46ea31b680efec35d79fe40dff3c300c22a04",
-			keyed:   true,
+			name:        "8141_variable-40-32",
+			rlp:         "0x06f8c901c007941111111111111111111111111111111111111111f89ff86b0380942222222222222222222222222222222222222222c4821f408080b84c28200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40414243444546474800fecf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
+			sigHash:     "0x6805870ed6740c9c6efd2ce1de927c9734d66df57778b01333efd2b8b36dc4a3",
+			wideSigHash: "0x6805870ed6740c9c6efd2ce1de927c9734d66df57778b01333efd2b8b36dc4a3fb9212d9b026b58b",
+			txHash:      "0x6805870ed6740c9c6efd2ce1de927c9734d66df57778b01333efd2b8b36dc4a3",
+			fullHash:    "0x9624e3e5a202d5bff7158ba535f353d12b98006214e04b9e3678d71c511b9d5a",
 		},
 		{
-			name:    "8250_different-keys",
-			rlp:     "0x06f9016801e27fa0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fbf8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
-			sigHash: "0xaa6822d1adedc822aa8c5fb1706453a7dd4a00adfe124a7a99fc26e334432f5f",
-			hash:    "0xcc140066d19204972879f30803018de3db9a32bf3f8ac9797b387924d5ad51f4",
-			keyed:   true,
+			name:        "8141_wide-40",
+			rlp:         "0x06f8c701c007941111111111111111111111111111111111111111f89df8690380942222222222222222222222222222222222222222c4821f408080b84a20280102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2000000000000000000000000000000000000000000000000000000000000000000000000000000000cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
+			sigHash:     "0xbad3ee67b2de3db81e082cdcb1b920a208704a489326aa68ff8eea02de03294d",
+			wideSigHash: "0xbad3ee67b2de3db81e082cdcb1b920a208704a489326aa68ff8eea02de03294d5a50c7cf4f41171e",
+			txHash:      "0xbad3ee67b2de3db81e082cdcb1b920a208704a489326aa68ff8eea02de03294d",
+			fullHash:    "0xaa2b4c704d65b6aa40172b082291a3f7942c2a4420279a4bf300d42eb3a38c9e",
+			resolvedClaims: []string{
+				"0x20280102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20bad3ee67b2de3db81e082cdcb1b920a208704a489326aa68ff8eea02de03294d5a50c7cf4f41171e",
+			},
 		},
 		{
-			name:    "8250_single-use",
-			rlp:     "0x06f9017101e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff88ffffffffffffffff941111111111111111111111111111111111111111f8fbf8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
-			sigHash: "0x5b95b059b4ecd19c25a7b518d8710c4dbe97ed6f37edd481c1f5d0e310385d03",
-			hash:    "0x3d75c49844df70b137336dabceb1d8f327f9eebf5bc541e199f12d0d3746e660",
-			keyed:   true,
+			name:        "8141_literal-40",
+			rlp:         "0x06f8c701c007941111111111111111111111111111111111111111f89df8690380942222222222222222222222222222222222222222c4821f408080b84a20280102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2000000000000000000000000000000000000000000000000000000000000000000000000000000001cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
+			sigHash:     "0x158926275a80677d2b24e602b05bdf56efd40752e2d007435c00f34b1dafe518",
+			wideSigHash: "0x158926275a80677d2b24e602b05bdf56efd40752e2d007435c00f34b1dafe518b75c28a55409a174",
+			txHash:      "0x158926275a80677d2b24e602b05bdf56efd40752e2d007435c00f34b1dafe518",
+			fullHash:    "0x6afd3ad470ad369cfd0c5da3e85c580062680018b617ee2e32623c4aa6e3fb36",
+			resolvedClaims: []string{
+				"0x20280102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2000000000000000000000000000000000000000000000000000000000000000000000000000000001",
+			},
 		},
 		{
-			name:    "8250_replace-sighash-proof",
-			rlp:     "0x06f9016901e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fbf8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000002f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
-			sigHash: "0xdba43a21662fc237308f610926276f6a313618d62f8e91771ab378c99a56f71f",
-			hash:    "0xdbc447e141e8c01afffb5ecf40e229b7ef5fb189dfc6d7ae863ac8a1b5a61c85",
-			keyed:   true,
+			name:        "8141_literal-41",
+			rlp:         "0x06f8c801c007941111111111111111111111111111111111111111f89ef86a0380942222222222222222222222222222222222222222c4821f408080b84b20290102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f200000000000000000000000000000000000000000000000000000000000000000000000000000000000cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
+			sigHash:     "0xdab5ea5e6e8d88be94ec7ca7011db99e76b0c1783581353585d457d047b745aa",
+			wideSigHash: "0xdab5ea5e6e8d88be94ec7ca7011db99e76b0c1783581353585d457d047b745aa41461a0f4c8833c3",
+			txHash:      "0xdab5ea5e6e8d88be94ec7ca7011db99e76b0c1783581353585d457d047b745aa",
+			fullHash:    "0xfbb9ddcd88850ca30c2b4d64f4a01479e6bebe691165bea260abd6c32c269bb7",
+			resolvedClaims: []string{
+				"0x20290102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f200000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+			},
 		},
 		{
-			name:    "8250_replace-explicit-proof",
-			rlp:     "0x06f9016901e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fbf8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8610380942222222222222222222222222222222222222222c4821f408080b842000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030001d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
-			sigHash: "0xdba43a21662fc237308f610926276f6a313618d62f8e91771ab378c99a56f71f",
-			hash:    "0x13aa1923fbce19ef8df470182b204bee8a14bdb0b4b9e14a42f44f18f269282d",
-			keyed:   true,
+			name:        "8141_mixed-stripped",
+			rlp:         "0x06f9014901c007941111111111111111111111111111111111111111f8fef8650340942222222222222222222222222222222222222222c4821f408080b84620200000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000002f8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+			sigHash:     "0x7838dee39c2d283c38d2c4dd2cc884ed8901f2e5d1d6b21aa98ffa4b8fb4ea10",
+			wideSigHash: "0x7838dee39c2d283c38d2c4dd2cc884ed8901f2e5d1d6b21aa98ffa4b8fb4ea102e991cfca6f763ff",
+			txHash:      "0x7838dee39c2d283c38d2c4dd2cc884ed8901f2e5d1d6b21aa98ffa4b8fb4ea10",
+			invalid:     true,
+		},
+		{
+			name:     "8141_elided-flag-set",
+			rlp:      "0x06f9014701c007941111111111111111111111111111111111111111f8fcf8630340942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+			fullHash: "0xf592df7468cd905f29fe21d71d9288994b162cc0712c1cc47e4e360a12152ba1",
+			invalid:  true,
+		},
+		{
+			name:        "8250_legacy-domain-no-proofs",
+			rlp:         "0x06f85b01c007941111111111111111111111111111111111111111f2cf010380c58301388080808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
+			sigHash:     "0xa6fc75ff8908789307deaad9f97335506b5f87088fa8ee5b8118c2cdab720530",
+			wideSigHash: "0xa6fc75ff8908789307deaad9f97335506b5f87088fa8ee5b8118c2cdab720530355992042c59d285",
+			txHash:      "0xa6fc75ff8908789307deaad9f97335506b5f87088fa8ee5b8118c2cdab720530",
+			fullHash:    "0xafa279cff409f933fc1c7551c08bf7ec5f7cc35124f6d8ac62ccb7aa8578aa8d",
+		},
+		{
+			name:        "8250_single-key-empty-proof",
+			rlp:         "0x06f8c301c18080941111111111111111111111111111111111111111f898f8610380942222222222222222222222222222222222222222c4821f408080b842202000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00c0",
+			sigHash:     "0x0005c671e44a31819f108bff3d01c91a32ea9e3f14e86814c9a1f2736aa1490d",
+			wideSigHash: "0x0005c671e44a31819f108bff3d01c91a32ea9e3f14e86814c9a1f2736aa1490defb6cf5999e1e263",
+			txHash:      "0x0005c671e44a31819f108bff3d01c91a32ea9e3f14e86814c9a1f2736aa1490d",
+			fullHash:    "0x21268bfd031ba1403657371aa53139b74cc0918fb5e52e38294597e9ed39411b",
+			keyed:       true,
+		},
+		{
+			name:        "8250_mixed",
+			rlp:         "0x06f9016d01e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fff8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+			sigHash:     "0x597197a7b24159cf78d066be88735fd107040ee8959624a622c324e6258f49cf",
+			wideSigHash: "0x597197a7b24159cf78d066be88735fd107040ee8959624a622c324e6258f49cfc333086893baecd4",
+			txHash:      "0x597197a7b24159cf78d066be88735fd107040ee8959624a622c324e6258f49cf",
+			fullHash:    "0x55976a53be9a0f4f566f8ff5a9397b63b6083b5ac8778d06c428127a05d56786",
+			keyed:       true,
+		},
+		{
+			name:        "8250_different-keys",
+			rlp:         "0x06f9016c01e27fa0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fff8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+			sigHash:     "0x590f4fbca6596a6b56e6ff08dde2775f289e87b1bc3e74b7f98c1f1ddb51a102",
+			wideSigHash: "0x590f4fbca6596a6b56e6ff08dde2775f289e87b1bc3e74b7f98c1f1ddb51a102803690daf649de2e",
+			txHash:      "0x590f4fbca6596a6b56e6ff08dde2775f289e87b1bc3e74b7f98c1f1ddb51a102",
+			fullHash:    "0xdea4d78476b2f9034928995d43c9b1bfca728bea5dbe4a9b8beb4701b300357a",
+			keyed:       true,
+		},
+		{
+			name:        "8250_single-use",
+			rlp:         "0x06f9017501e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff88ffffffffffffffff941111111111111111111111111111111111111111f8fff8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+			sigHash:     "0x1398342d2fb5853df27d950db8e124c22b3ab5d86eddf4d0b510cbe5367b1eb0",
+			wideSigHash: "0x1398342d2fb5853df27d950db8e124c22b3ab5d86eddf4d0b510cbe5367b1eb04981ae0e664d95c7",
+			txHash:      "0x1398342d2fb5853df27d950db8e124c22b3ab5d86eddf4d0b510cbe5367b1eb0",
+			fullHash:    "0xab61ed1939f44473a89bac44204b770d57c1be191573467b8b295d9fd1c2ae3e",
+			keyed:       true,
+		},
+		{
+			name:        "8250_replace-sighash-proof",
+			rlp:         "0x06f9016d01e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fff8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000002f8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+			sigHash:     "0x597197a7b24159cf78d066be88735fd107040ee8959624a622c324e6258f49cf",
+			wideSigHash: "0x597197a7b24159cf78d066be88735fd107040ee8959624a622c324e6258f49cfc333086893baecd4",
+			txHash:      "0x597197a7b24159cf78d066be88735fd107040ee8959624a622c324e6258f49cf",
+			fullHash:    "0x00e103805860dfd85decd7b73ef9890dd14d1b74f664bdb8df2ec336bdb5c375",
+			keyed:       true,
+		},
+		{
+			name:        "8250_replace-explicit-proof",
+			rlp:         "0x06f9016d01e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fff8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030001d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+			sigHash:     "0x597197a7b24159cf78d066be88735fd107040ee8959624a622c324e6258f49cf",
+			wideSigHash: "0x597197a7b24159cf78d066be88735fd107040ee8959624a622c324e6258f49cfc333086893baecd4",
+			txHash:      "0x597197a7b24159cf78d066be88735fd107040ee8959624a622c324e6258f49cf",
+			fullHash:    "0xfadafdfffba7827f7b3a6601530cc620f49d36c7b8be9de21a48501fbe63a621",
+			keyed:       true,
+		},
+		{
+			name:        "8250_mixed-stripped",
+			rlp:         "0x06f9017001e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f90101f8650340942222222222222222222222222222222222222222c4821f408080b84620200000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000002f8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+			sigHash:     "0x597197a7b24159cf78d066be88735fd107040ee8959624a622c324e6258f49cf",
+			wideSigHash: "0x597197a7b24159cf78d066be88735fd107040ee8959624a622c324e6258f49cfc333086893baecd4",
+			txHash:      "0x597197a7b24159cf78d066be88735fd107040ee8959624a622c324e6258f49cf",
+			keyed:       true,
+			invalid:     true,
+		},
+		{
+			name:     "8250_elided-flag-set",
+			rlp:      "0x06f9016d01e38180a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff80941111111111111111111111111111111111111111f8fff8630340942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000001f8630380942222222222222222222222222222222222222222c4821f408080b8442020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000030002d2010380c88301388083030d40808412345678e10280943333333333333333333333333333333333333333c48275308080830080ffce880de0b6b3a7640000843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014",
+			fullHash: "0xe6de72de0e5ebedcc5760a31f0c91edc916c38d0c10e9ac2da7ba17ee11d59c9",
+			keyed:    true,
+			invalid:  true,
 		},
 	}
 
@@ -509,7 +526,12 @@ func TestOfficialHashVectors(t *testing.T) {
 				t.Fatalf("revision: HasKeyedNonces=%v, want %v", inner.HasKeyedNonces(), v.keyed)
 			}
 
-			if err := inner.ValidatePayload(); err != nil {
+			err := inner.ValidatePayload()
+			if v.invalid {
+				if err == nil {
+					t.Errorf("ValidatePayload accepted invalid vector %s", v.name)
+				}
+			} else if err != nil {
 				t.Errorf("ValidatePayload: %v", err)
 			}
 
@@ -522,17 +544,46 @@ func TestOfficialHashVectors(t *testing.T) {
 				t.Fatalf("re-encoding differs")
 			}
 
-			sigHash, err := inner.SigHash()
-			if err != nil {
-				t.Fatal(err)
+			if v.sigHash != "" {
+				sigHash, err := inner.SigHash()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if sigHash.Hex() != v.sigHash {
+					t.Errorf("signature hash %s, want %s", sigHash.Hex(), v.sigHash)
+				}
 			}
 
-			if sigHash.Hex() != v.sigHash {
-				t.Errorf("signature hash %s, want %s", sigHash.Hex(), v.sigHash)
+			var wideSigHash [40]byte
+			if v.wideSigHash != "" {
+				wideSigHash, err = inner.SigHash40()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if got := "0x" + hex.EncodeToString(wideSigHash[:]); got != v.wideSigHash {
+					t.Errorf("wide signature hash %s, want %s", got, v.wideSigHash)
+				}
 			}
 
-			if tx.Hash().Hex() != v.hash {
-				t.Errorf("hash %s, want %s", tx.Hash().Hex(), v.hash)
+			if v.txHash != "" && tx.Hash().Hex() != v.txHash {
+				t.Errorf("tx hash %s, want %s", tx.Hash().Hex(), v.txHash)
+			}
+
+			if v.fullHash != "" && inner.FullHash().Hex() != v.fullHash {
+				t.Errorf("full hash %s, want %s", inner.FullHash().Hex(), v.fullHash)
+			}
+
+			for i, wantClaim := range v.resolvedClaims {
+				gotClaim, ok := ResolveProofClaim(inner.Frames[i].Data, wideSigHash)
+				if !ok {
+					t.Fatalf("frame %d: ResolveProofClaim failed", i)
+				}
+
+				if hexutil.Encode(gotClaim) != wantClaim {
+					t.Errorf("frame %d resolved claim %s, want %s", i, hexutil.Encode(gotClaim), wantClaim)
+				}
 			}
 		})
 	}
