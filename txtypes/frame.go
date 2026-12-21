@@ -148,7 +148,8 @@ func (e FrameExtensions) String() string {
 	}
 }
 
-// Frame flags. Bits 0-1 are the approval scope, bit 2 marks an atomic batch.
+// Frame flags. Bits 0-1 are the approval scope, bit 2 marks an atomic batch, and
+// bit 6 marks an elided proof frame in the signature-hash preimage (EIPs#12882).
 const (
 	ApproveNone                = 0x0
 	ApprovePayment             = 0x1
@@ -156,6 +157,7 @@ const (
 	ApproveExecutionAndPayment = 0x3
 	ApproveScopeMask           = 0x3
 	AtomicBatchFlag            = 0x4
+	ElidedFlag                 = 0x40
 	FrameFlagsMask             = 0x7
 )
 
@@ -699,8 +701,9 @@ func DecodeFrameTxWithExtensions(b []byte, ext FrameExtensions) (*Transaction, e
 // SigHash40 returns the canonical 40-byte (320-bit) SHAKE256 signature hash:
 // shake256(0x06 || rlp(elided_tx), 40).
 //
-// Each leading PROOF frame's data is replaced by [claim, len(proof)]. An unset max_fee
-// is filled from the per-gas caps the same way signing will derive it.
+// Each PROOF frame without ElidedFlag has ElidedFlag (0x40) set and its data replaced
+// by claim || uint32be(len(proof)) (EIPs#12882). An unset max_fee is filled from the
+// per-gas caps the same way signing will derive it.
 func (tx *FrameTx) SigHash40() ([40]byte, error) {
 	hashed := tx
 

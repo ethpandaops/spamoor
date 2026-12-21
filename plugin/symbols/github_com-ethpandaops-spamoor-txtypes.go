@@ -42,6 +42,7 @@ func init() {
 		"DependencyTripleBytes":       reflect.ValueOf(constant.MakeFromLiteral("96", token.INT, 0)),
 		"DeployFrame":                 reflect.ValueOf(txtypes.DeployFrame),
 		"DynamicFeeTxType":            reflect.ValueOf(constant.MakeFromLiteral("2", token.INT, 0)),
+		"ElidedFlag":                  reflect.ValueOf(constant.MakeFromLiteral("64", token.INT, 0)),
 		"EncodeDependencies":          reflect.ValueOf(txtypes.EncodeDependencies),
 		"EntryPoint":                  reflect.ValueOf(&txtypes.EntryPoint).Elem(),
 		"ErrInvalidFrameTx":           reflect.ValueOf(&txtypes.ErrInvalidFrameTx).Elem(),

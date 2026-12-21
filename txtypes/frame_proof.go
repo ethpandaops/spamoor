@@ -3,6 +3,7 @@ package txtypes
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
@@ -240,14 +241,15 @@ func (tx *FrameTx) ProofCount() int {
 	return count
 }
 
-// elidedFrames returns the frames as the canonical signature hash includes them: each
-// proof frame's data becomes [claim, len(proof)], where claim includes both length bytes.
-// The other fields keep the encoding of Frame.
-func (tx *FrameTx) elidedFrames() []any {
-	frames := make([]any, len(tx.Frames))
+// elidedFrames returns the frames as the canonical signature hash includes them
+// (EIPs#12882): each PROOF frame without ElidedFlag sets ElidedFlag (0x40) and replaces
+// its data with claim || uint32be(len(proof)), keeping data an RLP byte string. A proof
+// frame that already has ElidedFlag set is hashed unchanged.
+func (tx *FrameTx) elidedFrames() []*Frame {
+	frames := make([]*Frame, len(tx.Frames))
 
 	for i, frame := range tx.Frames {
-		if !frame.IsProof() {
+		if !frame.IsProof() || frame.Flags&ElidedFlag != 0 {
 			frames[i] = frame
 
 			continue
@@ -260,20 +262,15 @@ func (tx *FrameTx) elidedFrames() []any {
 			continue
 		}
 
-		claim, proof := frame.Data[:end], frame.Data[end:]
-		data := []any{claim, uint64(len(proof))}
+		proofLen := len(frame.Data) - end
+		elidedData := make([]byte, end+4)
+		copy(elidedData, frame.Data[:end])
+		binary.BigEndian.PutUint32(elidedData[end:], uint32(proofLen))
 
-		var target any = []byte{}
-		if frame.Target != nil {
-			target = *frame.Target
-		}
-
-		value := frame.Value
-		if value == nil {
-			value = new(uint256.Int)
-		}
-
-		frames[i] = []any{frame.Mode, frame.Flags, target, frame.Limits, value, data}
+		elided := *frame
+		elided.Flags |= ElidedFlag
+		elided.Data = elidedData
+		frames[i] = &elided
 	}
 
 	return frames
