@@ -22,7 +22,7 @@ import (
 const (
 	FrameTxType = 0x06
 
-	FrameTxIntrinsicCost     = 9000 // EIPs#12966
+	FrameTxIntrinsicCost     = 12000 // EIP-2780 TX_BASE_COST, tests-hegota-devnet@v1.0.0
 	FrameTxPerFrameCost      = 475
 	SignatureFloorGasPerByte = 48 // EIPs#12973: protocol-verifier signature floor
 	MaxFrames                = 64
@@ -51,9 +51,11 @@ const (
 	StandardTokenCost        = 4                          // EIP-7976
 	TotalCostFloorPerToken   = 16                         // EIP-7976
 	FloorGasPerByte          = TotalCostFloorPerToken * 4 // 64, EIP-7976 / EIP-8141@4ac9c0fd
-	SetDelegateDataLength    = 24                         // selector (4) || delegate (20), EIP-8141 / EIP-7851
-	SetKeyMinDataLength      = 56                         // selector (4) || verifier (20) || key (32..64), EIPs#12975
-	SetKeyMaxDataLength      = 88                         // selector (4) || verifier (20) || key (32..64), EIPs#12975
+	SetDelegateSelector      = 0x00                       // default-code set-delegate operation, EIP-8141 / EIP-7851
+	SetDelegateDataLength    = 21                         // selector (1) || delegate (20), EIP-8141 / EIP-7851
+	SetKeySelector           = 0x01                       // default-code set-key operation, EIPs#12975
+	SetKeyMinDataLength      = 53                         // selector (1) || verifier (20) || key (32..64), EIPs#12975
+	SetKeyMaxDataLength      = 85                         // selector (1) || verifier (20) || key (32..64), EIPs#12975
 	SetSelfDelegateAccessGas = 100                        // WARM_ACCESS, EIP-7851
 	SetSelfDelegateWriteGas  = 9_000                      // ACCOUNT_WRITE, EIP-7851
 	StateBytesPerAuthBase    = 23                         // delegation indicator state bytes, EIP-8037
@@ -76,17 +78,9 @@ var (
 	// RecentRootAddress stores the recent roots of EIP-8272.
 	RecentRootAddress = common.HexToAddress("0x8272D9679689Ea2f307140CdF9002D27dC00Ffff")
 
-	// SetDelegateSelector is the 4-byte prefix triggering EIP-8141's default-code
-	// set-delegate operation (EIP-7851, EIPs#12853).
-	SetDelegateSelector = [4]byte{0xca, 0x5e, 0xb5, 0xe1}
-
 	// DefaultAccount is the reserved address standing for EIP-8141's native default code
 	// (EIPs#12975, provisional devnet assignment).
 	DefaultAccount = common.HexToAddress("0x8141")
-
-	// SetKeySelector is keccak256("setKey(address,bytes)")[:4], triggering EIP-8141's
-	// default-code set-key operation (EIPs#12975).
-	SetKeySelector = [4]byte{0x32, 0x7e, 0xf5, 0x92}
 
 	// KeySlot is the ERC-7201 storage location of the eip8141.key namespace where a
 	// keyed default account stores verifier || len(key) || key (EIPs#12975).

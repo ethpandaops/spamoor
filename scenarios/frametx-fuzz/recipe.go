@@ -496,10 +496,8 @@ func drawBodyFrame(rng *utils.DeterministicRNG, opts DrawOptions) BodyFrame {
 		frame.Budget = BudgetStarved
 	}
 
-	if frame.Kind == KindProbe && opts.Axes.enabled(axisFailures) && scriptDraw < 0.12 {
+	if frame.Kind == KindProbe && opts.Axes.enabled(axisFailures) && scriptDraw < 0.15 {
 		frame.Script = ScriptRevert
-	} else if frame.Kind == KindProbe && opts.Axes.enabled(axisFailures) && scriptDraw < 0.18 {
-		frame.Script = ScriptSelfDestruct
 	} else if frame.Kind == KindProbe {
 		switch {
 		case scriptDraw < 0.45:
@@ -507,6 +505,8 @@ func drawBodyFrame(rng *utils.DeterministicRNG, opts DrawOptions) BodyFrame {
 		case scriptDraw < 0.60:
 			frame.Script = ScriptStore
 			frame.StateGas = true
+		case scriptDraw < 0.66:
+			frame.Script = ScriptSelfDestruct
 		}
 	}
 

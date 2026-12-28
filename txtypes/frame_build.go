@@ -171,12 +171,12 @@ func (f *Frame) WithAtomicBatch() *Frame {
 }
 
 // SetDelegateFrame builds a SENDER frame targeting tx.sender with EIP-8141's
-// default-code set-delegate calldata: SetDelegateSelector (0xca5eb5e1) || delegate
-// (20 bytes, 24 bytes total). An account without code executes this to write an
+// default-code set-delegate data: SetDelegateSelector (0x00) || delegate
+// (20 bytes, 21 bytes total). An account without code executes this to write an
 // EIP-7851 ECDSA-disabled delegation indicator (0xef0101 || delegate).
 func SetDelegateFrame(delegate common.Address, limits FrameLimits) *Frame {
 	data := make([]byte, 0, SetDelegateDataLength)
-	data = append(data, SetDelegateSelector[:]...)
+	data = append(data, SetDelegateSelector)
 	data = append(data, delegate.Bytes()...)
 
 	return &Frame{
@@ -190,12 +190,12 @@ func SetDelegateFrame(delegate common.Address, limits FrameLimits) *Frame {
 }
 
 // SetKeyFrame builds a SENDER frame targeting tx.sender with EIP-8141's default-code
-// set-key calldata (EIPs#12975): SetKeySelector (0x327ef592) || verifier (20 bytes) ||
+// set-key data (EIPs#12975): SetKeySelector (0x01) || verifier (20 bytes) ||
 // key (32..64 bytes). An account on the default code executes this to store a verifier
 // and key at KeySlot and transition to 0xef0101 || DefaultAccount.
 func SetKeyFrame(verifier common.Address, key []byte, limits FrameLimits) *Frame {
-	data := make([]byte, 0, len(SetKeySelector)+common.AddressLength+len(key))
-	data = append(data, SetKeySelector[:]...)
+	data := make([]byte, 0, 1+common.AddressLength+len(key))
+	data = append(data, SetKeySelector)
 	data = append(data, verifier.Bytes()...)
 	data = append(data, key...)
 

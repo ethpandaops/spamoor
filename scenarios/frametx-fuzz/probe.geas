@@ -395,7 +395,7 @@ op_read_eventdata:
 	push @next
 	jump
 
-;;; 0x13 SELFDESTRUCT(beneficiary): exercises EIP-8141's SELFDESTRUCT ban in frames (EIPs#12946)
+;;; 0x13 SELFDESTRUCT(beneficiary): exercises SELFDESTRUCT (EIP-4758) inside a frame
 op_selfdestruct:
 	pop
 	push 32

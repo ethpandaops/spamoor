@@ -234,8 +234,8 @@ func TestFrameIntrinsicGas(t *testing.T) {
 		},
 	)
 
-	// 9000 base (EIPs#12966) + 4*475 per frame.
-	want := uint64(9_000 + 4*475)
+	// 12000 base + 4*475 per frame.
+	want := uint64(12_000 + 4*475)
 	// Protocol proof frame data: weighted claim (66 bytes) + flat all-non-zero proof (65 bytes).
 	want += StandardTokenCost * (weightedTokens(proofFrame.Data[:Secp256k1ClaimLength]) + floorTokens(proofFrame.Data[Secp256k1ClaimLength:]))
 	// Contract proof frame data: weighted claim (66 bytes) + flat all-non-zero proof (3 bytes).
@@ -261,7 +261,7 @@ func TestFrameIntrinsicGas(t *testing.T) {
 	}
 
 	sigBytes := uint64(Secp256k1ProofLength)
-	wantFloor := uint64(9_000) + FloorGasPerByte*(totalFrameBytes-sigBytes) + SignatureFloorGasPerByte*sigBytes
+	wantFloor := uint64(FrameTxIntrinsicCost) + FloorGasPerByte*(totalFrameBytes-sigBytes) + SignatureFloorGasPerByte*sigBytes
 
 	if got := tx.CalldataFloorGas(); got != wantFloor {
 		t.Fatalf("calldata floor gas = %d, want %d", got, wantFloor)
@@ -1429,7 +1429,7 @@ func TestFrameJSONStateLimitSpellings(t *testing.T) {
 }
 
 // TestSetDelegateFrame checks EIP-8141's default-code set-delegate frame builder
-// (EIPs#12853, 3e077bf4): SENDER frame targeting tx.sender with 0xca5eb5e1 || delegate.
+// (EIPs#12975): SENDER frame targeting tx.sender with 0x00 || delegate.
 func TestSetDelegateFrame(t *testing.T) {
 	delegate := common.HexToAddress("0x00000000000000000000000000000000000a11ce")
 	limits := FrameLimits{
@@ -1446,17 +1446,17 @@ func TestSetDelegateFrame(t *testing.T) {
 		t.Fatalf("data length = %d, want %d", len(frame.Data), SetDelegateDataLength)
 	}
 
-	if !bytes.Equal(frame.Data[:4], SetDelegateSelector[:]) {
-		t.Fatalf("selector = %x, want %x", frame.Data[:4], SetDelegateSelector)
+	if frame.Data[0] != SetDelegateSelector {
+		t.Fatalf("selector = %x, want %x", frame.Data[0], SetDelegateSelector)
 	}
 
-	if !bytes.Equal(frame.Data[4:], delegate.Bytes()) {
-		t.Fatalf("delegate = %x, want %x", frame.Data[4:], delegate.Bytes())
+	if !bytes.Equal(frame.Data[1:], delegate.Bytes()) {
+		t.Fatalf("delegate = %x, want %x", frame.Data[1:], delegate.Bytes())
 	}
 }
 
 // TestSetKeyFrame checks EIP-8141's default-code set-key frame builder (EIPs#12975):
-// SENDER frame targeting tx.sender with 0x327ef592 || verifier || key (32..64 bytes).
+// SENDER frame targeting tx.sender with 0x01 || verifier || key (32..64 bytes).
 func TestSetKeyFrame(t *testing.T) {
 	key40 := bytes.Repeat([]byte{0xab}, LeanSphincsPublicKeyLength)
 	limits := FrameLimits{
@@ -1469,19 +1469,19 @@ func TestSetKeyFrame(t *testing.T) {
 		t.Fatalf("unexpected frame header: mode=%d flags=%d target=%v", frame.Mode, frame.Flags, frame.Target)
 	}
 
-	if got, want := len(frame.Data), 4+20+len(key40); got != want {
+	if got, want := len(frame.Data), 1+20+len(key40); got != want {
 		t.Fatalf("data length = %d, want %d", got, want)
 	}
 
-	if !bytes.Equal(frame.Data[:4], SetKeySelector[:]) {
-		t.Fatalf("selector = %x, want %x", frame.Data[:4], SetKeySelector)
+	if frame.Data[0] != SetKeySelector {
+		t.Fatalf("selector = %x, want %x", frame.Data[0], SetKeySelector)
 	}
 
-	if !bytes.Equal(frame.Data[4:24], LeanSphincsVerifier.Bytes()) {
-		t.Fatalf("verifier = %x, want %x", frame.Data[4:24], LeanSphincsVerifier)
+	if !bytes.Equal(frame.Data[1:21], LeanSphincsVerifier.Bytes()) {
+		t.Fatalf("verifier = %x, want %x", frame.Data[1:21], LeanSphincsVerifier)
 	}
 
-	if !bytes.Equal(frame.Data[24:], key40) {
-		t.Fatalf("key = %x, want %x", frame.Data[24:], key40)
+	if !bytes.Equal(frame.Data[21:], key40) {
+		t.Fatalf("key = %x, want %x", frame.Data[21:], key40)
 	}
 }

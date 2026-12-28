@@ -345,8 +345,8 @@ func (s *ProbeScript) ReadSLoad(slot common.Hash) *ProbeScript {
 	})
 }
 
-// SelfDestruct executes SELFDESTRUCT (0xff), which EIP-8141 (EIPs#12946) reverts inside
-// any frame transaction call frame with empty return data.
+// SelfDestruct executes SELFDESTRUCT (0xff), which follows EIP-4758 inside a frame
+// transaction: the balance moves to the beneficiary and the call ends successfully.
 func (s *ProbeScript) SelfDestruct(beneficiary common.Address) *ProbeScript {
 	return s.add(record{
 		op:      opSelfDestruct,
