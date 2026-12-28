@@ -30,7 +30,7 @@ type ScenarioOptions struct {
 	MaxReplacements             uint64                   `yaml:"max_replacements"`
 	Rebroadcast                 uint64                   `yaml:"rebroadcast"`
 	BaseFee                     float64                  `yaml:"base_fee"`
-	TipFee                      float64                  `yaml:"base_fee"`
+	TipFee                      float64                  `yaml:"tip_fee"`
 	BaseFeeWei                  string                   `yaml:"base_fee_wei"`
 	TipFeeWei                   string                   `yaml:"tip_fee_wei"`
 	BlobFee                     float64                  `yaml:"blob_fee"`
