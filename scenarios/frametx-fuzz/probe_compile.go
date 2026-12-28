@@ -2,7 +2,7 @@
 // extension EIPs introduce, together with the deploy-and-use lifecycle around it.
 //
 // A generator that only sends frames at plain wallet addresses never executes a single
-// one of the new instructions, and three of the four recognized validation prefixes
+// one of the new instructions, and three of the four validation prefixes drawn
 // need a contract to play the sender or the paymaster.
 package frametxfuzz
 

@@ -63,10 +63,11 @@ type Recipe struct {
 	Invalid string `json:"invalid,omitempty"`
 }
 
-// PrefixShape is one of the validation prefixes the public mempool recognizes.
+// PrefixShape is the shape of a transaction's validation prefix. The public mempool
+// admits only the self-paying shapes, so a sponsored one shows up as a refusal there.
 type PrefixShape string
 
-// The recognized prefixes, including the two deploy-led shapes that create the sender's
+// The drawn prefixes, including the two deploy-led shapes that create the sender's
 // account in the transaction that uses it. Their senders are keyless, like any contract
 // sender, so the pool tracks them by hash rather than through a wallet.
 const (

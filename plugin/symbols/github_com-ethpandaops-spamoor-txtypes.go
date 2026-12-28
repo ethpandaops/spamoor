@@ -188,6 +188,7 @@ func init() {
 		"StateBytesPerStorageSet":     reflect.ValueOf(constant.MakeFromLiteral("64", token.INT, 0)),
 		"TotalCostFloorPerToken":      reflect.ValueOf(constant.MakeFromLiteral("16", token.INT, 0)),
 		"TxMaxGasLimit":               reflect.ValueOf(constant.MakeFromLiteral("16777216", token.INT, 0)),
+		"TxMaxTotalGasLimit":          reflect.ValueOf(constant.MakeFromLiteral("4294967295", token.INT, 0)),
 		"TxValueCost":                 reflect.ValueOf(constant.MakeFromLiteral("6000", token.INT, 0)),
 		"UnmarshalJSONTx":             reflect.ValueOf(txtypes.UnmarshalJSONTx),
 		"UserOpFrame":                 reflect.ValueOf(txtypes.UserOpFrame),

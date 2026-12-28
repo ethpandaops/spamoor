@@ -3,6 +3,7 @@ package txtypes
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -408,7 +409,39 @@ func TestFrameValidatePayload(t *testing.T) {
 	}
 }
 
-// TestFrameMempoolPrefix checks the four recognized validation prefixes and the
+// TestFrameStaticCaps checks the 128-bit fee fields and the EIP-8037 total gas cap.
+func TestFrameStaticCaps(t *testing.T) {
+	sender := common.HexToAddress("0xaaaa000000000000000000000000000000000001")
+	tooWide := new(uint256.Int).Lsh(uint256.NewInt(1), 128)
+
+	newTx := func(fees FrameFees, stateGas uint64) *FrameTx {
+		return NewFrameTx(testChainID, sender, 0, fees, []*Frame{
+			Secp256k1ProofFrame(sender),
+			SelfVerifyFrame(FrameLimits{Execution: 5_000}),
+			UserOpFrame(&testTarget, nil, nil, FrameLimits{Execution: 30_000, State: stateGas}),
+		})
+	}
+
+	okFees := FrameFees{MaxFee: uint256.NewInt(1e18), GasTipCap: uint256.NewInt(1e9)}
+
+	if err := newTx(okFees, TxMaxTotalGasLimit/2).ValidatePayload(); err != nil {
+		t.Fatalf("payload should be valid: %v", err)
+	}
+
+	for name, tx := range map[string]*FrameTx{
+		"max_fee over 128 bits":      newTx(FrameFees{MaxFee: tooWide, GasTipCap: uint256.NewInt(1e9)}, 0),
+		"priority fee over 128 bits": newTx(FrameFees{MaxFee: uint256.NewInt(1e18), GasTipCap: tooWide}, 0),
+		"total gas over the cap":     newTx(okFees, TxMaxTotalGasLimit),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := tx.ValidatePayload(); !errors.Is(err, ErrInvalidFrameTx) {
+				t.Fatalf("got %v, want %v", err, ErrInvalidFrameTx)
+			}
+		})
+	}
+}
+
+// TestFrameMempoolPrefix checks the recognized validation prefixes and the
 // verification gas caps.
 func TestFrameMempoolPrefix(t *testing.T) {
 	key, err := crypto.GenerateKey()
@@ -445,13 +478,6 @@ func TestFrameMempoolPrefix(t *testing.T) {
 		{"deploy then self relay", newTx(
 			DeployFrame(factory, []byte{0x01}, FrameLimits{Execution: 20_000}),
 			SelfVerifyFrame(verifyLimits), userOp())},
-		{"canonical paymaster", newTx(
-			OnlyVerifyFrame(verifyLimits),
-			PayFrame(paymaster, nil, verifyLimits), userOp())},
-		{"deploy then paymaster", newTx(
-			DeployFrame(factory, []byte{0x01}, FrameLimits{Execution: 20_000}),
-			OnlyVerifyFrame(verifyLimits),
-			PayFrame(paymaster, nil, verifyLimits), userOp())},
 		{"expiry then self relay", newTx(
 			ExpiryFrame(1<<40, 5_000),
 			SelfVerifyFrame(verifyLimits), userOp())},
@@ -478,6 +504,16 @@ func TestFrameMempoolPrefix(t *testing.T) {
 	}{
 		{"no payment approval", newTx(OnlyVerifyFrame(verifyLimits), userOp())},
 		{"pay without only_verify", newTx(PayFrame(paymaster, nil, verifyLimits), userOp())},
+		{"paymaster", newTx(
+			OnlyVerifyFrame(verifyLimits),
+			PayFrame(paymaster, nil, verifyLimits), userOp())},
+		{"deploy then paymaster", newTx(
+			DeployFrame(factory, []byte{0x01}, FrameLimits{Execution: 20_000}),
+			OnlyVerifyFrame(verifyLimits),
+			PayFrame(paymaster, nil, verifyLimits), userOp())},
+		{"contract verifier proof", newTx(
+			ProofFrame(factory, bytes.Repeat([]byte{0x01}, 32), make([]byte, 32), []byte{0x02}, 5_000),
+			SelfVerifyFrame(verifyLimits), userOp())},
 		{"deploy after verify", newTx(
 			SelfVerifyFrame(verifyLimits),
 			DeployFrame(factory, nil, FrameLimits{Execution: 20_000}),

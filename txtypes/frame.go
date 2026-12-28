@@ -44,6 +44,7 @@ const (
 // Constants defined by the EIPs frame transactions build on.
 const (
 	TxMaxGasLimit            = 16_777_216                 // EIP-7825
+	TxMaxTotalGasLimit       = 1<<32 - 1                  // EIP-8037
 	TxValueCost              = 6_000                      // EIP-2780
 	CostPerStateByte         = 1_530                      // EIP-8037
 	StateBytesPerNewAccount  = 120                        // EIP-8037

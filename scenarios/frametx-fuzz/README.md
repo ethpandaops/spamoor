@@ -162,6 +162,11 @@ Both payers are drawn:
 > moment and the run reports it as a refusal under `prefix:deploy+only_verify+pay`. The
 > self-paying shape is unaffected.
 
+> On hegota-devnet-1 the public mempool admits only a sender that approves execution and
+> payment in one frame, so both sponsored shapes (`only_verify+pay` and
+> `deploy+only_verify+pay`) are refused at admission and reported as refusals. `--axes` can
+> lower or drop the `prefix` axis to spend fewer transactions on them.
+
 ## Invalid combinations
 
 Malformed transactions are drawn from the same stream as well-formed ones rather than living in a
