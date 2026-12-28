@@ -68,8 +68,13 @@ func frameOpcodeDefinitions(rng *utils.DeterministicRNG) []*evmfuzz.OpcodeInfo {
 			Name: "HASCLAIM", Opcode: opcodeHasClaim, StackInput: 0, StackOutput: 1, GasCost: 100,
 			Probability: 1.0,
 			Template: func() []byte {
-				// Deepest first: msg, key, verifier on top.
-				return concat(push1(byte(rng.Intn(4))), push1(byte(rng.Intn(4))), push1(byte(rng.Intn(4))),
+				// Deepest first: length (66..81 or out-of-range), offset, verifier on top.
+				claimLen := byte(66 + rng.Intn(16))
+				if rng.Intn(4) == 0 {
+					claimLen = byte(rng.Intn(66))
+				}
+
+				return concat(push1(claimLen), push1(byte(rng.Intn(32))), push1(byte(rng.Intn(4))),
 					[]byte{opcodeHasClaim})
 			},
 		},

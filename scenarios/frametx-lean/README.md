@@ -1,16 +1,17 @@
 # Post-Quantum Frame Transactions (`frametx-lean`)
 
 Send [EIP-8141](https://eips.ethereum.org/EIPS/eip-8141) frame transactions from accounts that
-authenticate with **leanSPHINCS**, the post-quantum signature scheme the protocol verifies itself.
+authenticate with 160-bit **leanSPHINCS**, the post-quantum signature scheme the protocol verifies
+natively.
 
-Every transaction leads with a `PROOF` frame for the `LEANSPHINCS_VERIFIER` (`0x81a3`, 21,200 gas;
-21,300 with entry access) that carries `keccak256(pk)`, a zero message word standing for the
-signature hash, the 36-byte public key, and a 5,646-byte leanSPHINCS signature (5,746 bytes total).
-The account's `VERIFY` frame never sees the signature: it asks `HASCLAIM` whether that claim was
-proven for the key hash it stores in slot 0, and approves.
+Every transaction leads with a `PROOF` frame for `LEANSPHINCS_VERIFIER` (`0x81a3`, 23,500 gas;
+23,600 with entry access) carrying the 40-byte public key, 40 zero bytes standing for the wide
+`SHAKE256/320` signature hash, and the 6,772-byte leanSPHINCS signature (6,854 bytes total). The
+account's `VERIFY` frame never sees the signature: it assembles the 82-byte claim from slots 0 and
+1, asks `HASCLAIM` whether that claim was proven, and approves.
 
 ```
-frame 0  PROOF   target=0x81a3   data = keccak256(pk) || bytes32(0) || pk[36] || sig[5646]
+frame 0  PROOF   target=0x81a3   data = 0x2828 || pk[40] || bytes40(0) || sig[6772]
 frame 1  VERIFY  target=account  self_verify
 frame 2… SENDER                  the frames of the selected shape
 ```
@@ -32,11 +33,12 @@ code ([`account.geas`](account.geas)):
 
 | Mode | How | What it exercises |
 |---|---|---|
-| `deploy` (default) | CREATE2 with initcode that stores the key and returns the account code | EIP-8141 only |
-| `migrate` | An EOA delegates to a migrator with EIP-7702 and calls itself; the migrator stores `keccak256(pk)` and terminates with `SETSELFDELEGATE` (`0xa7`, 100 + 9,000 gas, `EIPs#12853`) to write `0xef0101 \|\| template` | EIP-7851 migration of an EOA to a post-quantum account |
+| `deploy` (default) | CREATE2 with initcode that stores the 40-byte key across slots 0 and 1 and returns the account code | EIP-8141 only |
+| `migrate` | An EOA delegates to a migrator with EIP-7702 and calls itself; the migrator stores slots 0 and 1 and terminates with `SETSELFDELEGATE` (`0xa7`, 100 + 9,000 gas) to write `0xef0101 \|\| template` | EIP-7851 migration of an EOA to a post-quantum account |
+| `initcode` | CREATE2 with initcode that stores slots 0 and 1 and terminates with `SETSELFDELEGATE` (`0xa7`, 100 gas in initcode, `EIPs#12947`) to deposit the 23-byte `0xef0101 \|\| template` indicator directly | EIP-7851 counterfactual post-quantum deployment |
 
 A migrated EOA is derived from its owner wallet and is not one of the pool's wallets: once
-`SETSELFDELEGATE` transitions its code to `0xef0101 \|\| template`, its ECDSA key can no longer
+`SETSELFDELEGATE` transitions its code to `0xef0101 || template`, its ECDSA key can no longer
 send transactions.
 
 The owner wallet funds its account with `--account-fund` ETH and tops it up when it drops below
@@ -47,9 +49,10 @@ account for the next run with the same wallets.
 
 ## Cost
 
-The calldata floor prices every frame byte at 64 gas per byte, so every transaction accounts for
-about 385,000 gas whatever its frames do, and costs accordingly. Signing takes tens of milliseconds
-per transaction, and deriving a key takes a moment once per account at startup.
+Under `EIPs#12973`, the floor prices the 6,772-byte protocol-verifier signature at 48 gas/byte and
+the remaining frame bytes (including the 82-byte claim) at 64 gas/byte, so every transaction
+accounts for roughly 345,000 gas whatever its frames do, and costs accordingly. Signing takes tens
+of milliseconds per transaction, and deriving a key takes a moment once per account at startup.
 
 An account has one transaction in flight at a time, so the wallet count bounds the transactions per
 block.
@@ -66,7 +69,7 @@ block.
 - `--max-pending` - Maximum number of pending transactions (default: one per account)
 
 ### Account Settings
-- `--account-mode` - `deploy` (default) or `migrate`
+- `--account-mode` - `deploy` (default), `migrate`, or `initcode`
 - `--account-fund` - ETH an owner wallet sends to its account per top-up (default: 1)
 - `--account-refill` - Account balance in ETH below which it is topped up (default: 0.25)
 - `--sweep` - Return the accounts' balances to their owners when the scenario ends (default: true)
@@ -110,11 +113,14 @@ spamoor frametx-lean -p "<PRIVKEY>" -h http://rpc-host:8545 -t 5
 
 # the same from migrated EOAs
 spamoor frametx-lean -p "<PRIVKEY>" -h http://rpc-host:8545 -t 5 --account-mode migrate
+
+# the same using EIP-7851 initcode SETSELFDELEGATE
+spamoor frametx-lean -p "<PRIVKEY>" -h http://rpc-host:8545 -t 5 --account-mode initcode
 ```
 
 ## The signature scheme
 
-The signer is [`txtypes/leansphincs`](../../txtypes/leansphincs), an implementation of
-`crates/lean_sphincs` from `leanEthereum/leanVM` at `bindings-v0.23.0-beta.3` (`c61a17c4`), tested
-byte-for-byte against that crate's known-answer vectors. A key signs at most 340,000 messages; the
-scenario does not count them.
+The signer is [`txtypes/leansphincs`](../../txtypes/leansphincs), an implementation of 160-bit
+leanSPHINCS (`ethereum/lean-sphincs@27c690a4` / `leanEthereum/leanVM@bindings-v0.25.0`), tested
+byte-for-byte against the crate's known-answer vectors. A standard key signs at most 130,687
+requests; the scenario does not count them.

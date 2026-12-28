@@ -2,7 +2,6 @@ package frametxfuzz
 
 import (
 	"context"
-	"crypto/ecdsa"
 	"encoding/binary"
 	"fmt"
 	"math/big"
@@ -62,7 +61,6 @@ type build struct {
 
 	tx     *txtypes.FrameTx
 	sender *spamoor.Wallet
-	p256   *ecdsa.PrivateKey
 	frames []*txtypes.Frame
 
 	// prefixLen is how many leading frames make up the validation prefix.
@@ -771,6 +769,9 @@ func (s *Scenario) buildScript(env *environment, recipe *Recipe, result *build, 
 	switch spec.Script {
 	case ScriptRevert:
 		script.Revert()
+	case ScriptSelfDestruct:
+		script.SelfDestruct(result.senderAddr)
+		result.cover("selfdestruct-in-frame")
 	case ScriptLog:
 		script.Log(common.HexToHash("0x10c0"), 64)
 	case ScriptStore:
@@ -790,11 +791,12 @@ func (s *Scenario) appendProofFrames(recipe *Recipe, result *build) error {
 	result.append(txtypes.Secp256k1ProofFrame(result.senderAddr))
 
 	if recipe.Witness {
+		senderKey := common.BytesToHash(result.senderAddr.Bytes())
 		witnessMsg := crypto.Keccak256Hash([]byte("spamoor frame fuzz witness"))
 		explicit, err := txtypes.ProtocolProofFrame(
 			txtypes.Secp256k1Verifier,
-			common.BytesToHash(result.senderAddr.Bytes()),
-			witnessMsg,
+			senderKey[:],
+			witnessMsg[:],
 		)
 		if err != nil {
 			return err
@@ -802,26 +804,6 @@ func (s *Scenario) appendProofFrames(recipe *Recipe, result *build) error {
 
 		result.append(explicit)
 		result.cover("explicit-msg-proof")
-	}
-
-	if recipe.P256 {
-		p256Key, err := generateP256Key()
-		if err != nil {
-			return err
-		}
-
-		p256Frame, err := txtypes.ProtocolProofFrame(
-			txtypes.P256Verifier,
-			common.BytesToHash(txtypes.P256Signer(p256Key.X, p256Key.Y).Bytes()),
-			common.Hash{},
-		)
-		if err != nil {
-			return err
-		}
-
-		result.p256 = p256Key
-		result.append(p256Frame)
-		result.cover("p256-proof")
 	}
 
 	return nil
@@ -836,8 +818,8 @@ func (s *Scenario) applyNonceKeys(ctx context.Context, client *spamoor.Client, e
 	// A key's first use is charged out of the frame executing APPROVE, and that frame
 	// is inside the validation prefix, so what fits depends on what the rest of the
 	// prefix already costs. Deriving the headroom rather than assuming a fixed budget
-	// is what keeps a transaction that also carries a P256 entry or a sponsored prefix
-	// from tipping over the cap.
+	// is what keeps a transaction that also carries extra proof frames or a sponsored
+	// prefix from tipping over the cap.
 	var (
 		sel *selection
 		err error

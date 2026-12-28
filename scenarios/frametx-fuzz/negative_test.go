@@ -1,6 +1,7 @@
 package frametxfuzz
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"errors"
 	"math/big"
@@ -162,8 +163,8 @@ func TestViolationsProduceInvalidTransactions(t *testing.T) {
 			}
 
 			_, msg, _, ok := flagged.ProofClaim()
-			if !ok || msg == (common.Hash{}) {
-				t.Fatalf("flagged proof must carry a non-zero explicit msg, got ok=%v msg=%s", ok, msg)
+			if !ok || bytes.Equal(msg, make([]byte, len(msg))) {
+				t.Fatalf("flagged proof must carry a non-zero explicit msg, got ok=%v msg=%x", ok, msg)
 			}
 
 			signTestTx(t, tx, testKey)
@@ -221,11 +222,10 @@ func TestRewriteViolationsReportWhenNotApplicable(t *testing.T) {
 		t.Fatalf("could not encode the transaction: %v", err)
 	}
 
-	// The baseline carries one secp256k1 sender signature and no P256 entry.
+	// The baseline carries one secp256k1 sender proof.
 	for name, wantApplicable := range map[string]bool{
-		"legacy-six-field-payload":       true,
-		"high-s-signature":               true,
-		"p256-signature-does-not-verify": false,
+		"legacy-six-field-payload": true,
+		"high-s-signature":         true,
 	} {
 		t.Run(name, func(t *testing.T) {
 			violator := findViolation(name)
@@ -243,6 +243,23 @@ func TestRewriteViolationsReportWhenNotApplicable(t *testing.T) {
 			}
 		})
 	}
+
+	// A transaction with no secp256k1 proof must report high-s-signature not applicable.
+	t.Run("high-s-without-secp256k1-proof", func(t *testing.T) {
+		noProof := validFrameTx(0)
+		noProof.Frames = noProof.Frames[1:]
+		noProofTx := txtypes.NewTx(noProof)
+
+		noProofRaw, err := noProofTx.MarshalNetwork()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		violator := findViolation("high-s-signature")
+		if _, applicable := violator.mutateSigned(noProofTx, noProofRaw); applicable {
+			t.Fatal("high-s-signature reported applicable without a secp256k1 proof")
+		}
+	})
 }
 
 // TestAssertLastKeepsTheSuffix checks that frames appended after the body move in front

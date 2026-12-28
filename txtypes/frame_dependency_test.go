@@ -231,7 +231,7 @@ func TestDependencyMempoolPolicy(t *testing.T) {
 		"no dependency frame":                   {[]*Frame{selfVerify(), userOp()}, true},
 		"dependencies lead the prefix":          {[]*Frame{dep(sphincs(1)), selfVerify(), userOp()}, true},
 		"dependencies follow the prefix":        {[]*Frame{selfVerify(), dep(sphincs(1)), userOp()}, true},
-		"dependencies between verify and pay":   {[]*Frame{onlyVerify(), dep(sphincs(1)), pay(), userOp()}, true},
+		"paymaster prefix with dependencies":    {[]*Frame{onlyVerify(), dep(sphincs(1)), pay(), userOp()}, false},
 		"dependencies around the expiry frame":  {[]*Frame{dep(sphincs(1)), expiry(), dep(sphincs(2)), selfVerify()}, true},
 		"expiry frame behind a verify frame":    {[]*Frame{dep(sphincs(1)), selfVerify(), expiry()}, false},
 		"dependency budget outside verify gas":  {[]*Frame{dep(repeated...), selfVerify(), userOp()}, true},

@@ -33,6 +33,10 @@ const (
 	// which transitions its delegation to an ECDSA-disabled 0xef0101 indicator pointing
 	// at the account template via EIP-7851 SETSELFDELEGATE.
 	AccountModeMigrate = "migrate"
+	// AccountModeInitcode deploys accounts through CREATE2 using EIP-7851 SETSELFDELEGATE
+	// in initcode (EIPs#12947), depositing only the 23-byte 0xef0101 indicator pointing at
+	// the account template.
+	AccountModeInitcode = "initcode"
 )
 
 // sweepTimeout bounds the return of the accounts' balances when the scenario ends.
@@ -156,7 +160,7 @@ func (s *Scenario) Flags(flags *pflag.FlagSet) error {
 	flags.StringVar(&s.options.ClientGroup, "client-group", ScenarioDefaultOptions.ClientGroup, "Client group to use for sending transactions")
 	flags.BoolVar(&s.options.LogTxs, "log-txs", ScenarioDefaultOptions.LogTxs, "Log all submitted transactions")
 
-	flags.StringVar(&s.options.AccountMode, "account-mode", ScenarioDefaultOptions.AccountMode, "How accounts get their code: deploy (own copy) or migrate (EOA via EIP-7702 + EIP-7851 SETSELFDELEGATE)")
+	flags.StringVar(&s.options.AccountMode, "account-mode", ScenarioDefaultOptions.AccountMode, "How accounts get their code: deploy (own copy), migrate (EOA via EIP-7702 + EIP-7851 SETSELFDELEGATE), or initcode (CREATE2 via EIP-7851 initcode SETSELFDELEGATE)")
 	flags.Float64Var(&s.options.AccountFund, "account-fund", ScenarioDefaultOptions.AccountFund, "ETH an owner wallet sends to its account per top-up")
 	flags.Float64Var(&s.options.AccountRefill, "account-refill", ScenarioDefaultOptions.AccountRefill, "Account balance in ETH below which it is topped up")
 	flags.BoolVar(&s.options.Sweep, "sweep", ScenarioDefaultOptions.Sweep, "Return the accounts' balances to their owner wallets when the scenario ends")
@@ -189,9 +193,9 @@ func (s *Scenario) Init(options *scenario.Options) error {
 	}
 
 	switch s.options.AccountMode {
-	case AccountModeDeploy, AccountModeMigrate:
+	case AccountModeDeploy, AccountModeMigrate, AccountModeInitcode:
 	default:
-		return fmt.Errorf("unknown account mode %q (want deploy or migrate)", s.options.AccountMode)
+		return fmt.Errorf("unknown account mode %q (want deploy, migrate or initcode)", s.options.AccountMode)
 	}
 
 	shapes, err := frametx.ParseShapes(s.options.Shapes)
@@ -387,12 +391,12 @@ func (s *Scenario) suggestedFees(client *spamoor.Client) (*big.Int, *big.Int, er
 	return s.walletPool.GetSuggestedFees(client, baseFeeWei, tipFeeWei)
 }
 
-// deployInfrastructure deploys the contracts migrate mode needs, through the CREATE2
-// factory from the deployer wallet: the template that migrated EOAs delegate to via
-// EIP-7851, and the migrator an EOA delegates to via EIP-7702 for its migration.
-// Existing deployments are reused.
+// deployInfrastructure deploys the shared contracts needed by migrate and initcode modes,
+// through the CREATE2 factory from the deployer wallet: the template that delegated
+// accounts point to via EIP-7851, and (in migrate mode) the migrator an EOA delegates to
+// via EIP-7702. Existing deployments are reused.
 func (s *Scenario) deployInfrastructure(ctx context.Context) error {
-	if s.options.AccountMode != AccountModeMigrate {
+	if s.options.AccountMode == AccountModeDeploy {
 		return nil
 	}
 
@@ -444,6 +448,10 @@ func (s *Scenario) deployInfrastructure(ctx context.Context) error {
 
 	if s.template, err = deploy("account template", initcode); err != nil {
 		return err
+	}
+
+	if s.options.AccountMode != AccountModeMigrate {
+		return nil
 	}
 
 	if initcode, err = migratorInitcode(); err != nil {

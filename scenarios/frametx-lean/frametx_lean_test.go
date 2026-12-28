@@ -49,10 +49,12 @@ func testScenario(t *testing.T, shapes string) *Scenario {
 }
 
 // TestBuildTx builds every default shape from a post-quantum account and checks that
-// the transaction is valid, mempool-legal and proven by the account's key.
+// the transaction is valid, mempool-legal and proven by the account's 40-byte key.
 func TestBuildTx(t *testing.T) {
 	s := testScenario(t, "all")
 	acct := s.accounts[0]
+	wantPK := acct.publicKey()
+	wantZeroMsg := make([]byte, txtypes.LeanSphincsMessageLength)
 
 	for txIdx := range uint64(12) {
 		shape, err := s.buildShapeFor(txIdx, acct)
@@ -81,10 +83,12 @@ func TestBuildTx(t *testing.T) {
 		proof := frameTx.Frames[0]
 		key, msg, proofBytes, ok := proof.ProofClaim()
 
-		if !ok || proof.Flags != 0 || *proof.Target != txtypes.LeanSphincsVerifier || key != acct.publicKey() || msg != (common.Hash{}) ||
-			len(proofBytes) != txtypes.LeanSphincsProofLength || len(proof.Data) != txtypes.ProofClaimLength+txtypes.LeanSphincsProofLength ||
+		if !ok || proof.Flags != 0 || *proof.Target != txtypes.LeanSphincsVerifier ||
+			!bytes.Equal(key, wantPK[:]) || !bytes.Equal(msg, wantZeroMsg) ||
+			len(proofBytes) != txtypes.LeanSphincsProofLength ||
+			len(proof.Data) != txtypes.LeanSphincsClaimLength+txtypes.LeanSphincsProofLength ||
 			proof.Limits.Execution != txtypes.ProtocolVerifierEntryGas+txtypes.LeanSphincsVerifierGas {
-			t.Fatalf("%s: frame 0 is not the account's leanSPHINCS proof over the signature hash", shape.Name)
+			t.Fatalf("%s: frame 0 is not the account's 160-bit leanSPHINCS proof over the 40-byte signature hash", shape.Name)
 		}
 
 		if len(frameTx.NonceKeys) != 0 {
@@ -106,9 +110,12 @@ func TestBuildTx(t *testing.T) {
 			t.Fatalf("%s: decoded hash %s != %s", shape.Name, decoded.Hash(), tx.Hash())
 		}
 
-		// The calldata floor prices every frame byte at 64 gas per byte.
-		if gas := frameTx.MaxGas(); gas < txtypes.FloorGasPerByte*uint64(len(proof.Data)) {
-			t.Fatalf("%s: max gas %d is below the floor of the proof", shape.Name, gas)
+		// Under EIPs#12973, the 6,772-byte signature is priced at 48 gas/byte and the
+		// 82-byte claim at 64 gas/byte.
+		minProofFloor := txtypes.SignatureFloorGasPerByte*uint64(txtypes.LeanSphincsProofLength) +
+			txtypes.FloorGasPerByte*uint64(txtypes.LeanSphincsClaimLength)
+		if gas := frameTx.MaxGas(); gas < minProofFloor {
+			t.Fatalf("%s: max gas %d is below the signature floor %d", shape.Name, gas, minProofFloor)
 		}
 	}
 }
@@ -121,7 +128,7 @@ func TestAccountModeRejectsAdopt(t *testing.T) {
 	s.options.AccountMode = "adopt"
 
 	err := s.Init(&scenario.Options{})
-	if err == nil || !strings.Contains(err.Error(), "want deploy or migrate") {
+	if err == nil || !strings.Contains(err.Error(), "want deploy, migrate or initcode") {
 		t.Fatalf("expected Init to reject dropped adopt mode, got: %v", err)
 	}
 }
@@ -138,17 +145,22 @@ func TestExpectedAccountCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if !bytes.Equal(gotDeploy, runtime) {
 		t.Fatalf("deploy mode expected runtime code, got %x", gotDeploy)
 	}
 
-	sMigrate := &Scenario{options: ScenarioOptions{AccountMode: AccountModeMigrate}, template: template}
-	gotMigrate, err := sMigrate.expectedAccountCode()
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantMigrate := append([]byte{0xef, 0x01, 0x01}, template.Bytes()...)
-	if !bytes.Equal(gotMigrate, wantMigrate) {
-		t.Fatalf("migrate mode expected EIP-7851 indicator %x, got %x", wantMigrate, gotMigrate)
+	wantDelegation := append([]byte{0xef, 0x01, 0x01}, template.Bytes()...)
+
+	for _, mode := range []string{AccountModeMigrate, AccountModeInitcode} {
+		s := &Scenario{options: ScenarioOptions{AccountMode: mode}, template: template}
+		got, err := s.expectedAccountCode()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if !bytes.Equal(got, wantDelegation) {
+			t.Fatalf("%s mode expected EIP-7851 indicator %x, got %x", mode, wantDelegation, got)
+		}
 	}
 }

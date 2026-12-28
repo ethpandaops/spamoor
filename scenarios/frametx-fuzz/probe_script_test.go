@@ -53,6 +53,14 @@ func TestScriptRevert(t *testing.T) {
 	}
 }
 
+func TestScriptSelfDestruct(t *testing.T) {
+	// On a plain EVM (outside a frame transaction), SELFDESTRUCT exits cleanly and
+	// prevents any trailing revert from running.
+	if _, err := runScript(t, NewProbeScript().SelfDestruct(common.HexToAddress("0xbeef")).Revert()); err != nil {
+		t.Fatalf("selfdestruct failed: %v", err)
+	}
+}
+
 func TestScriptUnknownSelectorReverts(t *testing.T) {
 	// An operation the contract does not implement must fail loudly rather than be
 	// skipped, or a caller would read a passing frame as a passing assertion.
@@ -193,12 +201,13 @@ func TestScriptPrefixSafety(t *testing.T) {
 		t.Errorf("prefix-safe script rejected: %v", err)
 	}
 
-	// SSTORE, GAS and calls are all banned during validation-prefix execution.
+	// SSTORE, GAS, calls and SELFDESTRUCT are not allowed during validation-prefix execution.
 	for name, script := range map[string]*ProbeScript{
-		"sstore":     NewProbeScript().SStore(common.Hash{}, common.Hash{}),
-		"burn":       NewProbeScript().Burn(1000),
-		"call":       NewProbeScript().Call(common.Address{}, 1000),
-		"write_root": NewProbeScript().WriteRoot(common.Hash{}, common.Hash{}),
+		"sstore":       NewProbeScript().SStore(common.Hash{}, common.Hash{}),
+		"burn":         NewProbeScript().Burn(1000),
+		"call":         NewProbeScript().Call(common.Address{}, 1000),
+		"write_root":   NewProbeScript().WriteRoot(common.Hash{}, common.Hash{}),
+		"selfdestruct": NewProbeScript().SelfDestruct(common.Address{}),
 	} {
 		if script.PrefixSafe() {
 			t.Errorf("%s must not be allowed in the validation prefix", name)

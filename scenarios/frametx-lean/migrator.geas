@@ -1,11 +1,11 @@
-;;; LeanMigrator — turns an EOA into a LeanAccount in one transaction (EIP-7851, EIPs#12853).
+;;; LeanMigrator: turns an EOA into a LeanAccount in one transaction (EIP-7851, EIPs#12853).
 ;;;
-;;; The EOA delegates to this contract with EIP-7702 and calls itself with
+;;; The EOA delegates to this contract with EIP-7702 and calls itself with 96 bytes:
 ;;;
-;;;     calldata = keccak256(pk) || bytes32(account template address)
+;;;     calldata = pk[0:32] || (pk[32:40] || bytes24(0)) || bytes32(account template address)
 ;;;
-;;; The code runs as the EOA's own: it stores the leanSPHINCS public key hash in slot 0 and
-;;; transitions its delegation indicator to the ECDSA-disabled indicator
+;;; The code runs as the EOA's own: it stores the 40-byte leanSPHINCS public key across
+;;; slots 0 and 1 and transitions its delegation indicator to the ECDSA-disabled indicator
 ;;; (0xef0101 || template) via SETSELFDELEGATE (0xa7). Per EIP-7851 (EIPs#12853, 3e077bf4),
 ;;; SETSELFDELEGATE takes one stack item (delegate_address), charges 100 + 9,000 gas, halts
 ;;; on a zero delegate, static context, or non-delegated account, and terminates the call
@@ -36,5 +36,10 @@ migrate:
 	sstore
 
 	push 32
+	calldataload
+	push 1
+	sstore
+
+	push 64
 	calldataload
 	#bytes 0xa7

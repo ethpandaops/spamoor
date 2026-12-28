@@ -1,17 +1,18 @@
 // Package leansphincs implements leanSPHINCS, the stateless hash-based signature scheme
 // the EIP-8141 LEANSPHINCS_VERIFIER checks: SLH-DSA (FIPS 205) over Keccak-256 truncated
-// to 18 bytes, with WOTS+C one-time signatures, FORS, and a three-layer hypertree with
+// to 20 bytes, with WOTS+C one-time signatures, FORS, and a three-layer hypertree with
 // top-tree surrogate pruning.
 //
-// It follows crates/lean_sphincs of leanEthereum/leanVM at bindings-v0.23.0-beta.3
-// (commit c61a17c4349fc810cb3715cf6d7ae71a871da365) and is checked byte for byte against
-// that crate's known_answer.hex and known_answer_rejects.hex test vectors.
+// It follows crates/lean_sphincs of leanEthereum/leanVM at bindings-v0.25.0
+// (commit 9e2be15fa108cebd2b374f20e7e5955af6cacdbf) and formal/Scheme/Spec.lean of
+// ethereum/lean-sphincs at commit 27c690a43fef4df2077002ab50bbbd0fd5c79f49, and is
+// checked byte for byte against known_answer.hex and known_answer_rejects.hex.
 //
-// Parameters: n = 18, FORS k = 16 trees of height a = 10, WOTS+C with v = 36 chains of
-// w = 16 positions (4-bit MSB-first digits) and target sum T = 340, hypertree layer
-// heights (5, 5, 18) from bottom to top, and standard user profile b = 10 kept top-tree
-// leaves with 8 surrogates above them. A public key is 36 bytes, a message is 36 bytes,
-// and a signature is 5646 bytes. A key must not sign more than 340,000 distinct messages;
+// Parameters: n = 20, FORS k = 17 trees of height a = 10, WOTS+C with v = 40 chains of
+// w = 16 positions (4-bit MSB-first digits) and target sum T = 375, hypertree layer
+// heights (5, 5, 20) from bottom to top, and standard user profile b = 10 kept top-tree
+// leaves with 10 surrogates above them. A public key is 40 bytes, a message is 40 bytes,
+// and a signature is 6772 bytes. A standard key must not exceed 130,687 signing requests;
 // nothing here counts them.
 package leansphincs
 
@@ -27,7 +28,7 @@ const (
 	// SeedSize is the length of SK.seed, the whole secret key.
 	SeedSize = 32
 	// MessageSize is the length of a leanSPHINCS message.
-	MessageSize = 36
+	MessageSize = 40
 	// PublicKeySize is the length of a public key, PK.seed || PK.root.
 	PublicKeySize = 2 * n
 	// SignatureSize is the length of a signature.
@@ -38,29 +39,29 @@ const (
 
 // Scheme parameters.
 const (
-	n           = 18 // bytes of a hash value
+	n           = 20 // bytes of a hash value
 	adrsSize    = 22 // FIPS 205 compressed address ADRSc
 	prefixSize  = n + adrsSize
 	counterSize = 4
 
-	chains      = 36  // v: chains of a one-time key, one 4-bit digit each
+	chains      = 40  // v: chains of a one-time key, one 4-bit digit each
 	chainSteps  = 15  // w - 1: steps from the start of a chain to its end
-	targetSum   = 340 // T: digit sum of a codeword
+	targetSum   = 375 // T: digit sum of a codeword
 	lowerHeight = 5
-	topHeight   = 18
+	topHeight   = 20
 	keptHeight  = 10 // b: height of the kept top-tree subtree (standard user profile)
 	layers      = 3
 
 	surrogateCount = topHeight - keptHeight
-	totalHeight    = 2*lowerHeight + topHeight // h = 28
+	totalHeight    = 2*lowerHeight + topHeight // h = 30
 
-	forsTrees       = 16
+	forsTrees       = 17
 	forsHeight      = 10
 	forsLeaves      = 1 << forsHeight
 	forsOpeningSize = n + forsHeight*n
 
-	mdSize        = forsTrees * forsHeight / 8 // 20 bytes
-	treeIndexBits = totalHeight - lowerHeight  // 23 bits
+	mdSize        = (forsTrees*forsHeight + 7) / 8 // 22 bytes (170 bits)
+	treeIndexBits = totalHeight - lowerHeight      // 25 bits
 
 	forsOffset = n
 	htOffset   = forsOffset + forsTrees*forsOpeningSize
@@ -87,7 +88,7 @@ var (
 	// ErrSeedSize is returned for a seed that is not SeedSize bytes long.
 	ErrSeedSize = errors.New("leansphincs: seed must be 32 bytes")
 	// ErrMessageSize is returned for a message that is not MessageSize bytes long.
-	ErrMessageSize = errors.New("leansphincs: message must be 36 bytes")
+	ErrMessageSize = errors.New("leansphincs: message must be 40 bytes")
 	// ErrNoCodeword is returned when no counter encodes a message as a codeword within
 	// 2^32 attempts.
 	ErrNoCodeword = errors.New("leansphincs: no counter gives a codeword")
@@ -99,7 +100,7 @@ var (
 	schemeTag = []byte("leanSPHINCS")
 
 	// context is the signed domain separation context string.
-	contextStr = []byte("leanSPHINCS:n18:h5.5.18:k16a10w16v36T340")
+	contextStr = []byte("leanSPHINCS:160-v1")
 
 	// messageFrame is FIPS 205's pure framing: 0x00 || len(context) || context.
 	messageFrame = append([]byte{0x00, byte(len(contextStr))}, contextStr...)
@@ -135,8 +136,8 @@ func otsKeyOf(layer int, idx uint64) otsKey {
 // preimage buffer. It is not safe for concurrent use.
 type hasher struct {
 	state crypto.KeccakState
-	// buf is PK.seed || ADRSc || payload, with room for the largest payload: the 36
-	// chain ends of a one-time key (648 bytes).
+	// buf is PK.seed || ADRSc || payload, with room for the largest payload: the 40
+	// chain ends of a one-time key (800 bytes).
 	buf [prefixSize + chains*n]byte
 	out [32]byte
 }
@@ -202,7 +203,7 @@ func keccak(state crypto.KeccakState, out []byte, parts ...[]byte) {
 	_, _ = state.Read(out)
 }
 
-// digits writes the 36 4-bit digits of a digest (MSB-first nibble per half-byte) and
+// digits writes the 40 4-bit digits of a digest (MSB-first nibble per half-byte) and
 // returns their sum.
 func digits(d []byte, out *[chains]uint8) int {
 	sum := 0
@@ -216,30 +217,30 @@ func digits(d []byte, out *[chains]uint8) int {
 	return sum
 }
 
-// messageDigest computes H_msg(R, PK.seed, PK.root, FRAME, M) = Keccak-256(X) (132 bytes)
-// and splits its first 24 bytes into the 16 FORS leaf indices and the 28-bit bottom
+// messageDigest computes H_msg(R, PK.seed, PK.root, FRAME, M) = Keccak-256(X) (120 bytes)
+// and splits its first 27 bytes into the 17 FORS leaf indices and the 30-bit bottom
 // leaf index.
 func messageDigest(state crypto.KeccakState, randomizer, pk, msg []byte) (leaves [forsTrees]uint32, idx uint64) {
 	var d [32]byte
 
 	keccak(state, d[:], randomizer[:n], pk[:PublicKeySize], messageFrame, msg[:MessageSize])
 
-	// base_2b(md, a=10, k=16): leaf c is bits 10*c .. 10*c+9, MSB-first.
+	// base_2b(md, a=10, k=17): leaf c is bits 10*c .. 10*c+9, MSB-first.
 	for c := range forsTrees {
 		bit := c * forsHeight
 		word := uint32(d[bit/8])<<8 | uint32(d[bit/8+1])
 		leaves[c] = (word >> (16 - forsHeight - bit%8)) & (forsLeaves - 1)
 	}
 
-	tree := (uint64(d[mdSize])<<16 | uint64(d[mdSize+1])<<8 | uint64(d[mdSize+2])) & ((uint64(1) << treeIndexBits) - 1)
-	leaf := uint64(d[mdSize+3]) & ((uint64(1) << lowerHeight) - 1)
+	tree := (uint64(d[mdSize])<<24 | uint64(d[mdSize+1])<<16 | uint64(d[mdSize+2])<<8 | uint64(d[mdSize+3])) & ((uint64(1) << treeIndexBits) - 1)
+	leaf := uint64(d[mdSize+4]) & ((uint64(1) << lowerHeight) - 1)
 	idx = tree<<lowerHeight | leaf
 
 	return leaves, idx
 }
 
 // encode computes Enc(K, M, c), the digest a one-time key signs for a counter, and
-// reports whether its 36 4-bit digits sum to targetSum.
+// reports whether its 40 4-bit digits sum to targetSum.
 func (h *hasher) encode(key otsKey, msg []byte, counter uint32, x *[chains]uint8) bool {
 	var d [n]byte
 
@@ -259,7 +260,7 @@ func (h *hasher) chain(key otsKey, i, start, steps uint32, value []byte) {
 	}
 }
 
-// otsLeafHash hashes the 36 chain ends, already in the payload area, into the Merkle
+// otsLeafHash hashes the 40 chain ends, already in the payload area, into the Merkle
 // leaf of a one-time key.
 func (h *hasher) otsLeafHash(key otsKey, out []byte) {
 	h.adrs(key, adrsWotsPk, key.leaf, 0, 0)
@@ -293,8 +294,8 @@ func forsIndex(c uint32) func(z, j uint32) uint32 {
 	return func(z, j uint32) uint32 { return (c << (forsHeight - z)) | j }
 }
 
-// Verify reports whether signature is a valid leanSPHINCS signature of the 36-byte msg
-// under the 36-byte public key pk. Any input of the wrong length is rejected.
+// Verify reports whether signature is a valid leanSPHINCS signature of the 40-byte msg
+// under the 40-byte public key pk. Any input of the wrong length is rejected.
 func Verify(pk, msg, signature []byte) bool {
 	if len(pk) != PublicKeySize || len(msg) != MessageSize || len(signature) != SignatureSize {
 		return false

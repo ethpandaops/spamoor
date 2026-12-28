@@ -1133,14 +1133,31 @@ func TestFrameGasUsedAcceptsEverySpelling(t *testing.T) {
 // whichever client served the JSON, and that a client reporting no frame fields still
 // leaves an indexable UnknownTx behind.
 func TestFrameTxDecodesEveryClientSpelling(t *testing.T) {
-	tx, inner := decodeProofVector(t, proofVectors[0].rlp)
+	key, err := crypto.HexToECDSA(proofVectorSenderKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	target := common.HexToAddress("0x1234")
+	inner := NewFrameTx(uint256.NewInt(1), sender, 0,
+		FrameFees{MaxFee: uint256.NewInt(1e15), GasTipCap: uint256.NewInt(1e9)},
+		[]*Frame{
+			Secp256k1ProofFrame(sender),
+			SelfVerifyFrame(FrameLimits{Execution: 100_000, State: 400_000}),
+			UserOpFrame(&target, nil, []byte{0x01, 0x02}, FrameLimits{Execution: 50_000, State: 400_000}),
+		})
+
+	if err := inner.SignPayload(nil, key); err != nil {
+		t.Fatal(err)
+	}
+
+	tx := NewTx(inner)
 	wantHash := tx.Hash()
 	proofData := hexutil.Encode(inner.Frames[0].Data)
 	maxFee := (*hexutil.Big)(inner.GetMaxFee())
 	tipCap := (*hexutil.Big)(inner.GetGasTipCap())
 	chainID := (*hexutil.Big)(inner.GetChainID())
-	sender := inner.Sender
-	target := *inner.Frames[2].Target
 
 	cases := []struct {
 		client string

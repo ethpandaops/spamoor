@@ -100,6 +100,10 @@ func (tx *FrameTx) ValidatePayloadFor(ext FrameExtensions) error {
 		return err
 	}
 
+	if err := tx.validateFees(); err != nil {
+		return err
+	}
+
 	if err := tx.validateExpiryFrames(); err != nil {
 		return err
 	}
@@ -109,6 +113,19 @@ func (tx *FrameTx) ValidatePayloadFor(ext FrameExtensions) error {
 	}
 
 	return tx.validateFramesFor(ext)
+}
+
+// validateFees checks that the fee fields on the wire fit in 128 bits.
+func (tx *FrameTx) validateFees() error {
+	if tx.Fees.MaxFee != nil && tx.Fees.MaxFee.BitLen() > 128 {
+		return fmt.Errorf("%w: max_fee does not fit in 128 bits", ErrInvalidFrameTx)
+	}
+
+	if tx.Fees.GasTipCap != nil && tx.Fees.GasTipCap.BitLen() > 128 {
+		return fmt.Errorf("%w: max_priority_fee_per_gas does not fit in 128 bits", ErrInvalidFrameTx)
+	}
+
+	return nil
 }
 
 // validateExpiryFrames checks the expiry verifier frame's own validity rules. A
@@ -267,6 +284,11 @@ func (tx *FrameTx) validateFramesFor(ext FrameExtensions) error {
 			ErrInvalidFrameTx, executionGas, TxMaxGasLimit)
 	}
 
+	if maxGas := tx.MaxGasFor(ext); maxGas > TxMaxTotalGasLimit {
+		return fmt.Errorf("%w: total gas %d exceeds the per-transaction cap %d",
+			ErrInvalidFrameTx, maxGas, uint64(TxMaxTotalGasLimit))
+	}
+
 	return nil
 }
 
@@ -321,8 +343,9 @@ func (tx *FrameTx) ValidationPrefixLength() int {
 
 // ValidateMempoolPrefix checks the public mempool policy of EIP-8141, EIP-8272 and
 // EIP-8288: the validation prefix, after the optional leading protocol verifier frames,
-// must match one of the four recognized shapes and stay within the verification gas
-// caps, and the transaction within the dependency limits.
+// must match one of the two recognized shapes, in which the sender approves execution
+// and payment in one frame, and stay within the verification gas caps, and the
+// transaction within the dependency limits. Proof frames must name a protocol verifier.
 //
 // Dependency frames run no code, so the prefix grammar skips them wherever they sit.
 //
@@ -383,7 +406,11 @@ func (tx *FrameTx) ValidateMempoolPrefix() error {
 		}
 
 		switch species[n] {
-		case SpeciesSelfVerify, SpeciesOnlyVerify:
+		case SpeciesProof:
+			if _, ok := ProtocolVerifierName(frame.ResolvedTarget(tx.Sender)); !ok {
+				return fmt.Errorf("%w: proof frame %d does not target a protocol verifier", ErrMempoolPolicy, i)
+			}
+		case SpeciesSelfVerify:
 			if frame.Target != nil && *frame.Target != tx.Sender {
 				return fmt.Errorf("%w: frame %d must verify the sender", ErrMempoolPolicy, i)
 			}
@@ -485,12 +512,11 @@ func (tx *FrameTx) validatePrefixGas(prefixLen int) error {
 	return nil
 }
 
-// recognizedPrefixes are the four validation prefix shapes the public mempool accepts.
+// recognizedPrefixes are the validation prefix shapes the public mempool accepts. A
+// payer other than the sender is not among them.
 var recognizedPrefixes = [][]FrameSpecies{
 	{SpeciesSelfVerify},
 	{SpeciesDeploy, SpeciesSelfVerify},
-	{SpeciesOnlyVerify, SpeciesPay},
-	{SpeciesDeploy, SpeciesOnlyVerify, SpeciesPay},
 }
 
 // matchesRecognizedPrefix reports whether shape is one of the recognized prefixes.

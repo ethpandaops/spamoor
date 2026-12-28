@@ -1,19 +1,21 @@
-;;; LeanAccount — EIP-8141 frame account authenticated with a leanSPHINCS signature.
+;;; LeanAccount: EIP-8141 frame account authenticated with a 160-bit leanSPHINCS signature.
 ;;;
 ;;; The account never sees a signature. A transaction proves the claim
-;;; (LEANSPHINCS_VERIFIER, public key, signature hash) in a leading PROOF frame, which the
-;;; protocol verifies before any other frame runs, and the VERIFY frame only asks whether
-;;; that claim was proven for the key this account stores:
+;;; (LEANSPHINCS_VERIFIER, pk[40], wideSigHash[40]) in a leading PROOF frame, which the
+;;; protocol verifies before any other frame runs, and the VERIFY frame asks HASCLAIM
+;;; whether that claim was proven for the 40-byte key this account stores:
 ;;;
-;;;     frame 0: PROOF   target=0x81a3  data = keccak256(pk) || bytes32(0) || pk[36] || sig[5646]
+;;;     frame 0: PROOF   target=0x81a3  data = 0x2828 || pk[40] || bytes40(0) || sig[6772]
 ;;;     frame n: VERIFY  target=<this>  data = ""
-;;;     ...                                                      <- user operations
+;;;     ...                             user operations
 ;;;
-;;; Storage (one slot, forever):
-;;;     slot 0     keccak256(pk)
+;;; Storage (two slots, forever):
+;;;     slot 0     pk[0:32]
+;;;     slot 1     pk[32:40] || bytes24(0)
 ;;;
-;;; The code holds no key, so every migrated EOA can delegate to it via EIP-7851. It has no
-;;; SETSELFDELEGATE instruction: an account that runs it keeps its delegation.
+;;; The code holds no key, so every migrated or initcode-deployed account can delegate to it
+;;; via EIP-7851. It has no SETSELFDELEGATE instruction: an account that runs it keeps its
+;;; delegation.
 ;;;
 ;;; A call whose caller is not ENTRY_POINT (0xaa) is a plain call and succeeds, so value
 ;;; transfers to the account work. So does a frame that is not a VERIFY frame.
@@ -41,11 +43,27 @@ frame:
 	stop
 
 verify:
-	;; HASCLAIM(verifier, key, msg), operands listed from the top of the stack
-	push 0x08               ; TXPARAM_SIG_HASH
-	#bytes 0xb0
+	;; Build the 82-byte claim in memory[0:82]:
+	;;   0x2828 || pk[0:32] || pk[32:40] || bytes40(0)
+	;; A 40-byte zero msg resolves to the canonical 40-byte SHAKE256 signature hash.
+	push 0x28               ; k = 40
 	push 0
-	sload
+	mstore8
+	push 0x28               ; m = 40
+	push 1
+	mstore8
+	push 0
+	sload                   ; pk[0:32]
+	push 2
+	mstore
+	push 1
+	sload                   ; pk[32:40] || bytes24(0)
+	push 34
+	mstore                  ; memory[42:82] is 40 zero bytes
+
+	;; HASCLAIM(verifier, offset, length), operands listed from top of stack
+	push 82                 ; length
+	push 0                  ; offset
 	push 0x81a3             ; LEANSPHINCS_VERIFIER
 	#bytes 0xb4
 	push @approve

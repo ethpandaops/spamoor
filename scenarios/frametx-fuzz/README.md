@@ -30,7 +30,7 @@ actionable result — it means the generator never got there.
 ```
 frametx-fuzz coverage: 20 generated, 10 confirmed, 10 refused, 3 invalid sent (0 accepted),
 covered [arbitrary-witness=6 batch=10 contract-sender=4 expiry-frame=3 frame:probe=13
-introspection-reads=6 keyed-nonce-first-use=10 keyed-nonces=11 p256-signature=4
+introspection-reads=6 keyed-nonce-first-use=10 keyed-nonces=11 explicit-msg-proof=4
 prefix:only_verify+pay=7 recent-roots=8 root-edge:same_slot=2 starved-frame=6 …]
 ```
 
@@ -65,7 +65,7 @@ axis with equal weight. An axis whose EIP the chain does not run is disabled aut
 | `prefix` | The recognized validation prefixes, and the optional leading expiry frame |
 | `batches` | Atomic batch runs, holding and unrolling |
 | `failures` | Frames built to fail: a revert, or a budget too small for the frame-entry charge |
-| `signatures` | Explicit-message proofs and P256 `PROOF` frames alongside the sender's own |
+| `signatures` | Explicit-message secp256k1 `PROOF` frames alongside the sender's own |
 | `nonces` | EIP-8250 keyed nonce domains, including how many see their first use, and the single-use form |
 | `roots` | EIP-8272 recent root verifier frames, including the window edges and the cases that must be refused |
 | `assert` | EIP-7906 `ASSERT` frames, and the `TXTRACE`/`EVENTDATACOPY` sweep that only exists inside them |
@@ -161,6 +161,11 @@ Both payers are drawn:
 > a sponsored deploy creates holds nothing by design, so the shape is admitted nowhere at the
 > moment and the run reports it as a refusal under `prefix:deploy+only_verify+pay`. The
 > self-paying shape is unaffected.
+
+> On hegota-devnet-1 the public mempool admits only a sender that approves execution and
+> payment in one frame, so both sponsored shapes (`only_verify+pay` and
+> `deploy+only_verify+pay`) are refused at admission and reported as refusals. `--axes` can
+> lower or drop the `prefix` axis to spend fewer transactions on them.
 
 ## Invalid combinations
 

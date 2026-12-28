@@ -29,7 +29,7 @@ EIP-7906 and are selected by name.
 | `batch` | `[self_verify, user_op × N]` | Per-frame cost and block packing across both gas dimensions |
 | `atomic` | `[self_verify, user_op(atomic) × 2, user_op]` | Atomic batching where every frame succeeds |
 | `atomic-fail` | as above, with the middle frame starved of gas | Batch rollback, and the `skipped` frame status that only a rollback produces |
-| `expiry` | `[expiry_verify, self_verify, user_op]` | The expiry verifier predeploy at `0x8141` and mempool deadline handling |
+| `expiry` | `[expiry_verify, self_verify, user_op]` | The expiry verifier predeploy (`0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf`) and mempool deadline handling |
 | `assert` | `[self_verify, user_op, assert]` | EIP-7906 `ASSERT` frames that pass |
 | `assert-revert` | as above, with the assertion failing | Whole-body revert: the user operation reports success but its effects are discarded, while the transaction stays valid |
 

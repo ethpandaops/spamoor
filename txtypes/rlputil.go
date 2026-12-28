@@ -1,6 +1,7 @@
 package txtypes
 
 import (
+	"crypto/sha3"
 	"math/big"
 	"sync"
 
@@ -32,6 +33,23 @@ func rlpHash(x any) (h common.Hash) {
 	_, _ = sha.Read(h[:])
 
 	return h
+}
+
+// prefixedRlpShake256 returns the first 40 bytes of SHAKE256(prefix || rlp(x)), the
+// 320-bit canonical signature hash defined by EIP-8141.
+func prefixedRlpShake256(prefix byte, x any) ([40]byte, error) {
+	var out [40]byte
+
+	sh := sha3.NewSHAKE256()
+	_, _ = sh.Write([]byte{prefix})
+
+	if err := rlp.Encode(sh, x); err != nil {
+		return out, err
+	}
+
+	_, _ = sh.Read(out[:])
+
+	return out, nil
 }
 
 // prefixedRlpHash returns keccak256(prefix || rlp(x)), the digest form used by all

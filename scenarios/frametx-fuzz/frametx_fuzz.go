@@ -2,8 +2,6 @@ package frametxfuzz
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -482,19 +480,6 @@ func (s *Scenario) sendTx(ctx context.Context, txIdx uint64) (scenario.ReceiptCh
 		return nil, result, client, fmt.Errorf("built transaction is not a frame transaction")
 	}
 
-	if result.p256 != nil {
-		// The P256 proof's key hash was placed in the claim when the frame was built,
-		// and proof bytes are elided from the canonical signature hash, so signing it
-		// after secp256k1 leaves the signature hash intact.
-		if err := signed.SignProofP256(p256ProofIndex(signed), result.p256); err != nil {
-			s.abandon(result)
-
-			return nil, result, client, err
-		}
-
-		tx = txtypes.NewTx(signed)
-	}
-
 	receiptChan := make(scenario.ReceiptChan, 1)
 
 	err = s.walletPool.GetTxPool().SendTransaction(ctx, result.sender, tx, &spamoor.SendTransactionOptions{
@@ -639,17 +624,6 @@ func (s *Scenario) onConfirm(result *build, tx *txtypes.FrameTx, receipt *txtype
 		extra.TotalExecutionGas(), extra.TotalStateGas())
 }
 
-// p256ProofIndex returns the index of the transaction's P256 PROOF frame.
-func p256ProofIndex(tx *txtypes.FrameTx) int {
-	for i, frame := range tx.Frames {
-		if frame.IsProof() && frame.Target != nil && *frame.Target == txtypes.P256Verifier {
-			return i
-		}
-	}
-
-	return -1
-}
-
 // deadline returns the expiry frame's deadline.
 func (s *Scenario) deadline() uint64 {
 	return uint64(time.Now().Unix()) + s.options.Expiry
@@ -694,11 +668,6 @@ func (s *Scenario) parseTimeout() time.Duration {
 	}
 
 	return timeout
-}
-
-// generateP256Key returns a fresh NIST P-256 key for a P256 signature entry.
-func generateP256Key() (*ecdsa.PrivateKey, error) {
-	return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 }
 
 // axisNamesText renders the axis names for help text.

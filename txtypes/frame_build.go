@@ -171,13 +171,33 @@ func (f *Frame) WithAtomicBatch() *Frame {
 }
 
 // SetDelegateFrame builds a SENDER frame targeting tx.sender with EIP-8141's
-// default-code set-delegate calldata: SetDelegateSelector (0xca5eb5e1) || delegate
-// (20 bytes, 24 bytes total). An account without code executes this to write an
+// default-code set-delegate data: SetDelegateSelector (0x00) || delegate
+// (20 bytes, 21 bytes total). An account without code executes this to write an
 // EIP-7851 ECDSA-disabled delegation indicator (0xef0101 || delegate).
 func SetDelegateFrame(delegate common.Address, limits FrameLimits) *Frame {
 	data := make([]byte, 0, SetDelegateDataLength)
-	data = append(data, SetDelegateSelector[:]...)
+	data = append(data, SetDelegateSelector)
 	data = append(data, delegate.Bytes()...)
+
+	return &Frame{
+		Mode:   FrameModeSender,
+		Flags:  ApproveNone,
+		Target: nil,
+		Limits: limits,
+		Value:  new(uint256.Int),
+		Data:   data,
+	}
+}
+
+// SetKeyFrame builds a SENDER frame targeting tx.sender with EIP-8141's default-code
+// set-key data (EIPs#12975): SetKeySelector (0x01) || verifier (20 bytes) ||
+// key (32..64 bytes). An account on the default code executes this to store a verifier
+// and key at KeySlot and transition to 0xef0101 || DefaultAccount.
+func SetKeyFrame(verifier common.Address, key []byte, limits FrameLimits) *Frame {
+	data := make([]byte, 0, 1+common.AddressLength+len(key))
+	data = append(data, SetKeySelector)
+	data = append(data, verifier.Bytes()...)
+	data = append(data, key...)
 
 	return &Frame{
 		Mode:   FrameModeSender,
@@ -192,10 +212,11 @@ func SetDelegateFrame(delegate common.Address, limits FrameLimits) *Frame {
 // DefaultCodeVerifyLimits returns a validation frame budget sized for an account with
 // no deployed code.
 //
-// Under EIP-8141 PROOF frames the default code draws only warm account access, while
-// EIP-8151 cold ecRecover costs 6,100 gas; 25,000 covers both with headroom while
-// staying well within MaxVerifyGas. State gas is only needed when the sender account
-// does not exist yet, in which case APPROVE charges for creating it.
+// Under EIP-8141 PROOF frames the default code draws only warm account access (plus
+// storage reads for a keyed account), while EIP-8151 cold ecRecover costs 5,900 gas;
+// 25,000 covers all of them with headroom while staying well within MaxVerifyGas. State
+// gas is only needed when the sender account does not exist yet, in which case APPROVE
+// charges for creating it.
 func DefaultCodeVerifyLimits(senderExists bool) FrameLimits {
 	limits := FrameLimits{Execution: 25_000}
 
