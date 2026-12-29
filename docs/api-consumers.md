@@ -24,6 +24,7 @@ The Spamoor daemon exposes a RESTful API on port 8080 (configurable) with the fo
 - **Content Type**: `application/json` (for most endpoints)
 - **Authentication**: Optional bearer-token JWT verified against an `authenticatoor` service (see below). Disabled by default.
 - **Documentation**: Interactive Swagger UI at `/docs`
+- **OpenAPI spec**: [`api/openapi.yaml`](../api/openapi.yaml) is the machine-readable OpenAPI 3 description of every `/api` endpoint.
 - **Metrics**: Prometheus metrics at `/metrics`
 
 ## Authentication
